@@ -851,10 +851,31 @@ impl Runtime {
             "ticket_create" => {
                 let params: tickets::TicketCreateParams =
                     serde_json::from_value(args).context("invalid ticket_create params")?;
+                ensure!(
+                    !params
+                        .call_ref
+                        .as_deref()
+                        .is_some_and(|id| id.starts_with("dispatch-proposal-")),
+                    "proposal references are reserved for reviewed Bot decisions"
+                );
                 let detail = self.ticket_create(&network, &caller, params).await?;
                 Ok(serde_json::to_value(detail)?)
             }
             "ticket_list" => {
+                if args.get("call_ref").is_some() {
+                    ensure!(
+                        args.get("state").is_none(),
+                        "receipt lookup must include every ticket state"
+                    );
+                    let ticket = self
+                        .ticket_receipt(
+                            &network,
+                            field(&args, "target_node")?,
+                            field(&args, "call_ref")?,
+                        )
+                        .await?;
+                    return Ok(json!({ "tickets": ticket.into_iter().collect::<Vec<_>>() }));
+                }
                 let state = args["state"]
                     .as_str()
                     .map(|s| s.parse::<TicketState>())

@@ -49,7 +49,7 @@ pub const TOOLS: &[ToolDef] = &[
     },
     ToolDef {
         name: "vibeface_ticket_list",
-        description: "List tickets synced across the personal network.",
+        description: "List synced tickets. To reconcile an uncertain write, supply its original target_node and call_ref without a state filter.",
         read_only: true,
     },
     ToolDef {
@@ -199,7 +199,6 @@ pub fn input_schema(name: &str) -> Value {
                 },
                 "model": { "type": "string" },
                 "effort": { "type": "string" },
-                "isolation": { "type": "string", "enum": ["worktree"] },
                 "call_ref": { "type": "string", "description": "Optional idempotency key unique per target Node." }
             },
             "additionalProperties": false
@@ -209,6 +208,7 @@ pub fn input_schema(name: &str) -> Value {
             "properties": {
                 "state": { "type": "string", "enum": ["open", "finished", "cancelled"] },
                 "target_node": { "type": "string" },
+                "call_ref": { "type": "string", "description": "Check this request on its original target_node across all states." },
                 "limit": { "type": "integer", "minimum": 1, "maximum": 500 }
             },
             "additionalProperties": false

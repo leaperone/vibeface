@@ -142,7 +142,7 @@ vibeface
 
 另一台电脑要加入已有个人网络时，在管理设备的 **设备与节点** 中生成邀请。新电脑选择 **加入已有网络**，也可在终端执行 `vibeface join --name "工作电脑" - < "$INVITE"`。等待管理设备确认，再比较两端安全码。脚本调用方式见[自动安装与组网](agent-setup.md)。
 
-使用签名管理身份或可信本机会话进入工作区后，在**设置**中选择管理 Agent、模型和允许 Agent 访问的项目目录。默认 Agent 工作目录在首次保存时自动创建，无需编辑配置文件或重启 Node。编码执行和管理 Agent 仍需事先安装并登录对应 Provider，角色授权也必须满足要求。见 [配置管理 Agent](node.md#配置管理-agent)。
+在 **设备与节点** 中选择电脑，启用执行 Agent，添加允许使用的工作目录。先在这台电脑安装并登录相应程序，再选用它进行 Bot 对话或执行工单。详见[配置 Agent 和项目目录](onboarding.md#配置-agent-和项目目录)。
 
 使用自定义数据目录可以直接执行 `vibeface --data-dir /absolute/path/to/data`。根 `--data-dir` 只用于直接启动；有子命令时，把该参数写在子命令后，例如 `vibeface status --data-dir /absolute/path/to/data`。混用根参数与子命令会报错，避免操作错误的数据目录。
 

@@ -34,7 +34,7 @@ impl Desktop {
     pub(crate) fn render_chat_view(&self, palette: Palette, cx: &mut Context<Self>) -> AnyElement {
         let rail = self.render_chat_rail(palette, cx);
         let main = match (&self.bot_editor_mode, self.effective_chat_target()) {
-            (BotEditorMode::Create { .. }, _) => self.render_bot_editor_panel(None, palette, cx),
+            (BotEditorMode::Create, _) => self.render_bot_editor_panel(None, palette, cx),
             (_, Some(ChatTarget::LocalAssistant)) => self.render_local_assistant_pane(palette, cx),
             (_, Some(ChatTarget::Bot(bot_id))) => self.render_bot_thread_pane(&bot_id, palette, cx),
             (_, None) => self.render_no_bot_empty_pane(palette, cx),
@@ -61,7 +61,7 @@ impl Desktop {
 
     fn render_chat_rail(&self, palette: Palette, cx: &mut Context<Self>) -> AnyElement {
         let active_target = self.effective_chat_target();
-        let is_creating = matches!(self.bot_editor_mode, BotEditorMode::Create { .. });
+        let is_creating = matches!(self.bot_editor_mode, BotEditorMode::Create);
         let is_local_active = !is_creating && active_target == Some(ChatTarget::LocalAssistant);
 
         let header = div()
@@ -98,7 +98,18 @@ impl Desktop {
                     )
                     .child(
                         Button::new("chat-new-bot")
-                            .label("新建 Bot")
+                            .label(
+                                if self
+                                    .state
+                                    .writes
+                                    .get(&WriteKey::BotCreate)
+                                    .is_some_and(WriteStatus::is_uncertain)
+                                {
+                                    "新建未确认"
+                                } else {
+                                    "新建 Bot"
+                                },
+                            )
                             .primary()
                             .small()
                             .w_auto()
@@ -190,11 +201,15 @@ impl Desktop {
                     .bot_threads
                     .get(&bot.bot_id)
                     .is_some_and(|t| t.pending.is_some());
-                let has_uncertain = self
-                    .state
-                    .writes
-                    .get(&WriteKey::BotSend(bot.bot_id.clone()))
-                    .is_some_and(WriteStatus::is_uncertain);
+                let has_uncertain = self.state.writes.iter().any(|(key, status)| {
+                    status.is_uncertain()
+                        && match key {
+                            WriteKey::BotSend(id)
+                            | WriteKey::BotUpdate(id)
+                            | WriteKey::BotDecide { bot_id: id, .. } => id == &bot.bot_id,
+                            _ => false,
+                        }
+                });
                 let subtitle = if !bot.project.trim().is_empty() {
                     format!("{} · {}", bot.agent, bot.project)
                 } else if let Some(model) = &bot.model {
@@ -571,187 +586,133 @@ impl Desktop {
             );
         }
 
-        if let Some(WriteStatus::Uncertain { message, .. }) = write_status {
-            let clear_key = write_key.clone();
-            form = form.child(
-                div()
-                    .p_2()
-                    .rounded_md()
-                    .bg(palette.surface_muted)
-                    .border_1()
-                    .border_color(palette.warning)
-                    .flex()
-                    .flex_col()
-                    .gap_2()
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(palette.warning)
-                            .child(format!(
-                                "上次保存结果未确认（{message}）。请先刷新确认是否已生效；表单内容与原 call_ref 已保留。"
-                            )),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_wrap()
-                            .gap_2()
-                            .child(
-                                Button::new("bot-form-reconcile")
-                                    .label("刷新确认")
-                                    .small()
-                                    .w_auto()
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.send(Command::RefreshBots, cx);
-                                    })),
-                            )
-                            .child(
-                                Button::new("bot-form-manual-retry")
-                                    .label("使用原 call_ref 重试")
-                                    .small()
-                                    .w_auto()
-                                    .disabled(!self.state.connected || in_flight)
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.submit_bot_form(true, cx);
-                                    })),
-                            )
-                            .child(
-                                Button::new("bot-form-clear-uncertain")
-                                    .label("重置状态")
-                                    .ghost()
-                                    .small()
-                                    .w_auto()
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.send(Command::ClearWriteState(clear_key.clone()), cx);
-                                    })),
-                            ),
-                    ),
-            );
-        } else if let Some(WriteStatus::Refused { message }) = write_status {
-            form = form.child(
-                div()
-                    .p_2()
-                    .rounded_md()
-                    .bg(palette.surface_muted)
-                    .border_1()
-                    .border_color(palette.danger)
-                    .text_xs()
-                    .text_color(palette.danger)
-                    .child(format!("保存被拒绝：{message}")),
-            );
+        if let Some(status) = write_status
+            && let Some(banner) = self.render_uncertain_write_banner(
+                "bot-form",
+                write_key.clone(),
+                status,
+                palette,
+                cx,
+            )
+        {
+            form = form.child(banner);
         }
 
-        form = form
-            .child(
-                self.labeled_field(
-                    "名称（必填）",
-                    Input::new(&self.bot_name_input)
-                        .aria_label("Bot 名称")
-                        .into_any_element(),
+        if !is_uncertain {
+            form = form
+                .child(
+                    self.labeled_field(
+                        "名称（必填）",
+                        Input::new(&self.bot_name_input)
+                            .aria_label("Bot 名称")
+                            .into_any_element(),
+                        palette,
+                    ),
+                )
+                .child(
+                    self.labeled_field(
+                        "项目背景（可选）",
+                        Input::new(&self.bot_project_input)
+                            .aria_label("项目背景")
+                            .into_any_element(),
+                        palette,
+                    ),
+                )
+                .child(
+                    self.labeled_field(
+                        "角色与指令（可选）",
+                        Textarea::new(&self.bot_instructions_input)
+                            .h(px(84.))
+                            .aria_label("角色与指令")
+                            .into_any_element(),
+                        palette,
+                    ),
+                )
+                .child(
+                    self.labeled_field(
+                        "长期记忆（不含密钥，可选）",
+                        Textarea::new(&self.bot_memory_input)
+                            .h(px(76.))
+                            .aria_label("长期记忆")
+                            .into_any_element(),
+                        palette,
+                    ),
+                )
+                .child(self.labeled_field(
+                    "对话与默认任务代理（必填）",
+                    agent_row.into_any_element(),
                     palette,
-                ),
-            )
-            .child(
-                self.labeled_field(
-                    "项目背景（可选）",
-                    Input::new(&self.bot_project_input)
-                        .aria_label("项目背景")
-                        .into_any_element(),
-                    palette,
-                ),
-            )
-            .child(
-                self.labeled_field(
-                    "角色与指令（可选）",
-                    Textarea::new(&self.bot_instructions_input)
-                        .h(px(84.))
-                        .aria_label("角色与指令")
-                        .into_any_element(),
-                    palette,
-                ),
-            )
-            .child(
-                self.labeled_field(
-                    "长期记忆（不含密钥，可选）",
-                    Textarea::new(&self.bot_memory_input)
-                        .h(px(76.))
-                        .aria_label("长期记忆")
-                        .into_any_element(),
-                    palette,
-                ),
-            )
-            .child(self.labeled_field(
-                "对话与默认任务代理（必填）",
-                agent_row.into_any_element(),
-                palette,
-            ))
-            .child(
-                self.labeled_field(
-                    "默认模型（留空省略）",
-                    Input::new(&self.bot_model_input)
-                        .aria_label("默认模型")
-                        .into_any_element(),
-                    palette,
-                ),
-            )
-            .child(
-                self.labeled_field(
-                    "默认工作目录（可选）",
-                    Input::new(&self.bot_cwd_input)
-                        .aria_label("默认工作目录")
-                        .into_any_element(),
-                    palette,
-                ),
-            )
-            .child(
-                self.labeled_field(
-                    "默认执行节点（留空省略）",
+                ))
+                .child(
+                    self.labeled_field(
+                        "默认模型（留空省略）",
+                        Input::new(&self.bot_model_input)
+                            .aria_label("默认模型")
+                            .into_any_element(),
+                        palette,
+                    ),
+                )
+                .child(
+                    self.labeled_field(
+                        "默认工作目录（可选）",
+                        Input::new(&self.bot_cwd_input)
+                            .aria_label("默认工作目录")
+                            .into_any_element(),
+                        palette,
+                    ),
+                )
+                .child(
+                    self.labeled_field(
+                        "默认执行节点（留空省略）",
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(
+                                Input::new(&self.bot_target_node_input).aria_label("默认执行节点"),
+                            )
+                            .child(node_chips)
+                            .into_any_element(),
+                        palette,
+                    ),
+                )
+                .child(
                     div()
                         .flex()
-                        .flex_col()
-                        .gap_1()
-                        .child(Input::new(&self.bot_target_node_input).aria_label("默认执行节点"))
-                        .child(node_chips)
-                        .into_any_element(),
-                    palette,
-                ),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .justify_end()
-                    .gap_2()
-                    .child(
-                        Button::new("bot-editor-cancel")
-                            .label("取消")
-                            .ghost()
-                            .small()
-                            .w_auto()
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.bot_editor_mode = BotEditorMode::Closed;
-                                this.bot_form_error = None;
-                                cx.notify();
-                            })),
-                    )
-                    .child(
-                        Button::new("bot-editor-submit")
-                            .label(if in_flight {
-                                "保存中…"
-                            } else if is_edit {
-                                "保存修改"
-                            } else {
-                                "创建 Bot"
-                            })
-                            .primary()
-                            .small()
-                            .w_auto()
-                            .disabled(!self.state.connected || in_flight || is_uncertain)
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.submit_bot_form(false, cx);
-                            })),
-                    ),
-            );
+                        .flex_row()
+                        .justify_end()
+                        .gap_2()
+                        .child(
+                            Button::new("bot-editor-cancel")
+                                .label("取消")
+                                .ghost()
+                                .small()
+                                .w_auto()
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.bot_editor_mode = BotEditorMode::Closed;
+                                    this.bot_form_error = None;
+                                    cx.notify();
+                                })),
+                        )
+                        .child(
+                            Button::new("bot-editor-submit")
+                                .label(if in_flight {
+                                    "保存中…"
+                                } else if is_edit {
+                                    "保存修改"
+                                } else {
+                                    "创建 Bot"
+                                })
+                                .primary()
+                                .small()
+                                .w_auto()
+                                .disabled(!self.state.connected || in_flight || is_uncertain)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.submit_bot_form(cx);
+                                })),
+                        ),
+                );
+        }
 
         if is_edit {
             form.into_any_element()
@@ -1211,10 +1172,59 @@ impl Desktop {
                                     .text_sm()
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(palette.foreground)
-                                    .child("待确认工单提案（派发前可编辑）"),
+                                    .child(if is_uncertain {
+                                        "待确认工单提案（已冻结，等待对账）"
+                                    } else {
+                                        "待确认工单提案（派发前可编辑）"
+                                    }),
                             )
-                            .child(div().text_xs().text_color(palette.accent).child("未派发")),
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(if is_uncertain {
+                                        palette.warning
+                                    } else {
+                                        palette.accent
+                                    })
+                                    .child(if is_uncertain {
+                                        "结果未确认"
+                                    } else {
+                                        "未派发"
+                                    }),
+                            ),
+                    );
+
+                if let Some(err) = self.proposal_errors.get(&pid) {
+                    box_el = box_el.child(
+                        div()
+                            .p_2()
+                            .rounded_md()
+                            .bg(palette.surface)
+                            .border_1()
+                            .border_color(palette.danger)
+                            .text_xs()
+                            .text_color(palette.danger)
+                            .child(err.clone()),
+                    );
+                }
+
+                if let Some(status) = write_status
+                    && let Some(banner) = self.render_uncertain_write_banner(
+                        &format!("prop-{pid}"),
+                        write_key.clone(),
+                        status,
+                        palette,
+                        cx,
                     )
+                {
+                    box_el = box_el.child(banner);
+                }
+
+                if is_uncertain {
+                    return box_el.into_any_element();
+                }
+
+                box_el = box_el
                     .child(
                         self.labeled_field(
                             "工单标题",
@@ -1287,71 +1297,6 @@ impl Desktop {
                         ),
                     );
 
-                if let Some(err) = self.proposal_errors.get(&pid) {
-                    box_el = box_el.child(
-                        div()
-                            .p_2()
-                            .rounded_md()
-                            .bg(palette.surface)
-                            .border_1()
-                            .border_color(palette.danger)
-                            .text_xs()
-                            .text_color(palette.danger)
-                            .child(err.clone()),
-                    );
-                }
-
-                if let Some(WriteStatus::Uncertain { message, .. }) = write_status {
-                    let bot_reconcile = bot_id.to_owned();
-                    box_el = box_el.child(
-                        div()
-                            .p_2()
-                            .rounded_md()
-                            .bg(palette.surface)
-                            .border_1()
-                            .border_color(palette.warning)
-                            .flex()
-                            .flex_col()
-                            .gap_2()
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(palette.warning)
-                                    .child(format!(
-                                        "提案操作结果未确认（{message}）。切勿盲目重复派发，请先刷新对账确认当前状态。"
-                                    )),
-                            )
-                            .child(
-                                Button::new(SharedString::from(format!("prop-reconcile-{pid}")))
-                                    .label("刷新对账")
-                                    .small()
-                                    .w_auto()
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.send(
-                                            Command::LoadBotThread {
-                                                bot_id: bot_reconcile.clone(),
-                                                before: None,
-                                                limit: Some(50),
-                                            },
-                                            cx,
-                                        );
-                                    })),
-                            ),
-                    );
-                } else if let Some(WriteStatus::Refused { message }) = write_status {
-                    box_el = box_el.child(
-                        div()
-                            .p_2()
-                            .rounded_md()
-                            .bg(palette.surface)
-                            .border_1()
-                            .border_color(palette.danger)
-                            .text_xs()
-                            .text_color(palette.danger)
-                            .child(format!("操作被节点拒绝：{message}")),
-                    );
-                }
-
                 let bot_dispatch = bot_id.to_owned();
                 let pid_dispatch = pid.clone();
                 let bot_dismiss = bot_id.to_owned();
@@ -1376,7 +1321,6 @@ impl Desktop {
                                             bot_dismiss.clone(),
                                             pid_dismiss.clone(),
                                             BotDecision::Dismiss,
-                                            false,
                                             cx,
                                         );
                                     })),
@@ -1402,7 +1346,6 @@ impl Desktop {
                                             bot_dispatch.clone(),
                                             pid_dispatch.clone(),
                                             BotDecision::Dispatch,
-                                            false,
                                             cx,
                                         );
                                     })),
@@ -1446,18 +1389,24 @@ impl Desktop {
                 )
                 .into_any_element(),
             ProposalState::Dispatching => {
+                let in_flight = write_status.is_some_and(WriteStatus::is_in_flight);
+                let is_uncertain = write_status.is_some_and(WriteStatus::is_uncertain);
                 let bot_refresh = bot_id.to_owned();
                 let tid_opt = proposal.ticket_id.clone();
-                let resume = proposal
-                    .decision_ref
-                    .as_ref()
-                    .map(|reference| BotDecideRequest {
-                        bot_id: bot_id.to_owned(),
-                        proposal_id: proposal.proposal_id.clone(),
-                        call_ref: reference.clone(),
-                        decision: BotDecision::Dispatch,
-                        draft: Some(proposal.draft.clone()),
-                    });
+                let resume = (!is_uncertain)
+                    .then(|| {
+                        proposal
+                            .decision_ref
+                            .as_ref()
+                            .map(|reference| BotDecideRequest {
+                                bot_id: bot_id.to_owned(),
+                                proposal_id: proposal.proposal_id.clone(),
+                                call_ref: reference.clone(),
+                                decision: BotDecision::Dispatch,
+                                draft: Some(proposal.draft.clone()),
+                            })
+                    })
+                    .flatten();
                 let subtitle = match &tid_opt {
                     Some(tid) => format!(
                         "工单 {} 正在等待确认。继续派发会先检查目标设备，只在它未收到工单时补发。",
@@ -1465,7 +1414,7 @@ impl Desktop {
                     ),
                     None => "正在向目标节点派发工单，请勿重复提交。".into(),
                 };
-                div()
+                let mut card = div()
                     .p_3()
                     .rounded_md()
                     .bg(palette.surface_muted)
@@ -1494,53 +1443,60 @@ impl Desktop {
                                 },
                             )),
                     )
-                    .child(div().text_xs().text_color(palette.warning).child(subtitle))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_wrap()
-                            .gap_2()
-                            .child(
-                                Button::new(SharedString::from(format!(
-                                    "prop-dispatching-sync-{pid}"
-                                )))
+                    .child(div().text_xs().text_color(palette.warning).child(subtitle));
+
+                if let Some(status) = write_status
+                    && let Some(banner) = self.render_uncertain_write_banner(
+                        &format!("prop-dispatching-{pid}"),
+                        write_key.clone(),
+                        status,
+                        palette,
+                        cx,
+                    )
+                {
+                    card = card.child(banner);
+                }
+
+                card.child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .gap_2()
+                        .child(
+                            Button::new(SharedString::from(format!("prop-dispatching-sync-{pid}")))
                                 .label("刷新状态")
                                 .small()
                                 .w_auto()
                                 .disabled(!self.state.connected)
-                                .on_click(cx.listener(
-                                    move |this, _, _, cx| {
-                                        this.send(
-                                            Command::LoadBotThread {
-                                                bot_id: bot_refresh.clone(),
-                                                before: None,
-                                                limit: Some(50),
-                                            },
-                                            cx,
-                                        );
-                                    },
-                                )),
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.send(
+                                        Command::LoadBotThread {
+                                            bot_id: bot_refresh.clone(),
+                                            before: None,
+                                            limit: Some(50),
+                                        },
+                                        cx,
+                                    );
+                                })),
+                        )
+                        .when_some(resume, |row, req| {
+                            row.child(
+                                Button::new(SharedString::from(format!("prop-resume-{pid}")))
+                                    .label(if in_flight {
+                                        "检查中…"
+                                    } else {
+                                        "检查并继续派发"
+                                    })
+                                    .small()
+                                    .w_auto()
+                                    .disabled(!self.state.connected || in_flight)
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.resume_dispatching_proposal(req.clone(), cx);
+                                    })),
                             )
-                            .when_some(resume, |row, req| {
-                                row.child(
-                                    Button::new(SharedString::from(format!("prop-resume-{pid}")))
-                                        .label("检查并继续派发")
-                                        .small()
-                                        .w_auto()
-                                        .disabled(!self.state.connected)
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.send(
-                                                Command::DecideBotProposal {
-                                                    req: req.clone(),
-                                                    is_manual_retry: true,
-                                                },
-                                                cx,
-                                            );
-                                        })),
-                                )
-                            }),
-                    )
-                    .into_any_element()
+                        }),
+                )
+                .into_any_element()
             }
             ProposalState::Linked => {
                 if let Some(summary) = &proposal.ticket {
@@ -1677,11 +1633,9 @@ impl Desktop {
                                 .w_auto()
                                 .disabled(!self.state.connected || cancel_busy)
                                 .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.send(
-                                        Command::CancelTicket {
-                                            ticket_id: tid_cancel.clone(),
-                                            reason: Some("cancelled from desktop".into()),
-                                        },
+                                    this.cancel_ticket(
+                                        tid_cancel.clone(),
+                                        Some("cancelled from desktop".into()),
                                         cx,
                                     );
                                 })),
@@ -1807,150 +1761,85 @@ impl Desktop {
             .flex_col()
             .gap_2();
 
-        if let Some(WriteStatus::Uncertain { message, .. }) = write_status {
-            let bot_refresh = bot_id.to_owned();
-            let bot_discard = bot_id.to_owned();
-            let clear_key = write_key.clone();
-            dock = dock.child(
-                div()
-                    .p_2()
-                    .rounded_md()
-                    .bg(palette.surface_muted)
-                    .border_1()
-                    .border_color(palette.warning)
-                    .flex()
-                    .flex_col()
-                    .gap_2()
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(palette.warning)
-                            .child(format!(
-                                "上次发送结果未确认（{message}）。草稿与原 call_ref 已保留，系统不会自动重发；请先刷新确认消息是否已送达。"
-                            )),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_wrap()
-                            .gap_2()
-                            .child(
-                                Button::new("bot-send-reconcile")
-                                    .label("刷新确认")
-                                    .small()
-                                    .w_auto()
-                                    .disabled(!self.state.connected)
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.send(
-                                            Command::LoadBotThread {
-                                                bot_id: bot_refresh.clone(),
-                                                before: None,
-                                                limit: Some(50),
-                                            },
-                                            cx,
-                                        );
-                                    })),
-                            )
-                            .child(
-                                Button::new("bot-send-manual-retry")
-                                    .label("使用原 call_ref 重发")
-                                    .small()
-                                    .w_auto()
-                                    .disabled(!self.state.connected || in_flight || empty)
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.submit_composer(BotIntent::Chat, true, cx);
-                                    })),
-                            )
-                            .child(
-                                Button::new("bot-send-discard-uncertain")
-                                    .label("解除锁定（保留草稿）")
-                                    .ghost()
-                                    .small()
-                                    .w_auto()
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        let scope = this.state.network_scope_key();
-                                        this.drafts.mark_refused(
-                                            &scope,
-                                            &ChatTarget::Bot(bot_discard.clone()),
-                                        );
-                                        this.send(Command::ClearWriteState(clear_key.clone()), cx);
-                                    })),
-                            ),
-                    ),
-            );
-        } else if let Some(WriteStatus::Refused { message }) = write_status {
-            dock = dock.child(
-                div()
-                    .p_2()
-                    .rounded_md()
-                    .bg(palette.surface_muted)
-                    .border_1()
-                    .border_color(palette.danger)
-                    .text_xs()
-                    .text_color(palette.danger)
-                    .child(format!("发送失败（草稿已保留）：{message}")),
-            );
+        if let Some(status) = write_status
+            && let Some(banner) = self.render_uncertain_write_banner(
+                &format!("bot-send-{bot_id}"),
+                write_key.clone(),
+                status,
+                palette,
+                cx,
+            )
+        {
+            dock = dock.child(banner);
         }
 
-        dock = dock
-            .child(
-                Textarea::new(&self.composer)
-                    .min_h(px(76.))
-                    .aria_label("输入对话消息"),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .justify_between()
-                    .items_center()
-                    .gap_2()
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(palette.text_muted)
-                            .child(if in_flight {
-                                "正在提交消息…"
-                            } else if reply_pending {
-                                "等待 Bot 回复中"
-                            } else if !self.state.connected {
-                                "离线（草稿仅暂存于本机）"
-                            } else {
-                                "Enter 发送对话 · Shift+Enter 换行"
-                            }),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_wrap()
-                            .gap_2()
-                            .child(
-                                Button::new("composer-send-ticket-draft")
-                                    .label("生成工单草稿")
-                                    .small()
-                                    .w_auto()
-                                    .disabled(
-                                        !self.state.connected || in_flight || is_uncertain || empty,
-                                    )
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.submit_composer(BotIntent::Ticket, false, cx);
-                                    })),
-                            )
-                            .child(
-                                Button::new("composer-send-chat")
-                                    .label(if in_flight { "发送中…" } else { "发送" })
-                                    .primary()
-                                    .small()
-                                    .w_auto()
-                                    .disabled(
-                                        !self.state.connected || in_flight || is_uncertain || empty,
-                                    )
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.submit_composer(BotIntent::Chat, false, cx);
-                                    })),
-                            ),
-                    ),
-            );
+        if !is_uncertain {
+            dock = dock
+                .child(
+                    Textarea::new(&self.composer)
+                        .min_h(px(76.))
+                        .aria_label("输入对话消息"),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .justify_between()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(palette.text_muted)
+                                .child(if in_flight {
+                                    "正在提交消息…"
+                                } else if reply_pending {
+                                    "等待 Bot 回复中"
+                                } else if !self.state.connected {
+                                    "离线（草稿仅暂存于本机）"
+                                } else {
+                                    "Enter 发送对话 · Shift+Enter 换行"
+                                }),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_wrap()
+                                .gap_2()
+                                .child(
+                                    Button::new("composer-send-ticket-draft")
+                                        .label("生成工单草稿")
+                                        .small()
+                                        .w_auto()
+                                        .disabled(
+                                            !self.state.connected
+                                                || in_flight
+                                                || is_uncertain
+                                                || empty,
+                                        )
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.submit_composer(BotIntent::Ticket, cx);
+                                        })),
+                                )
+                                .child(
+                                    Button::new("composer-send-chat")
+                                        .label(if in_flight { "发送中…" } else { "发送" })
+                                        .primary()
+                                        .small()
+                                        .w_auto()
+                                        .disabled(
+                                            !self.state.connected
+                                                || in_flight
+                                                || is_uncertain
+                                                || empty,
+                                        )
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.submit_composer(BotIntent::Chat, cx);
+                                        })),
+                                ),
+                        ),
+                );
+        }
 
         dock.into_any_element()
     }
@@ -2197,7 +2086,7 @@ impl Desktop {
                             .w_auto()
                             .disabled(self.state.chat_busy || empty)
                             .on_click(cx.listener(|this, _, _, cx| {
-                                this.submit_composer(BotIntent::Chat, false, cx);
+                                this.submit_composer(BotIntent::Chat, cx);
                             })),
                     ),
             );
@@ -2211,6 +2100,124 @@ impl Desktop {
             .child(div().flex_1().min_h_0().overflow_y_scrollbar().child(body))
             .child(footer)
             .into_any_element()
+    }
+
+    pub(crate) fn render_uncertain_write_banner(
+        &self,
+        id_prefix: &str,
+        write_key: WriteKey,
+        status: &WriteStatus,
+        palette: Palette,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        match status {
+            WriteStatus::InFlight { .. } => None,
+            WriteStatus::Refused { message } => Some(
+                div()
+                    .p_2()
+                    .rounded_md()
+                    .bg(palette.surface_muted)
+                    .border_1()
+                    .border_color(palette.danger)
+                    .text_xs()
+                    .text_color(palette.danger)
+                    .child(format!("操作被节点拒绝：{message}"))
+                    .into_any_element(),
+            ),
+            WriteStatus::Uncertain {
+                frozen,
+                message,
+                reconciling,
+                reconcile_note,
+                ..
+            } => {
+                let can_retry = status.can_manual_retry(
+                    self.state.connected,
+                    self.state.connected_node_id.as_deref(),
+                    self.state.network_generation,
+                );
+                let block_reason = status.retry_block_reason(
+                    self.state.connected,
+                    self.state.connected_node_id.as_deref(),
+                    self.state.network_generation,
+                );
+                let guidance = reconcile_note.clone().or(block_reason);
+                let key_reconcile = write_key.clone();
+                let key_retry = write_key.clone();
+                let key_discard = write_key;
+
+                let mut box_el = div()
+                    .p_3()
+                    .rounded_md()
+                    .bg(palette.surface_muted)
+                    .border_1()
+                    .border_color(palette.warning)
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(palette.warning)
+                            .child(format!("上次提交结果未确认：{message}")),
+                    );
+
+                for line in frozen.payload.summary_lines(&frozen.accepting_node_id) {
+                    box_el =
+                        box_el.child(div().text_xs().text_color(palette.foreground).child(line));
+                }
+
+                if let Some(note) = guidance {
+                    box_el = box_el.child(div().text_xs().text_color(palette.muted).child(note));
+                }
+
+                let mut actions = div()
+                    .flex()
+                    .flex_wrap()
+                    .gap_2()
+                    .child(
+                        Button::new(SharedString::from(format!("{id_prefix}-reconcile")))
+                            .label(if *reconciling {
+                                "对账中…"
+                            } else {
+                                "刷新对账"
+                            })
+                            .small()
+                            .w_auto()
+                            .disabled(!self.state.connected || *reconciling)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.send(Command::ReconcileWrite(key_reconcile.clone()), cx);
+                            })),
+                    )
+                    .child(
+                        Button::new(SharedString::from(format!("{id_prefix}-manual-retry")))
+                            .label("使用原参数重试")
+                            .primary()
+                            .small()
+                            .w_auto()
+                            .disabled(!can_retry)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.send(Command::RetryWrite(key_retry.clone()), cx);
+                            })),
+                    );
+
+                if status.can_discard() {
+                    actions = actions.child(
+                        Button::new(SharedString::from(format!("{id_prefix}-discard")))
+                            .label("放弃原请求")
+                            .ghost()
+                            .small()
+                            .w_auto()
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.send(Command::DiscardWrite(key_discard.clone()), cx);
+                            })),
+                    );
+                }
+
+                Some(box_el.child(actions).into_any_element())
+            }
+        }
     }
 
     pub(crate) fn labeled_field(

@@ -388,6 +388,23 @@ impl Store {
         })
     }
 
+    /// Recent completions can belong to proposals much older than the latest page of chat.
+    pub(crate) fn bot_results(&self, network: &str, bot: &str) -> Result<Vec<BotMessage>> {
+        let mut stmt = self.connection.prepare(
+            "SELECT t.ticket_id FROM bot_proposals p JOIN tickets t USING (network_id,ticket_id)
+             WHERE p.network_id=? AND p.bot_id=? AND p.decision='dispatch' AND t.state IN ('finished','cancelled')
+             ORDER BY t.updated_at_ms DESC, t.ticket_id DESC LIMIT 12",
+        )?;
+        let ids = stmt.query_map(params![network, bot], |r| r.get::<_, String>(0))?;
+        let mut reports = Vec::new();
+        for id in ids {
+            if let Some(detail) = self.ticket_get(network, &id?)? {
+                reports.push(ticket_report(&detail));
+            }
+        }
+        Ok(reports)
+    }
+
     // Read both signed facts at display time. Either can arrive first, and a restart or
     // reconnect never has to issue a second model call to deliver a completion report.
     fn bot_cards(
@@ -420,31 +437,7 @@ impl Store {
                 _ => bail!("invalid Bot proposal state"),
             };
             if let Some(detail) = ticket.as_ref().filter(|ticket| ticket.state.is_terminal()) {
-                let status = match (detail.state, detail.outcome) {
-                    (TicketState::Cancelled, _) => "已取消",
-                    (_, Some(TicketOutcome::Completed)) => "已完成",
-                    (_, Some(TicketOutcome::Rejected)) => "已拒绝",
-                    _ => "执行失败",
-                };
-                let result = detail
-                    .failure_reason
-                    .as_deref()
-                    .or(detail.cancel_reason.as_deref())
-                    .unwrap_or(&detail.result_text);
-                let excerpt: String = result.chars().take(1500).collect();
-                let more = if excerpt.len() < result.len() {
-                    "…（完整内容见工单）"
-                } else {
-                    ""
-                };
-                reports.push(BotMessage {
-                    call_ref: None,
-                    message_id: format!("report-{}", detail.ticket_id),
-                    role: BotRole::Assistant,
-                    content: format!("工单「{}」{status}\n{excerpt}{more}", detail.title),
-                    created_at_ms: detail.finished_at_ms.unwrap_or(detail.updated_at_ms),
-                    proposals: vec![],
-                });
+                reports.push(ticket_report(detail));
             }
             proposals.push(BotProposal {
                 decision_ref: row.get(4)?,
@@ -456,6 +449,34 @@ impl Store {
             });
         }
         Ok((proposals, reports))
+    }
+}
+
+fn ticket_report(detail: &TicketDetail) -> BotMessage {
+    let status = match (detail.state, detail.outcome) {
+        (TicketState::Cancelled, _) => "已取消",
+        (_, Some(TicketOutcome::Completed)) => "已完成",
+        (_, Some(TicketOutcome::Rejected)) => "已拒绝",
+        _ => "执行失败",
+    };
+    let result = detail
+        .failure_reason
+        .as_deref()
+        .or(detail.cancel_reason.as_deref())
+        .unwrap_or(&detail.result_text);
+    let excerpt: String = result.chars().take(1500).collect();
+    let more = if excerpt.len() < result.len() {
+        "…（完整内容见工单）"
+    } else {
+        ""
+    };
+    BotMessage {
+        call_ref: None,
+        message_id: format!("report-{}", detail.ticket_id),
+        role: BotRole::Assistant,
+        content: format!("工单「{}」{status}\n{excerpt}{more}", detail.title),
+        created_at_ms: detail.finished_at_ms.unwrap_or(detail.updated_at_ms),
+        proposals: vec![],
     }
 }
 

@@ -143,9 +143,6 @@ impl Runtime {
             !params.prompt.trim().is_empty() && params.prompt.len() <= MAX_TICKET_PROMPT_BYTES,
             "invalid ticket prompt"
         );
-        if let Some(iso) = params.isolation.as_deref() {
-            ensure!(iso == "worktree", "isolation takes only 'worktree'");
-        }
         if target == local_id {
             self.accept_local_ticket(network, dispatcher, call_ref, params)
                 .await
@@ -194,6 +191,11 @@ impl Runtime {
             }
         }
 
+        // A requested worktree must never silently run against the original checkout.
+        ensure!(
+            params.isolation.is_none(),
+            "ticket isolation is unavailable; no execution was started"
+        );
         let cwd = validate_root_cwd(self, &params.cwd)?;
         let (provider, bin, default_model, env) =
             resolve_execution_provider(self, params.agent.as_deref())?;
@@ -381,6 +383,47 @@ impl Runtime {
             .read("ticket.get", move |s| s.ticket_get(&net_get, &tid_get))
             .await?
             .context("created ticket missing")
+    }
+
+    /// A bounded, possibly lagging list cannot prove that the target never accepted a write.
+    pub(super) async fn ticket_receipt(
+        &self,
+        network: &str,
+        target: &str,
+        reference: &str,
+    ) -> Result<Option<TicketSummary>> {
+        vibeface_protocol::validate_id(reference).map_err(anyhow::Error::msg)?;
+        self.membership_state().await?.project()?.node(target)?;
+        let id = ticket_id_for(target, reference);
+        let net = network.to_owned();
+        let lookup = id.clone();
+        let known = self
+            .store
+            .read("ticket.receipt", move |s| s.ticket_get(&net, &lookup))
+            .await?;
+        if known.is_some() || target == self.identity.device_id()? {
+            return Ok(known.map(Into::into));
+        }
+        let mut payload = json!({"type": "ticket_received", "call_ref": reference});
+        let reply = self
+            .peer_rpc_readonly(network, target, &mut payload)
+            .await?;
+        let receipt: Option<TicketSummary> = serde_json::from_value(
+            reply
+                .get("ticket")
+                .cloned()
+                .context("missing ticket receipt")?,
+        )?;
+        if let Some(ticket) = &receipt {
+            ensure!(
+                ticket.ticket_id == id
+                    && ticket.target_node == target
+                    && ticket.call_ref == reference,
+                "unexpected ticket receipt"
+            );
+            self.wake_sync(target);
+        }
+        Ok(receipt)
     }
 
     pub(crate) async fn ticket_list(
@@ -803,6 +846,120 @@ mod tests {
             assert_eq!(meta.permissions().mode() & 0o777, 0o600);
         }
 
+        node.shutdown().await;
+        let _ = std::fs::remove_dir_all(dir);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn interrupted_bot_handoff_only_runs_once_after_explicit_continuation() -> Result<()> {
+        use crate::model::bots::*;
+        use std::os::unix::fs::PermissionsExt;
+        use vibeface_protocol::bots::{BotDecideRequest, BotDecision, BotThread, ProposalState};
+
+        let dir = std::env::temp_dir().join(format!("vf-handoff-{}", uuid::Uuid::new_v4()));
+        let ws = dir.join("project");
+        std::fs::create_dir_all(&ws)?;
+        let fake = dir.join("controlled-agent");
+        std::fs::write(
+            &fake,
+            r#"#!/bin/sh
+cat >/dev/null
+echo started >> attempts
+echo '{"type":"item.completed","item":{"type":"agent_message","text":"compiled"}}'
+"#,
+        )?;
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o700))?;
+        let mut cfg = Config::local("127.0.0.1:0".parse()?, vec![ws.clone()], false);
+        cfg.bins.insert(Provider::Codex, fake);
+        cfg.providers.execution.insert(Provider::Codex);
+        let identity = init_test_node(&dir, &cfg)?;
+        let id = identity.device_id()?;
+        let net = identity.sign_network_fixture(1, vec![id.clone()])?;
+        let network = net.genesis.network_id.clone();
+        let node = Arc::new(Runtime::open(&dir).await?);
+        node.install_membership(net).await?;
+        let bot = node
+            .bot_rpc(
+                &network,
+                "bot_create",
+                json!({
+                    "name":"Builder", "call_ref":"new", "cwd":ws, "target_node":id
+                }),
+            )
+            .await?;
+        let bot_id = bot["bot_id"].as_str().unwrap().to_owned();
+        let read = || async {
+            let result = node
+                .bot_rpc(&network, "bot_get", json!({"bot_id":bot_id}))
+                .await?;
+            Ok::<BotThread, anyhow::Error>(serde_json::from_value(result)?)
+        };
+        node.bot_rpc(
+            &network,
+            "bot_send",
+            json!({
+                "bot_id":bot_id, "intent":"ticket", "content":"build", "call_ref":"draft"
+            }),
+        )
+        .await?;
+        let proposal = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            loop {
+                let thread = read().await?;
+                if let Some(proposal) = thread.messages.into_iter().flat_map(|m| m.proposals).next()
+                {
+                    break Ok::<_, anyhow::Error>(proposal);
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        })
+        .await??;
+        let request = BotDecideRequest {
+            bot_id: bot_id.clone(),
+            proposal_id: proposal.proposal_id.clone(),
+            decision: BotDecision::Dispatch,
+            call_ref: "confirmed".into(),
+            draft: Some(proposal.draft),
+        };
+        let expected = ticket_id_for(&id, &dispatch_ref(&proposal.proposal_id));
+        let args = serde_json::to_value(&request)?;
+        let net = network.clone();
+        // Simulate interruption after committing the decision but before contacting the target.
+        node.store
+            .call("fixture.claim", move |s| {
+                s.append_bot(&identity, &net, BotRecord::Decision { request })
+            })
+            .await?;
+        let initial = read().await?;
+        let card = &initial.messages[1].proposals[0];
+        assert_eq!(card.state, ProposalState::Dispatching);
+        assert_eq!(card.ticket_id.as_deref(), Some(expected.as_str()));
+        assert!(!ws.join("attempts").exists());
+
+        let (one, two) = tokio::join!(
+            node.bot_rpc(&network, "bot_decide", args.clone()),
+            node.bot_rpc(&network, "bot_decide", args.clone()),
+        );
+        one?;
+        two?;
+        let detail = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            loop {
+                let ticket = node.ticket_get(&network, &expected).await?;
+                if ticket.state.is_terminal() {
+                    break Ok::<_, anyhow::Error>(ticket);
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        })
+        .await??;
+        assert_eq!(detail.outcome, Some(TicketOutcome::Completed));
+        node.bot_rpc(&network, "bot_decide", args).await?;
+        assert_eq!(std::fs::read_to_string(ws.join("attempts"))?, "started\n");
+        assert_eq!(
+            read().await?.messages[1].proposals[0].state,
+            ProposalState::Linked
+        );
         node.shutdown().await;
         let _ = std::fs::remove_dir_all(dir);
         Ok(())

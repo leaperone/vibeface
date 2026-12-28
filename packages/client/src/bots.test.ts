@@ -7,13 +7,11 @@ import {
   createCallRef,
   decideBotProposal,
   diffBotFormAgainstProfile,
-  findTicketByCallRef,
   getBot,
   isAbsoluteCwd,
   isTicketTerminal,
   listBots,
   proposalAwaitingSync,
-  reconcileTicketWrite,
   resolveTargetNode,
   sendBotMessage,
   updateBot,
@@ -445,7 +443,7 @@ test('proposalAwaitingSync distinguishes dispatching and unhydrated linked ticke
   assert.equal(proposalAwaitingSync(pending), false)
 })
 
-test('buildRetryTicketInput and reconcileTicketWrite enforce terminal retry safety and call_ref lookup', async () => {
+test('buildRetryTicketInput requires terminal state and a new request reference', () => {
   const openDetail: TicketDetail = {
     ...sampleTicket,
     state: 'open',
@@ -475,20 +473,4 @@ test('buildRetryTicketInput and reconcileTicketWrite enforce terminal retry safe
     agent: 'codex',
     call_ref: 'retry-ref-1',
   })
-
-  assert.equal(findTicketByCallRef([sampleTicket], 'ref-1')?.ticket_id, sampleTicket.ticket_id)
-  assert.equal(findTicketByCallRef([sampleTicket], 'missing-ref'), null)
-
-  const rpc = async (method: string, params: Record<string, unknown>) => {
-    assert.equal(method, 'ticket_list')
-    assert.equal('state' in params, false)
-    return { tickets: [sampleTicket] }
-  }
-  const found = await reconcileTicketWrite(rpc, 'ref-1')
-  assert.equal(found.status, 'found')
-  if (found.status === 'found') {
-    assert.equal(found.ticket.ticket_id, sampleTicket.ticket_id)
-  }
-  const notFound = await reconcileTicketWrite(rpc, 'ref-other')
-  assert.equal(notFound.status, 'not_found')
 })

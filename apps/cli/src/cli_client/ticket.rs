@@ -33,17 +33,18 @@ pub enum TicketCommand {
         #[arg(long)]
         effort: Option<String>,
         #[arg(long)]
-        isolation: Option<String>,
-        #[arg(long)]
         call_ref: Option<String>,
     },
     /// List linear tickets.
     List {
         #[arg(long)]
         state: Option<String>,
-        /// Target Node device ID (defaults to the connected Node).
+        /// Only list tickets on this Node.
         #[arg(long)]
         target_node: Option<String>,
+        /// Check the original submission on its target, even if it has not synced yet.
+        #[arg(long, requires = "target_node", conflicts_with = "state")]
+        call_ref: Option<String>,
         #[arg(long, default_value_t = 50)]
         limit: usize,
     },
@@ -79,7 +80,6 @@ pub async fn run(options: TicketOptions) -> Result<()> {
             agent,
             model,
             effort,
-            isolation,
             call_ref,
         } => {
             let detail = client
@@ -91,7 +91,7 @@ pub async fn run(options: TicketOptions) -> Result<()> {
                     agent,
                     model,
                     effort,
-                    isolation,
+                    isolation: None,
                     call_ref,
                 })
                 .await?;
@@ -100,8 +100,17 @@ pub async fn run(options: TicketOptions) -> Result<()> {
         TicketCommand::List {
             state,
             target_node,
+            call_ref,
             limit,
         } => {
+            if let Some(reference) = call_ref {
+                let target = target_node
+                    .as_deref()
+                    .ok_or_else(|| anyhow::anyhow!("missing target"))?;
+                let receipt = client.ticket_receipt(target, &reference).await?;
+                return profile
+                    .print(&json!({ "tickets": receipt.into_iter().collect::<Vec<_>>() }));
+            }
             let parsed_state = state
                 .as_deref()
                 .map(|s| s.parse::<TicketState>())

@@ -82,11 +82,11 @@ shutil.copyfile(source / name, dest)
 if '-w' in args: print('200',end='')
 """)
     curl.chmod(0o700)
-    return info, mock
+    return info, mock, archive
 
 
 def install(root, cli, core):
-    info, mock = staging(root, cli, core)
+    info, mock, archive = staging(root, cli, core)
     folder, commands = root / "installed release", root / "command path"
     command = ["bash", str(ROOT / "install.sh"), "--json", "--channel", info["channel"],
                "--install-root", str(folder), "--bin-dir", str(commands)]
@@ -97,13 +97,21 @@ def install(root, cli, core):
     require(receipt["status"] == "installed" and receipt["version"] == info["version"], "invalid install receipt")
     entry = Path(receipt["cli"])
     require(entry.is_absolute() and entry.samefile(commands / "vibeface"), "wrong installed CLI")
+    require(receipt["next_command"] == [str(entry), "init", "--json"], "invalid unattended next command")
+    capabilities = subprocess.run([entry, "client", "--json", "capabilities"], stdin=subprocess.DEVNULL,
+                                  capture_output=True, timeout=30)
+    require(capabilities.returncode == 0, "installed CLI cannot describe its capabilities")
+    contract = json.loads(capabilities.stdout)["onboarding"]
+    required = {"init", "node_status", "create_network", "node_join", "node_join_status", "client_enroll"}
+    require(contract["non_interactive"] and required <= {item["name"] for item in contract["commands"]},
+            "installed CLI cannot discover unattended setup")
     require(stream_sha256(entry) == stream_sha256(cli), "installed CLI bytes differ")
     installed_core = entry.resolve().with_name("vibeface-core")
     require(stream_sha256(installed_core) == stream_sha256(core), "installed Core bytes differ")
     duplicate = subprocess.run(command, stdin=subprocess.DEVNULL, capture_output=True, env=env, timeout=60)
     require(duplicate.returncode != 0 and not duplicate.stdout and json.loads(duplicate.stderr)["status"] != "installed",
             "occupied installation did not fail safely")
-    return entry, installed_core, info
+    return entry, installed_core, info, archive
 
 
 class InstalledNode(LinearNode):
@@ -123,11 +131,13 @@ class InstalledNode(LinearNode):
         result = self.cli(*args, input_text="", check=False)
         require(result.returncode == 0 and json.loads(result.stdout)["disposition"] == "initialized",
                 "unattended init failed")
+        self.initial_device = json.loads(result.stdout)["device_id"]
         identity = stream_sha256(self.data_dir / "identity.json")
         repeated = self.cli(*args, input_text="", check=False)
         require(stream_sha256(self.data_dir / "identity.json") == identity, "init replaced an identity")
         require(repeated.returncode == 0 and json.loads(repeated.stdout)["disposition"] == "already_initialized",
                 "repeat init did not identify the existing Node")
+        require(json.loads(repeated.stdout)["device_id"] == self.initial_device, "init receipt changed identity")
         if "--no-web" in self.extra_init_args:
             self.url = f"http://127.0.0.1:{self.local_port}"
 
@@ -159,13 +169,25 @@ def enroll_client(owner, root):
     finally:
         link.unlink(missing_ok=True)
 
-    def resume():
-        snapshot = enroll("enroll", "--resume", "--no-wait")
+    def resume(*args):
+        snapshot = enroll("enroll", "--resume", "--no-wait", *args)
         require(snapshot["client_id"] == request["client_id"] and snapshot["join_id"] == request["join_id"],
                 "resuming enrollment changed the client or request ID")
         return snapshot
 
-    approve(owner, request["client_id"], lambda: resume().get("code"), root, join_id=request["join_id"])
+    def protected_code():
+        path = root / "client-code"
+        receipt = resume("--code-output", str(path))
+        require("code" not in receipt, "client confirmation code leaked into its receipt")
+        if not receipt.get("code_saved"):
+            return None
+        try:
+            require(path.is_file() and not path.stat().st_mode & 0o077, "unsafe client code permissions")
+            return path.read_text().strip()
+        finally:
+            path.unlink(missing_ok=True)
+
+    approve(owner, request["client_id"], protected_code, root, join_id=request["join_id"])
     joined = wait_for_deadline("completed client enrollment",
                                lambda: state if (state := resume())["joined"] else None, timeout=30)
     require(joined["network_id"] == owner.network_id, "client joined a different network")
@@ -188,6 +210,9 @@ def exercise_network(root, entry, core, *, headless=False):
         for node in (owner, joining):
             node.init()
             node.start()
+            status = json.loads(node.cli("status", "--json", "--data-dir", str(node.data_dir), input_text="").stdout)
+            require(status["status"] == "running" and status["device_id"] == node.initial_device == node.device_id,
+                    "installed Node does not match its initialization receipt")
             if headless:
                 with socket.socket() as probe:
                     probe.settimeout(1)
@@ -241,17 +266,25 @@ def run(options):
         for key in list(os.environ):
             if key.startswith(("VIBEFACE_", "OPENAI_", "ANTHROPIC_", "CODEX_", "CLAUDE_", "XDG_")):
                 del os.environ[key]
-        entry, core, info = install(root, options.binary.resolve(strict=True), options.core_binary.resolve(strict=True))
+        entry, core, info, archive = install(root, options.binary.resolve(strict=True),
+                                            options.core_binary.resolve(strict=True))
         print("PASS sealed package installation and overwrite protection", flush=True)
         for mode in ("web", "headless"):
             scenario = root / mode
             scenario.mkdir(mode=0o700)
             print(f"Checking {mode} setup through the installed CLI", flush=True)
             exercise_network(scenario, entry, core, headless=mode == "headless")
+        if options.keep_package:
+            # Only retain the two pre-install files. The fixture identities and mock metadata stay private.
+            bundle = options.artifacts / "package"
+            bundle.mkdir(mode=0o700)
+            for path in (archive, archive.with_name(archive.name + ".sha256")):
+                os.link(path, bundle / path.name)
         private_json(options.artifacts / "agent-setup.json", {
             "status": "passed", "source": info["source_commit"], "channel": info["channel"],
             "cli": stream_sha256(entry), "core": stream_sha256(core), "nodes": 4, "clients": 4,
             "modes": ["web", "headless"],
+            "archive_sha256": stream_sha256(archive),
             "release_transport": "local fixture", "interactive_prompts": 0,
         })
 
@@ -261,4 +294,5 @@ if __name__ == "__main__":
     parser.add_argument("--binary", type=Path, required=True)
     parser.add_argument("--core-binary", type=Path, required=True)
     parser.add_argument("--artifacts", type=Path, required=True)
+    parser.add_argument("--keep-package", action="store_true", help="Keep the tested archive and its checksum")
     run(parser.parse_args())

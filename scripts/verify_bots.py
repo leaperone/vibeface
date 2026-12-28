@@ -77,6 +77,10 @@ def pair(owner, peer):
     link = folder / "node-invite"
     invite(owner, link)
     try:
+        checked = peer.cli("client", "--data-dir", str(peer.data_dir), "--json", "node-join-check", "-",
+                           input_text=link.read_text(), check=False)
+        require(checked.returncode == 0 and json.loads(checked.stdout)["invite"] == "open",
+                "the invite was not available to this Node")
         started = peer.cli("join", "--data-dir", str(peer.data_dir), "--name", peer.name,
                            "--json", "--no-wait", "-", input_text=link.read_text(), check=False)
         require(started.returncode == 0, "joining Node refused admission")
@@ -178,6 +182,10 @@ def run_bot_checks(owner: LinearNode, run_dir: Path, record_check):
         wait_for_deadline("signed Bot replication", lambda: any(
             b["bot_id"] == bid for b in rpc(peer, "bot_list")["bots"]), timeout=50)
         require(read(peer)["bot"]["memory"] == "blue-harbor", "Bot memory missing on peer")
+        # Membership can be established before the first address exchange. Wait for actual sync.
+        missing = rpc(owner, "ticket_list", target_node=peer.device_id, call_ref="not-dispatched")
+        require(missing == {"tickets": []}, "remote target did not confirm missing receipt")
+        record_check("remote-receipt-after-sync")
         message = dict(bot_id=bid, call_ref="say-hello", content="hello")
         rpc(peer, "bot_send", **message)
         rpc(peer, "bot_send", **message)
@@ -192,6 +200,17 @@ def run_bot_checks(owner: LinearNode, run_dir: Path, record_check):
         require(proposed["state"] == "pending" and not (run_dir / "executions").exists(),
                 "unreviewed proposal started a task")
         draft = dict(proposed["draft"], target_node=peer.device_id, cwd=str(owner.workspace), agent="codex")
+        isolated = owner.cli("call", "--data-dir", str(owner.data_dir), "rpc", json.dumps({
+            **draft, "method": "ticket_create", "call_ref": "isolation-required", "isolation": "worktree",
+        }), check=False)
+        require(isolated.returncode != 0 and not rpc(owner, "ticket_list", target_node=peer.device_id,
+                                                     call_ref="isolation-required")["tickets"],
+                "a request requiring worktree isolation ran in the original directory")
+        collision = owner.cli("call", "--data-dir", str(owner.data_dir), "rpc", json.dumps({
+            **draft, "method": "ticket_create", "call_ref": "dispatch-" + proposed["proposal_id"],
+        }), check=False)
+        require(collision.returncode != 0 and not (run_dir / "executions").exists(),
+                "a direct ticket could claim the pending proposal's receipt")
         decide = dict(bot_id=bid, call_ref="confirm-build", proposal_id=proposed["proposal_id"],
                       decision="dispatch", draft=draft)
         rpc(peer, "bot_decide", **decide)
@@ -205,17 +224,25 @@ def run_bot_checks(owner: LinearNode, run_dir: Path, record_check):
         ticket = next(p["ticket"] for m in result["messages"] for p in m["proposals"] if p.get("ticket"))
         require(ticket["target_node"] == peer.device_id, "wrong target")
         tid = ticket["ticket_id"]
+        checked = owner.cli("ticket", *owner.client_args(), "list", "--target-node", peer.device_id,
+                            "--call-ref", ticket["call_ref"], input_text="", check=False)
+        require(checked.returncode == 0 and [t["ticket_id"] for t in json.loads(checked.stdout)["tickets"]] == [tid],
+                "CLI did not reconcile the original ticket receipt")
         require(rpc(owner, "ticket_get", ticket_id=tid)["result_text"] == "controlled build succeeded",
                 "missing terminal result")
         require(rpc(owner, "ticket_logs", ticket_id=tid)["lines"], "ticket logs unavailable")
         require(not (owner.data_dir / "ticket-logs" / f"{tid}.jsonl").exists(), "logs copied to Bot host")
+        await_thread(peer, completed)
         owner.stop()
-        owner.start()
-        await_thread(owner, completed)
-        rpc(owner, "bot_send", bot_id=bid, call_ref="result-question", content="ask-for-result")
+        rpc(peer, "bot_send", bot_id=bid, call_ref="offline-question", content="ask-for-result")
         await_thread(peer, lambda t: any(m["content"] == "I can see the completed build." for m in t["messages"]))
+        record_check("replica-continues-while-origin-is-offline")
+        owner.start()
+        await_thread(owner, lambda t: completed(t) and any(m.get("call_ref") == "offline-question" for m in t["messages"]))
+        rpc(owner, "bot_send", bot_id=bid, call_ref="result-question", content="ask-for-result")
+        await_thread(peer, lambda t: sum(m["content"] == "I can see the completed build." for m in t["messages"]) == 2)
         require((run_dir / "executions").read_text().splitlines() == ["ticket"], "task replayed")
-        require(len((run_dir / "turns").read_text().splitlines()) == 3, "turn replayed")
+        require(len((run_dir / "turns").read_text().splitlines()) == 4, "turn replayed")
         owner.verify_linear_log()
         peer.verify_linear_log()
         record_check("approved-remote-ticket-restart-and-follow-up")

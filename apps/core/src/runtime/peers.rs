@@ -653,15 +653,11 @@ impl Runtime {
                 Ok(json!({"ready":true}))
             }
             "ticket_received" => {
-                let id = ticket_id_for(&self.identity.device_id()?, field(input, "call_ref")?);
-                let net = network.to_owned();
-                let received = self
-                    .store
-                    .read("ticket.received", move |s| {
-                        Ok(s.ticket_get(&net, &id)?.is_some())
-                    })
+                let target = self.identity.device_id()?;
+                let ticket = self
+                    .ticket_receipt(network, &target, field(input, "call_ref")?)
                     .await?;
-                Ok(json!({"received":received}))
+                Ok(json!({"ticket":ticket}))
             }
             "ticket_dispatch" => {
                 let dispatcher = input["dispatcher"].as_str().unwrap_or(origin).to_owned();

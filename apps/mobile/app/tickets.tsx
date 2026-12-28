@@ -10,28 +10,32 @@ import {
   BOT_AGENTS,
   BOT_AGENT_LABELS,
   botErrorMessage,
-  createCallRef,
   isBotAgent,
-  isUncertainWriteError,
-  reconcileTicketWrite,
   resolveTargetNode,
   ticketStatusBadge,
   validateDispatchDraft,
   type BotAgent,
-  type PendingTicketWrite,
 } from '@vibeface/client/bots.ts'
 import { useDevice } from '@vibeface/client/identity/context.tsx'
 import { listNodes, type NodeInfo } from '@vibeface/client/nodes.ts'
 import {
-  createTicket,
+  IDLE_TICKET_SUBMISSION,
+  canExplicitReconcile,
+  canManualResubmit,
+  createTicketScope,
+  isTicketSubmissionBusy,
+  isTicketSubmissionGuarded,
+  ticketSubmissionStore,
+  toTicketSubmissionConnection,
+} from '@vibeface/client/ticket-submission.ts'
+import {
   listTickets,
-  type TicketCreateInput,
   type TicketState,
   type TicketSummary,
 } from '@vibeface/client/tickets.ts'
 import { router, useFocusEffect } from 'expo-router'
 import { ListChecks } from 'lucide-react-native'
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
 import { Pressable, ScrollView, View } from 'react-native'
 import { SafeAreaView } from 'react-native-safe-area-context'
 
@@ -51,8 +55,9 @@ const toneClass: Record<ReturnType<typeof ticketStatusBadge>['tone'], string> = 
 }
 
 export default function TicketsScreen() {
-  const { ready } = useDevice()
+  const { ready, displayScope } = useDevice()
   const networkId = ready?.principal.network_id ?? null
+  const activeNetworkId = networkId ?? displayScope?.network_id ?? null
   const [filter, setFilter] = useState<'all' | TicketState>('all')
   const [tickets, setTickets] = useState<TicketSummary[]>([])
   const [nodes, setNodes] = useState<NodeInfo[]>([])
@@ -66,16 +71,27 @@ export default function TicketsScreen() {
   const [targetNode, setTargetNode] = useState<string | null>(null)
   const [agent, setAgent] = useState<string>('codex')
   const [model, setModel] = useState('')
-  const [creating, setCreating] = useState(false)
   const [createError, setCreateError] = useState<string | null>(null)
-  const [pendingCreate, setPendingCreate] = useState<PendingTicketWrite | null>(null)
   const [createdTicket, setCreatedTicket] = useState<TicketSummary | null>(null)
 
   const reqSeq = useRef(0)
-  const activeNetworkRef = useRef<string | null>(networkId)
-  activeNetworkRef.current = networkId
-  const createInFlightRef = useRef(false)
-  const reconcileInFlightRef = useRef(false)
+  const activeNetworkRef = useRef<string | null>(activeNetworkId)
+  activeNetworkRef.current = activeNetworkId
+
+  const submissionScope = useMemo(
+    () => (activeNetworkId ? createTicketScope(activeNetworkId) : null),
+    [activeNetworkId],
+  )
+  const submissionConnection = useMemo(() => toTicketSubmissionConnection(ready), [ready])
+  const submission = useSyncExternalStore(
+    ticketSubmissionStore.subscribe,
+    () => ticketSubmissionStore.getEntry(submissionScope),
+    () => IDLE_TICKET_SUBMISSION,
+  )
+
+  useEffect(() => {
+    ticketSubmissionStore.syncConnection(submissionConnection)
+  }, [submissionConnection])
 
   const rpc = useCallback(
     (method: string, params: Record<string, unknown>) => ready!.rpc(method, params),
@@ -110,18 +126,23 @@ export default function TicketsScreen() {
     [ready, rpc, filter],
   )
 
-  // Clear all network-scoped state immediately when switching networks.
+  // Clear network-scoped view state when switching networks (preserves guarded session submission per network).
   useEffect(() => {
     reqSeq.current += 1
     setTickets([])
+    setLoading(false)
+    setTitle('')
+    setPrompt('')
+    setCwd('')
+    setModel('')
+    setAgent('codex')
     setNodes([])
     setError(null)
     setTargetNode(null)
     setCreateError(null)
-    setPendingCreate(null)
     setCreatedTicket(null)
     setShowCreate(false)
-  }, [networkId])
+  }, [activeNetworkId])
 
   useEffect(() => {
     if (!ready) return
@@ -151,150 +172,105 @@ export default function TicketsScreen() {
     }, [ready, refresh]),
   )
 
+  const frozenRequest = submission.kind !== 'idle' ? submission.request : null
+  const displayTitle = frozenRequest ? frozenRequest.title : title
+  const displayPrompt = frozenRequest ? frozenRequest.prompt : prompt
+  const displayCwd = frozenRequest ? frozenRequest.cwd : cwd
+  const displayTargetNode = frozenRequest ? frozenRequest.target_node : targetNode
+  const displayAgent = frozenRequest ? frozenRequest.agent : agent
+  const displayModel = frozenRequest ? (frozenRequest.model ?? '') : model
+
+  const guarded = isTicketSubmissionGuarded(submission)
+  const creating = submission.kind === 'submitting'
+  const reconciling = submission.kind === 'uncertain' && submission.phase === 'reconciling'
+  const submissionBusy = isTicketSubmissionBusy(submission)
+  const canReconcile = canExplicitReconcile(submission, submissionConnection)
+  const canResubmit = canManualResubmit(submission, submissionConnection)
+
   const agentOptions = useMemo(
     () => BOT_AGENTS.map((id: BotAgent) => ({ value: id as string, label: BOT_AGENT_LABELS[id] })),
     [],
   )
 
-  const resolvedTarget = useMemo(() => resolveTargetNode(targetNode, nodes), [targetNode, nodes])
+  const resolvedTarget = useMemo(() => resolveTargetNode(displayTargetNode, nodes), [displayTargetNode, nodes])
   const createBlocker = validateDispatchDraft(
     {
-      title,
-      prompt,
-      cwd,
-      target_node: targetNode,
-      agent,
-      model: model.trim() || null,
+      title: displayTitle,
+      prompt: displayPrompt,
+      cwd: displayCwd,
+      target_node: displayTargetNode,
+      agent: displayAgent,
+      model: displayModel.trim() || null,
     },
     nodes,
   )
 
-  const formLocked = creating || Boolean(pendingCreate?.uncertain) || Boolean(pendingCreate?.reconciling)
-
   async function handleReconcileCreate() {
-    if (!ready || !pendingCreate?.uncertain || reconcileInFlightRef.current || createInFlightRef.current) return
+    if (!ready || !submissionScope || !submissionConnection || !canReconcile) return
     const startNetwork = ready.principal.network_id
-    reconcileInFlightRef.current = true
-    setPendingCreate((prev) => (prev ? { ...prev, reconciling: true } : prev))
     setCreateError(null)
-    try {
-      const [result, nList] = await Promise.all([
-        reconcileTicketWrite(rpc, pendingCreate.callRef),
-        listNodes(rpc),
-      ])
-      if (activeNetworkRef.current !== startNetwork || !ready.isCurrent()) return
-      setNodes(nList)
-      if (filter === 'all') {
-        setTickets(result.tickets)
-      } else {
-        setTickets(result.tickets.filter((t) => t.state === filter))
-      }
-      setError(null)
-      if (result.status === 'found') {
-        setTitle('')
-        setPrompt('')
-        setModel('')
-        setPendingCreate(null)
-        setShowCreate(false)
-        setCreatedTicket(result.ticket)
-      } else {
-        setPendingCreate((prev) =>
-          prev
-            ? {
-                ...prev,
-                reconciling: false,
-                reconciled: true,
-                error: '暂时没看到这张工单。重试会沿用原来的工单编号。',
-              }
-            : prev,
-        )
-      }
-    } catch (err) {
-      if (activeNetworkRef.current !== startNetwork || !ready.isCurrent()) return
-      setPendingCreate((prev) =>
-        prev
-          ? {
-              ...prev,
-              reconciling: false,
-              reconciled: false,
-              error: `${botErrorMessage(err, '刷新状态')}暂时查不到结果，请稍后刷新。`,
-            }
-          : prev,
-      )
-    } finally {
-      reconcileInFlightRef.current = false
+    const result = await ticketSubmissionStore.reconcile(submissionScope, submissionConnection)
+    if (activeNetworkRef.current !== startNetwork || !ready.isCurrent()) return
+    if (result.outcome === 'found') {
+      setTitle('')
+      setPrompt('')
+      setModel('')
+      setCreateError(null)
+      setShowCreate(false)
+      setCreatedTicket(result.ticket)
+      void refresh(true)
+    } else if (result.outcome === 'not_found') {
+      void refresh(true)
     }
   }
 
   async function onCreate() {
-    if (!ready || createInFlightRef.current || reconcileInFlightRef.current || creating) return
-
-    if (pendingCreate?.uncertain && !pendingCreate.reconciled) {
-      setCreateError('请先刷新，查看工单是否已创建。')
+    if (!ready || !submissionScope || !submissionConnection) {
+      setCreateError('当前离线，连上设备后再派发。')
       return
     }
-    if (!pendingCreate?.uncertain && createBlocker) {
+    if (submissionBusy) return
+
+    if (submission.kind === 'uncertain' && !canResubmit) {
+      setCreateError('请先刷新状态，查看工单是否已创建。')
+      return
+    }
+    if (submission.kind === 'idle' && createBlocker) {
       setCreateError(createBlocker)
       return
     }
 
     const startNetwork = ready.principal.network_id
-    createInFlightRef.current = true
-    setCreating(true)
     setCreateError(null)
 
-    const prepared: PendingTicketWrite = pendingCreate?.uncertain
-      ? pendingCreate
-      : (() => {
-          const callRef = createCallRef()
-          const payload: TicketCreateInput = {
+    const result = await ticketSubmissionStore.submit(
+      submissionScope,
+      submissionConnection,
+      submission.kind === 'idle'
+        ? {
             title: title.trim(),
             prompt: prompt.trim(),
             cwd: cwd.trim(),
             target_node: targetNode?.trim() || undefined,
             agent: agent.trim(),
             ...(model.trim() ? { model: model.trim() } : {}),
-            call_ref: callRef,
           }
-          return {
-            payload,
-            callRef,
-            uncertain: false,
-            reconciled: false,
-            reconciling: false,
-            error: null,
-          }
-        })()
-
-    try {
-      const created = await createTicket(rpc, prepared.payload)
-      if (activeNetworkRef.current !== startNetwork || !ready.isCurrent()) return
+        : null,
+      { actionLabel: '创建工单' },
+    )
+    if (activeNetworkRef.current !== startNetwork || !ready.isCurrent()) return
+    if (result.outcome === 'created') {
       setTitle('')
       setPrompt('')
       setModel('')
-      setPendingCreate(null)
+      setCreateError(null)
       setShowCreate(false)
-      setCreatedTicket(created)
+      setCreatedTicket(result.ticket)
       await refresh(true)
-    } catch (err) {
-      if (activeNetworkRef.current !== startNetwork || !ready.isCurrent()) return
-      const uncertain = isUncertainWriteError(err)
-      if (uncertain) {
-        setPendingCreate({
-          ...prepared,
-          uncertain: true,
-          reconciled: false,
-          reconciling: false,
-          error: `${botErrorMessage(err, '创建工单')}请先刷新，查看工单是否已创建。`,
-        })
-        setCreateError(null)
-      } else {
-        setPendingCreate(null)
-        setCreateError(botErrorMessage(err, '创建工单'))
-      }
-    } finally {
-      createInFlightRef.current = false
-      setCreating(false)
+    } else if (result.outcome === 'rejected' || result.outcome === 'blocked') {
+      setCreateError(result.error)
+    } else if (result.outcome === 'uncertain') {
+      setCreateError(null)
     }
   }
 
@@ -317,9 +293,9 @@ export default function TicketsScreen() {
             </Button>
             <Button
               size="sm"
-              onPress={() => setShowCreate((v) => (pendingCreate?.uncertain ? true : !v))}
+              onPress={() => setShowCreate((v) => (guarded ? true : !v))}
             >
-              <Text>{pendingCreate?.uncertain ? '派发进度' : showCreate ? '收起' : '新建工单'}</Text>
+              <Text>{guarded ? '派发进度' : showCreate ? '收起' : '新建工单'}</Text>
             </Button>
           </View>
         </View>
@@ -359,22 +335,22 @@ export default function TicketsScreen() {
           </AlertPanel>
         ) : null}
 
-        {showCreate || pendingCreate?.uncertain ? (
+        {showCreate || guarded ? (
           <Card>
             <Text role="heading" className="text-base font-medium text-foreground">
               派发独立工单
             </Text>
 
-            {pendingCreate?.uncertain && pendingCreate.error ? (
+            {submission.kind === 'uncertain' ? (
               <AlertPanel>
-                <Text className="text-xs text-danger">{pendingCreate.error}</Text>
+                <Text className="text-xs text-danger">{submission.message}</Text>
                 <Button
                   variant="secondary"
                   size="sm"
                   onPress={() => void handleReconcileCreate()}
-                  disabled={pendingCreate.reconciling || creating}
+                  disabled={!canReconcile || submissionBusy}
                 >
-                  <Text>{pendingCreate.reconciling ? '正在检查…' : '刷新状态'}</Text>
+                  <Text>{reconciling ? '正在检查…' : '刷新状态'}</Text>
                 </Button>
               </AlertPanel>
             ) : null}
@@ -387,25 +363,25 @@ export default function TicketsScreen() {
 
             <Input
               placeholder="工单标题"
-              value={title}
+              value={displayTitle}
               onChangeText={(value) => {
-                if (formLocked) return
+                if (guarded) return
                 setCreateError(null)
                 setTitle(value)
               }}
-              editable={!formLocked}
+              editable={!guarded}
             />
 
             <NodePicker
               label="目标节点（必选）"
               nodes={nodes}
-              value={targetNode}
+              value={displayTargetNode}
               onChange={(next) => {
-                if (formLocked) return
+                if (guarded) return
                 setCreateError(null)
                 setTargetNode(next)
               }}
-              disabled={formLocked}
+              disabled={guarded}
               refreshing={loading}
               onRefreshNodes={() => void refresh()}
             />
@@ -414,50 +390,50 @@ export default function TicketsScreen() {
               <Text className="text-sm font-medium text-foreground">执行代理</Text>
               <Segmented
                 options={agentOptions}
-                value={agent}
+                value={displayAgent}
                 onChange={(next) => {
-                  if (formLocked) return
+                  if (guarded) return
                   setCreateError(null)
                   setAgent(next)
                 }}
-                disabled={formLocked}
+                disabled={guarded}
               />
-              {!isBotAgent(agent.trim()) ? (
+              {!isBotAgent(displayAgent.trim()) ? (
                 <Text className="text-xs text-danger">请选择有效的执行代理（Codex、Claude Code 或 Antigravity）。</Text>
               ) : null}
             </View>
 
             <Input
               placeholder="模型（可选，留空用节点默认）"
-              value={model}
+              value={displayModel}
               onChangeText={(value) => {
-                if (formLocked) return
+                if (guarded) return
                 setCreateError(null)
                 setModel(value)
               }}
-              editable={!formLocked}
+              editable={!guarded}
             />
 
             <Input
               placeholder="工作目录（绝对路径，如 /Users/name/repo 或 C:\work\repo）"
-              value={cwd}
+              value={displayCwd}
               onChangeText={(value) => {
-                if (formLocked) return
+                if (guarded) return
                 setCreateError(null)
                 setCwd(value)
               }}
-              editable={!formLocked}
+              editable={!guarded}
             />
 
             <Textarea
               placeholder="任务说明"
-              value={prompt}
+              value={displayPrompt}
               onChangeText={(value) => {
-                if (formLocked) return
+                if (guarded) return
                 setCreateError(null)
                 setPrompt(value)
               }}
-              editable={!formLocked}
+              editable={!guarded}
             />
 
             <View className="gap-1 rounded-control border border-border bg-surface-muted p-3">
@@ -470,28 +446,30 @@ export default function TicketsScreen() {
                     : '未选择'}
               </Text>
               <Text className="text-xs text-secondary">
-                代理：{agent || '未选择'} · 目录：{cwd || '未填写'}
+                代理：{displayAgent || '未选择'} · 目录：{displayCwd || '未填写'}
               </Text>
             </View>
 
             <Text className="text-xs text-secondary">
-              {pendingCreate?.uncertain
-                ? pendingCreate.reconciled
-                  ? '暂时没看到这张工单，重试时会沿用原来的内容和编号。'
-                  : '内容已保留，请先刷新状态。'
-                : createBlocker ?? ''}
+              {creating
+                ? '正在向目标节点派发工单，内容和目标节点已锁定。'
+                : submission.kind === 'uncertain'
+                  ? submission.phase === 'ready_to_resubmit'
+                    ? '暂时没看到这张工单，重试时会沿用原来的内容、目标节点和编号。'
+                    : '内容和目标节点已锁定，请先刷新状态。'
+                  : createBlocker ?? ''}
             </Text>
 
             <Button
               onPress={() => void onCreate()}
               disabled={
-                creating ||
-                Boolean(pendingCreate?.reconciling) ||
-                (pendingCreate?.uncertain ? !pendingCreate.reconciled : Boolean(createBlocker))
+                !ready ||
+                submissionBusy ||
+                (submission.kind === 'uncertain' ? !canResubmit : Boolean(createBlocker))
               }
             >
               <Text>
-                {creating ? '派发中…' : pendingCreate?.uncertain ? '重试派发' : '创建并派发'}
+                {creating ? '派发中…' : submission.kind === 'uncertain' ? '重试派发' : '创建并派发'}
               </Text>
             </Button>
           </Card>

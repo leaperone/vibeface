@@ -858,3 +858,888 @@ test('continuing an interrupted dispatch uses the recorded decision and frozen d
   assert.deepEqual(decisions[0].params.draft, draft)
   store.dispose()
 })
+
+test('same-network transport switch mid-write downgrades all 4 operations from busy to uncertain without losing call_ref or request', async () => {
+  let refIndex = 0
+  const store = createBotsStore({
+    callRefFactory: () => `sw-ref-${++refIndex}`,
+    pollIntervalMs: 5000,
+    subscribeDebounceMs: 10,
+  })
+  const bot = makeBot('bot-1', { revision: 'r1', name: '原名' })
+  const originalDraft = {
+    title: '发版检查',
+    prompt: 'pnpm test',
+    cwd: '/work',
+    target_node: 'node-1',
+    agent: 'codex',
+    model: null,
+  }
+  const baseThread: BotThread = {
+    bot,
+    messages: [
+      {
+        message_id: 'm1',
+        role: 'assistant',
+        content: '可以派发',
+        created_at_ms: 1000,
+        proposals: [
+          {
+            proposal_id: 'p1',
+            draft: originalDraft,
+            state: 'pending',
+            ticket_id: null,
+            ticket: null,
+          },
+        ],
+      },
+    ],
+    next_before: null,
+    pending: null,
+  }
+
+  const createDef = deferred<BotProfile>()
+  const updateDef = deferred<BotProfile>()
+  const decideDef = deferred<BotThread>()
+  const sendDef = deferred<BotThread>()
+
+  const gen1 = createFakeTransport('net-1', async (method) => {
+    if (method === 'nodes') return { nodes: [] }
+    if (method === 'bot_list') return { bots: [bot] }
+    if (method === 'bot_get') return baseThread
+    if (method === 'bot_create') return createDef.promise
+    if (method === 'bot_update') return updateDef.promise
+    if (method === 'bot_decide') return decideDef.promise
+    if (method === 'bot_send') return sendDef.promise
+    throw new Error(`unexpected ${method}`)
+  }, 1)
+
+  const createdBot = makeBot('bot-created', { call_ref: 'sw-ref-1', name: '新助手' })
+  let serverBots = [bot]
+  let serverThread = baseThread
+
+  const gen2 = createFakeTransport('net-1', async (method, params) => {
+    if (method === 'nodes') return { nodes: [] }
+    if (method === 'bot_list') return { bots: serverBots }
+    if (method === 'bot_get') return serverThread
+    if (method === 'bot_create') {
+      serverBots = [createdBot, ...serverBots]
+      return createdBot
+    }
+    if (method === 'bot_update') {
+      const updated = { ...bot, revision: 'r2', name: String(params.name), call_ref: String(params.call_ref), updated_at_ms: 2000 }
+      serverThread = { ...serverThread, bot: updated }
+      return updated
+    }
+    if (method === 'bot_decide') {
+      serverThread = {
+        ...serverThread,
+        messages: [
+          {
+            ...serverThread.messages[0],
+            proposals: [
+              {
+                ...serverThread.messages[0].proposals[0],
+                state: 'linked',
+                decision_ref: String(params.call_ref),
+                ticket_id: makeTicket().ticket_id,
+                ticket: makeTicket(),
+              },
+            ],
+          },
+        ],
+      }
+      return serverThread
+    }
+    if (method === 'bot_send') {
+      serverThread = {
+        ...serverThread,
+        messages: [
+          ...serverThread.messages,
+          {
+            message_id: 'msg-u2',
+            call_ref: String(params.call_ref),
+            role: 'user',
+            content: String(params.content),
+            created_at_ms: 2500,
+            proposals: [],
+          },
+        ],
+      }
+      return serverThread
+    }
+    throw new Error(`unexpected ${method}`)
+  }, 2)
+
+  store.setTransport(gen1.transport)
+  await flush()
+
+  store.setDraftText('bot-1', '继续检查')
+  store.setDraftIntent('bot-1', 'ticket')
+
+  const pCreate = store.createBot({ name: '新助手', agent: 'codex', cwd: '/work' })
+  const pUpdate = store.updateBot({
+    bot_id: 'bot-1',
+    revision: 'r1',
+    name: '更新名',
+    instructions: '',
+    memory: '',
+    project: 'proj',
+    agent: 'codex',
+    model: null,
+    target_node: 'node-1',
+    cwd: '/work',
+  })
+  const pDecide = store.decideProposal('bot-1', 'p1', 'dispatch', originalDraft)
+  const pSend = store.sendMessage('bot-1')
+
+  // All 4 are busy/sending mid-flight on gen1.
+  assert.equal(store.getState().createState.busy, true)
+  assert.equal(store.getState().updateStateByBot['bot-1']?.busy, true)
+  assert.equal(store.getState().proposalDecisions['bot-1:p1']?.busy, true)
+  assert.equal(store.getState().composers['bot-1']?.sending, true)
+
+  // Switch transport within the same personal network (gen1 -> gen2) mid-write.
+  gen1.invalidate()
+  store.setTransport(gen2.transport)
+
+  // Immediately cleared busy/sending/reconciling and downgraded to uncertain with exact call_refs.
+  const afterSwitch = store.getState()
+  assert.equal(afterSwitch.createState.busy, false)
+  assert.equal(afterSwitch.createState.reconciling, false)
+  assert.equal(afterSwitch.createState.uncertain, true)
+  assert.equal(afterSwitch.createState.reconciled, false)
+  assert.equal(afterSwitch.createState.pendingCallRef, 'sw-ref-1')
+
+  assert.equal(afterSwitch.updateStateByBot['bot-1']?.busy, false)
+  assert.equal(afterSwitch.updateStateByBot['bot-1']?.reconciling, false)
+  assert.equal(afterSwitch.updateStateByBot['bot-1']?.uncertain, true)
+  assert.equal(afterSwitch.updateStateByBot['bot-1']?.reconciled, false)
+  assert.equal(afterSwitch.updateStateByBot['bot-1']?.pendingCallRef, 'sw-ref-2')
+
+  assert.equal(afterSwitch.proposalDecisions['bot-1:p1']?.busy, false)
+  assert.equal(afterSwitch.proposalDecisions['bot-1:p1']?.reconciling, false)
+  assert.equal(afterSwitch.proposalDecisions['bot-1:p1']?.uncertain, true)
+  assert.equal(afterSwitch.proposalDecisions['bot-1:p1']?.reconciled, false)
+  assert.equal(afterSwitch.proposalDecisions['bot-1:p1']?.callRef, 'sw-ref-3')
+
+  assert.equal(afterSwitch.composers['bot-1']?.sending, false)
+  assert.equal(afterSwitch.composers['bot-1']?.reconciling, false)
+  assert.equal(afterSwitch.composers['bot-1']?.uncertain, true)
+  assert.equal(afterSwitch.composers['bot-1']?.reconciled, false)
+  assert.equal(afterSwitch.composers['bot-1']?.pendingCallRef, 'sw-ref-4')
+  assert.equal(afterSwitch.composers['bot-1']?.acceptingNode, 'node-1')
+
+  // Late gen1 errors/resolutions must not clear uncertain state or touch gen2.
+  createDef.reject(new Error('invalid'))
+  updateDef.reject(new Error('conflict'))
+  decideDef.reject(new Error('not pending'))
+  sendDef.reject(new Error('rejected'))
+  await Promise.all([pCreate, pUpdate, pDecide, pSend])
+  await flush()
+
+  assert.equal(store.getState().createState.uncertain, true)
+  assert.equal(store.getState().updateStateByBot['bot-1']?.uncertain, true)
+  assert.equal(store.getState().proposalDecisions['bot-1:p1']?.uncertain, true)
+  assert.equal(store.getState().composers['bot-1']?.uncertain, true)
+
+  // Blind resubmits before explicit reconciliation must all be blocked.
+  assert.equal(await store.createBot({ name: '改名', agent: 'codex' }), null)
+  assert.equal(
+    await store.updateBot({
+      bot_id: 'bot-1',
+      revision: 'r1',
+      name: '改名',
+      instructions: '',
+      memory: '',
+      project: 'proj',
+      agent: 'codex',
+      model: null,
+      target_node: 'node-1',
+      cwd: '/work',
+    }),
+    null,
+  )
+  assert.equal(await store.decideProposal('bot-1', 'p1', 'dispatch', originalDraft), null)
+  assert.equal(await store.sendMessage('bot-1'), null)
+  assert.equal(
+    gen2.calls.some((c) => ['bot_create', 'bot_update', 'bot_decide', 'bot_send'].includes(c.method)),
+    false,
+  )
+
+  // Explicit reconciliation unlocks exact replay with original call_refs and payloads.
+  assert.equal((await store.reconcileCreate()).outcome, 'not_found')
+  assert.equal(await store.reconcileUpdate('bot-1'), 'not_found')
+  assert.equal(await store.reconcileProposal('bot-1', 'p1'), 'not_found')
+  assert.equal(await store.reconcileSend('bot-1'), 'not_found')
+
+  assert.ok(await store.createBot({ name: '篡改名', agent: 'claude' }))
+  assert.ok(
+    await store.updateBot({
+      bot_id: 'bot-1',
+      revision: 'r999',
+      name: '篡改名',
+      instructions: '',
+      memory: '',
+      project: 'proj',
+      agent: 'codex',
+      model: null,
+      target_node: 'node-1',
+      cwd: '/work',
+    }),
+  )
+  assert.ok(await store.decideProposal('bot-1', 'p1', 'dispatch', { ...originalDraft, title: '篡改标题' }))
+  assert.ok(await store.sendMessage('bot-1'))
+
+  assert.equal(gen2.calls.find((c) => c.method === 'bot_create')?.params.call_ref, 'sw-ref-1')
+  assert.equal(gen2.calls.find((c) => c.method === 'bot_create')?.params.name, '新助手')
+  assert.equal(gen2.calls.find((c) => c.method === 'bot_update')?.params.call_ref, 'sw-ref-2')
+  assert.equal(gen2.calls.find((c) => c.method === 'bot_update')?.params.revision, 'r1')
+  assert.equal(gen2.calls.find((c) => c.method === 'bot_update')?.params.name, '更新名')
+  assert.equal(gen2.calls.find((c) => c.method === 'bot_decide')?.params.call_ref, 'sw-ref-3')
+  assert.equal(
+    (gen2.calls.find((c) => c.method === 'bot_decide')?.params.draft as Record<string, unknown>).title,
+    '发版检查',
+  )
+  assert.equal(gen2.calls.find((c) => c.method === 'bot_send')?.params.call_ref, 'sw-ref-4')
+  assert.equal(gen2.calls.find((c) => c.method === 'bot_send')?.params.content, '继续检查')
+  assert.equal(gen2.calls.find((c) => c.method === 'bot_send')?.params.intent, 'ticket')
+  store.dispose()
+})
+
+test('disconnect -> null -> new generation preserves all pending writes, reconciles by call_ref, and enforces acceptingNode for send retry', async () => {
+  let refIndex = 0
+  const store = createBotsStore({
+    callRefFactory: () => `dn-ref-${++refIndex}`,
+    pollIntervalMs: 5000,
+    subscribeDebounceMs: 10,
+  })
+  const bot = makeBot('bot-1', { revision: 'r1', name: '原名' })
+  const draft = {
+    title: '回归测试',
+    prompt: 'pnpm test',
+    cwd: '/work',
+    target_node: 'node-1',
+    agent: 'codex',
+    model: null,
+  }
+  const initialThread: BotThread = {
+    bot,
+    messages: [
+      {
+        message_id: 'm1',
+        role: 'assistant',
+        content: '建议执行',
+        created_at_ms: 1000,
+        proposals: [{ proposal_id: 'p1', draft, state: 'pending', ticket_id: null, ticket: null }],
+      },
+    ],
+    next_before: null,
+    pending: null,
+  }
+
+  const createDef = deferred<BotProfile>()
+  const updateDef = deferred<BotProfile>()
+  const decideDef = deferred<BotThread>()
+  const sendDef = deferred<BotThread>()
+
+  const gen1 = createFakeTransport('net-1', async (method) => {
+    if (method === 'nodes') return { nodes: [] }
+    if (method === 'bot_list') return { bots: [bot] }
+    if (method === 'bot_get') return initialThread
+    if (method === 'bot_create') return createDef.promise
+    if (method === 'bot_update') return updateDef.promise
+    if (method === 'bot_decide') return decideDef.promise
+    if (method === 'bot_send') return sendDef.promise
+    throw new Error(`unexpected ${method}`)
+  }, 1)
+
+  store.setTransport(gen1.transport)
+  await flush()
+  store.setDraftText('bot-1', '发给原节点')
+
+  const pCreate = store.createBot({ name: '已落地助手', agent: 'codex' })
+  const pUpdate = store.updateBot({
+    bot_id: 'bot-1',
+    revision: 'r1',
+    name: '本地修改',
+    instructions: '',
+    memory: '',
+    project: 'proj',
+    agent: 'codex',
+    model: null,
+    target_node: 'node-1',
+    cwd: '/work',
+  })
+  const pDecide = store.decideProposal('bot-1', 'p1', 'dispatch', draft)
+  const pSend = store.sendMessage('bot-1')
+
+  // Disconnect to null (twice) while all 4 writes are in-flight.
+  gen1.invalidate()
+  store.setTransport(null)
+  store.setTransport(null)
+  assert.equal(store.getState().connected, false)
+  assert.equal(store.getState().createState.uncertain, false)
+
+  createDef.reject(new Error('disconnected'))
+  updateDef.reject(new Error('disconnected'))
+  decideDef.reject(new Error('disconnected'))
+  sendDef.reject(new Error('disconnected'))
+  await Promise.all([pCreate, pUpdate, pDecide, pSend])
+
+  // Reconnect on node-2 (different acceptingNode) where:
+  // - create was NOT yet applied (stays uncertain until explicit reconcile)
+  // - update was conflicted by another device (different call_ref, rev r2)
+  // - proposal was dismissed by another device (different decision_ref)
+  // - send is not present
+  const remoteBot = makeBot('bot-1', { revision: 'r2', name: '他端修改', call_ref: 'other-upd', updated_at_ms: 2000 })
+  const createdBot = makeBot('bot-new', { call_ref: 'dn-ref-1', name: '已落地助手' })
+  let includeCreatedOnList = false
+
+  const gen2OtherNode = createFakeTransport('net-1', async (method) => {
+    if (method === 'nodes') return { nodes: [] }
+    if (method === 'bot_list') return { bots: includeCreatedOnList ? [createdBot, remoteBot] : [remoteBot] }
+    if (method === 'bot_get') {
+      return {
+        bot: remoteBot,
+        messages: [
+          {
+            message_id: 'm1',
+            role: 'assistant',
+            content: '建议执行',
+            created_at_ms: 1000,
+            proposals: [
+              { proposal_id: 'p1', decision_ref: 'other-dec', draft, state: 'dismissed', ticket_id: null, ticket: null },
+            ],
+          },
+        ],
+        next_before: null,
+        pending: null,
+      } satisfies BotThread
+    }
+    throw new Error(`unexpected ${method}`)
+  }, 2)
+
+  store.setTransport({ ...gen2OtherNode.transport, nodeId: 'node-2' })
+
+  // Synchronously restored all 4 pending writes for net-1 before async reads finish.
+  assert.equal(store.getState().createState.uncertain, true)
+  assert.equal(store.getState().createState.pendingCallRef, 'dn-ref-1')
+  assert.equal(store.getState().updateStateByBot['bot-1']?.uncertain, true)
+  assert.equal(store.getState().updateStateByBot['bot-1']?.pendingCallRef, 'dn-ref-2')
+  assert.equal(store.getState().proposalDecisions['bot-1:p1']?.uncertain, true)
+  assert.equal(store.getState().proposalDecisions['bot-1:p1']?.callRef, 'dn-ref-3')
+  assert.equal(store.getState().composers['bot-1']?.uncertain, true)
+  assert.equal(store.getState().composers['bot-1']?.pendingCallRef, 'dn-ref-4')
+  assert.equal(store.getState().composers['bot-1']?.acceptingNode, 'node-1')
+
+  await flush()
+
+  // Update & proposal reconciled against server state (conflict / other-device decision cleared uncertain).
+  assert.equal(store.getState().updateStateByBot['bot-1']?.uncertain, false)
+  assert.match(store.getState().updateStateByBot['bot-1']?.error ?? '', /其他设备已更新/)
+  assert.equal(store.getState().proposalDecisions['bot-1:p1']?.uncertain, false)
+  assert.match(store.getState().proposalDecisions['bot-1:p1']?.error ?? '', /其他设备处理/)
+
+  // Create was not found on auto-refresh, so it must NOT unlock blind retry until explicit reconcileCreate.
+  assert.equal(store.getState().createState.uncertain, true)
+  assert.equal(store.getState().createState.reconciled, false)
+  assert.equal(await store.createBot({ name: '重复', agent: 'codex' }), null)
+
+  // Now server shows createdBot with matching call_ref -> explicit reconcileCreate returns applied without duplicate RPC.
+  includeCreatedOnList = true
+  const recCreate = await store.reconcileCreate()
+  assert.equal(recCreate.outcome, 'applied')
+  assert.equal(gen2OtherNode.calls.some((c) => c.method === 'bot_create'), false)
+
+  // On node-2, send must stay blocked because acceptingNode is node-1.
+  assert.equal(await store.reconcileSend('bot-1'), 'failed')
+  assert.equal(store.getState().composers['bot-1']?.reconciled, false)
+  assert.equal(store.getState().composers['bot-1']?.acceptingNode, 'node-1')
+  assert.equal(await store.sendMessage('bot-1'), null)
+  assert.equal(gen2OtherNode.calls.some((c) => c.method === 'bot_send'), false)
+
+  // Reconnect back to original acceptingNode (node-1) -> reconcileSend confirms not_found and same-target retry succeeds!
+  const gen3SameNode = createFakeTransport('net-1', async (method, params) => {
+    if (method === 'nodes') return { nodes: [] }
+    if (method === 'bot_list') return { bots: [createdBot, remoteBot] }
+    if (method === 'bot_get') return { bot: remoteBot, messages: [], next_before: null, pending: null }
+    if (method === 'bot_send') {
+      return {
+        bot: remoteBot,
+        messages: [
+          {
+            message_id: 'u-retry',
+            call_ref: String(params.call_ref),
+            role: 'user',
+            content: String(params.content),
+            created_at_ms: 3000,
+            proposals: [],
+          },
+        ],
+        next_before: null,
+        pending: 'u-retry',
+      } satisfies BotThread
+    }
+    throw new Error(`unexpected ${method}`)
+  }, 3)
+
+  store.setTransport({ ...gen3SameNode.transport, nodeId: 'node-1' })
+  await flush()
+  assert.equal(store.getState().composers['bot-1']?.acceptingNode, 'node-1')
+  assert.equal(await store.reconcileSend('bot-1'), 'not_found')
+  assert.ok(await store.sendMessage('bot-1'))
+  const sends = gen3SameNode.calls.filter((c) => c.method === 'bot_send')
+  assert.equal(sends.length, 1)
+  assert.equal(sends[0].params.call_ref, 'dn-ref-4')
+  assert.equal(sends[0].params.content, '发给原节点')
+  store.dispose()
+})
+
+test('network switch isolates pending writes per network and late stale errors never clear active guards or rebind', async () => {
+  let refIndex = 0
+  const store = createBotsStore({
+    callRefFactory: () => `iso-ref-${++refIndex}`,
+    pollIntervalMs: 5000,
+    subscribeDebounceMs: 10,
+  })
+  const botA = makeBot('shared-bot', { revision: 'r1', name: 'NetA Bot' })
+  const botB = makeBot('shared-bot', { revision: 'r1', name: 'NetB Bot' })
+  const draft = { title: '任务', prompt: 'run', cwd: '/work', target_node: 'node-1', agent: 'codex', model: null }
+  const makeInitialThread = (bot: BotProfile): BotThread => ({
+    bot,
+    messages: [
+      {
+        message_id: 'm1',
+        role: 'assistant',
+        content: '提议',
+        created_at_ms: 1000,
+        proposals: [{ proposal_id: 'p1', draft, state: 'pending', ticket_id: null, ticket: null }],
+      },
+    ],
+    next_before: null,
+    pending: null,
+  })
+
+  const aCreate = deferred<BotProfile>()
+  const aUpdate = deferred<BotProfile>()
+  const aDecide = deferred<BotThread>()
+  const aSend = deferred<BotThread>()
+
+  const bCreate = deferred<BotProfile>()
+  const bUpdate = deferred<BotProfile>()
+  const bDecide = deferred<BotThread>()
+  const bSend = deferred<BotThread>()
+
+  const netA = createFakeTransport('net-a', async (method) => {
+    if (method === 'nodes') return { nodes: [] }
+    if (method === 'bot_list') return { bots: [botA] }
+    if (method === 'bot_get') return makeInitialThread(botA)
+    if (method === 'bot_create') return aCreate.promise
+    if (method === 'bot_update') return aUpdate.promise
+    if (method === 'bot_decide') return aDecide.promise
+    if (method === 'bot_send') return aSend.promise
+    throw new Error(`unexpected ${method}`)
+  }, 1)
+
+  const netB = createFakeTransport('net-b', async (method) => {
+    if (method === 'nodes') return { nodes: [] }
+    if (method === 'bot_list') return { bots: [botB] }
+    if (method === 'bot_get') return makeInitialThread(botB)
+    if (method === 'bot_create') return bCreate.promise
+    if (method === 'bot_update') return bUpdate.promise
+    if (method === 'bot_decide') return bDecide.promise
+    if (method === 'bot_send') return bSend.promise
+    throw new Error(`unexpected ${method}`)
+  }, 1)
+
+  store.setTransport(netA.transport)
+  await flush()
+  store.setDraftText('shared-bot', 'A消息')
+  const pACreate = store.createBot({ name: 'A新', agent: 'codex' })
+  const pAUpdate = store.updateBot({
+    bot_id: 'shared-bot',
+    revision: 'r1',
+    name: 'A改',
+    instructions: '',
+    memory: '',
+    project: 'proj',
+    agent: 'codex',
+    model: null,
+    target_node: 'node-1',
+    cwd: '/work',
+  })
+  const pADecide = store.decideProposal('shared-bot', 'p1', 'dispatch', draft)
+  const pASend = store.sendMessage('shared-bot')
+
+  // Switch to net-b: net-a pending writes must not leak into net-b.
+  netA.invalidate()
+  store.setTransport(netB.transport)
+  assert.equal(store.getState().createState.uncertain, false)
+  assert.equal(store.getState().updateStateByBot['shared-bot'], undefined)
+  assert.equal(store.getState().proposalDecisions['shared-bot:p1'], undefined)
+  assert.equal(store.getState().composers['shared-bot'], undefined)
+  await flush()
+
+  // Start concurrent writes on net-b using the same bot_id and proposal_id.
+  store.setDraftText('shared-bot', 'B消息')
+  const pBCreate = store.createBot({ name: 'B新', agent: 'codex' })
+  const pBUpdate = store.updateBot({
+    bot_id: 'shared-bot',
+    revision: 'r1',
+    name: 'B改',
+    instructions: '',
+    memory: '',
+    project: 'proj',
+    agent: 'codex',
+    model: null,
+    target_node: 'node-1',
+    cwd: '/work',
+  })
+  const pBDecide = store.decideProposal('shared-bot', 'p1', 'dispatch', draft)
+  const pBSend = store.sendMessage('shared-bot')
+
+  // Settle all stale net-a callbacks with errors while net-b writes are still in flight.
+  aCreate.reject(new Error('network closed'))
+  aUpdate.reject(new Error('network closed'))
+  aDecide.reject(new Error('network closed'))
+  aSend.reject(new Error('network closed'))
+  await Promise.all([pACreate, pAUpdate, pADecide, pASend])
+
+  // Stale net-a finally blocks MUST NOT have cleared net-b's active single-flight guards!
+  assert.equal(await store.createBot({ name: 'B重复', agent: 'codex' }), null)
+  assert.equal(
+    await store.updateBot({
+      bot_id: 'shared-bot',
+      revision: 'r1',
+      name: 'B重复',
+      instructions: '',
+      memory: '',
+      project: 'proj',
+      agent: 'codex',
+      model: null,
+      target_node: 'node-1',
+      cwd: '/work',
+    }),
+    null,
+  )
+  assert.equal(await store.decideProposal('shared-bot', 'p1', 'dispatch', draft), null)
+  assert.equal(await store.sendMessage('shared-bot'), null)
+  assert.equal(netB.calls.filter((c) => c.method === 'bot_create').length, 1)
+  assert.equal(netB.calls.filter((c) => c.method === 'bot_update').length, 1)
+  assert.equal(netB.calls.filter((c) => c.method === 'bot_decide').length, 1)
+  assert.equal(netB.calls.filter((c) => c.method === 'bot_send').length, 1)
+
+  // Complete net-b writes cleanly.
+  bCreate.resolve(makeBot('bot-b-new', { call_ref: 'iso-ref-5', name: 'B新' }))
+  bUpdate.resolve({ ...botB, revision: 'r2', name: 'B改', call_ref: 'iso-ref-6', updated_at_ms: 2000 })
+  bDecide.resolve({ ...makeInitialThread(botB), messages: [] })
+  bSend.resolve({ ...makeInitialThread(botB), messages: [] })
+  await Promise.all([pBCreate, pBUpdate, pBDecide, pBSend])
+
+  // Switch back to net-a: only net-a's original pending writes are restored with exact call_refs.
+  const netA2 = createFakeTransport('net-a', async (method) => {
+    if (method === 'nodes') return { nodes: [] }
+    if (method === 'bot_list') return { bots: [botA] }
+    if (method === 'bot_get') return makeInitialThread(botA)
+    throw new Error(`unexpected ${method}`)
+  }, 2)
+  store.setTransport(netA2.transport)
+  assert.equal(store.getState().createState.uncertain, true)
+  assert.equal(store.getState().createState.pendingCallRef, 'iso-ref-1')
+  assert.equal(store.getState().updateStateByBot['shared-bot']?.pendingCallRef, 'iso-ref-2')
+  assert.equal(store.getState().proposalDecisions['shared-bot:p1']?.callRef, 'iso-ref-3')
+  assert.equal(store.getState().composers['shared-bot']?.pendingCallRef, 'iso-ref-4')
+  assert.equal(store.getState().composers['shared-bot']?.text, 'A消息')
+  store.dispose()
+})
+
+test('older paginated proposal beyond 30 turns updates through pending -> dispatching -> linked -> terminal report boundedly', async () => {
+  const store = createBotsStore({
+    pageSize: 30,
+    pollIntervalMs: 25,
+    maxPollTicks: 10,
+    subscribeDebounceMs: 10,
+    callRefFactory: () => 'old-card-ref-1',
+  })
+  const bot = makeBot('bot-1')
+  const ticketId = `tkt-${'c'.repeat(64)}`
+  const oldDraft = {
+    title: '旧回合工单',
+    prompt: 'cargo test',
+    cwd: '/work',
+    target_node: 'node-1',
+    agent: 'codex',
+    model: null,
+  }
+
+  let proposalState: 'pending' | 'dispatching' | 'linked' = 'pending'
+  let proposalDecisionRef: string | null = null
+  let ticketPhase: 'none' | 'open' | 'finished' = 'none'
+  let totalTurns = 35 // turns 6..35 are tail (30 turns), turns 1..5 are older page 1, turns -4..0 are older page 2.
+
+  function buildTurnMessages(turnNum: number): BotThread['messages'] {
+    const id = `u-${turnNum}`
+    const msgs: BotThread['messages'] = [
+      { message_id: id, role: 'user', content: `问题 ${turnNum}`, created_at_ms: turnNum * 100, proposals: [] },
+    ]
+    if (turnNum === 2) {
+      const ticket =
+        ticketPhase === 'none'
+          ? null
+          : makeTicket({
+              ticket_id: ticketId,
+              title: oldDraft.title,
+              state: ticketPhase === 'open' ? 'open' : 'finished',
+              outcome: ticketPhase === 'finished' ? 'completed' : null,
+              finished_at_ms: ticketPhase === 'finished' ? 999999 : null,
+            })
+      msgs.push({
+        message_id: `reply-${id}`,
+        role: 'assistant',
+        content: '可以派发旧回合工单',
+        created_at_ms: turnNum * 100 + 10,
+        proposals: [
+          {
+            proposal_id: 'p-old',
+            decision_ref: proposalDecisionRef,
+            draft: oldDraft,
+            state: proposalState,
+            ticket_id: ticket ? ticketId : null,
+            ticket,
+          },
+        ],
+      })
+      if (ticketPhase === 'finished') {
+        msgs.push({
+          message_id: `report-${ticketId}`,
+          role: 'assistant',
+          content: `工单「${oldDraft.title}」已完成\nall checks passed`,
+          created_at_ms: 999999,
+          proposals: [],
+        })
+      }
+    } else {
+      msgs.push({
+        message_id: `reply-${id}`,
+        role: 'assistant',
+        content: `回复 ${turnNum}`,
+        created_at_ms: turnNum * 100 + 10,
+        proposals: [],
+      })
+    }
+    return msgs
+  }
+
+  function buildRange(fromTurn: number, toTurn: number): BotThread['messages'] {
+    const out: BotThread['messages'] = []
+    for (let t = fromTurn; t <= toTurn; t += 1) {
+      out.push(...buildTurnMessages(t))
+    }
+    return out
+  }
+
+  const fake = createFakeTransport('net-1', async (method, params) => {
+    if (method === 'nodes') return { nodes: [] }
+    if (method === 'bot_list') return { bots: [bot] }
+    if (method === 'bot_get') {
+      const before = typeof params.before === 'string' ? params.before : null
+      if (!before) {
+        const start = totalTurns - 29
+        return {
+          bot,
+          messages: buildRange(start, totalTurns),
+          next_before: `u-${start}`,
+          pending: null,
+        } satisfies BotThread
+      }
+      if (before === 'u-6') {
+        return {
+          bot,
+          messages: buildRange(1, 5),
+          next_before: 'u-1',
+          pending: null,
+        } satisfies BotThread
+      }
+      if (before === 'u-1') {
+        return {
+          bot,
+          messages: buildRange(-4, 0),
+          next_before: null,
+          pending: null,
+        } satisfies BotThread
+      }
+      throw new Error(`unexpected cursor ${before}`)
+    }
+    if (method === 'bot_decide') {
+      assert.equal(params.proposal_id, 'p-old')
+      proposalState = 'dispatching'
+      proposalDecisionRef = String(params.call_ref)
+      // Real server returns only the latest 30 turns (which does NOT contain p-old on turn 2!).
+      const start = totalTurns - 29
+      return {
+        bot: { ...bot, updated_at_ms: 5000 },
+        messages: buildRange(start, totalTurns),
+        next_before: `u-${start}`,
+        pending: null,
+      } satisfies BotThread
+    }
+    throw new Error(`unexpected ${method}`)
+  })
+
+  store.setTransport(fake.transport)
+  await flush()
+
+  // Load older page 1 (contains p-old on turn 2) and older page 2 (no proposals).
+  await store.loadOlderMessages('bot-1')
+  await store.loadOlderMessages('bot-1')
+  assert.equal(store.getState().threads['bot-1']?.thread?.next_before, null)
+  const beforeCallsToPage2 = fake.calls.filter((c) => c.method === 'bot_get' && c.params.before === 'u-1').length
+  assert.equal(beforeCallsToPage2, 1)
+
+  const getOldProposal = () =>
+    store
+      .getState()
+      .threads['bot-1']?.thread?.messages.flatMap((m) => m.proposals)
+      .find((p) => p.proposal_id === 'p-old')
+
+  assert.equal(getOldProposal()?.state, 'pending')
+
+  // 1. pending -> dispatching immediately upon decideProposal (even though bot_decide returns only tail!).
+  const decided = await store.decideProposal('bot-1', 'p-old', 'dispatch', oldDraft)
+  assert.ok(decided)
+  assert.equal(getOldProposal()?.state, 'dispatching')
+  assert.equal(getOldProposal()?.decision_ref, 'old-card-ref-1')
+  // Page 2 (no proposals) must NOT have been re-fetched.
+  assert.equal(fake.calls.filter((c) => c.method === 'bot_get' && c.params.before === 'u-1').length, 1)
+
+  // 2. dispatching -> linked (open) via polling/refresh.
+  proposalState = 'linked'
+  ticketPhase = 'open'
+  await store.refreshThread('bot-1', { background: true })
+  assert.equal(getOldProposal()?.state, 'linked')
+  assert.equal(getOldProposal()?.ticket?.state, 'open')
+
+  // 3. linked (open) -> linked (finished) + appended report-tkt-old while tail also gains newer turn 36.
+  ticketPhase = 'finished'
+  totalTurns = 36
+  await store.refreshThread('bot-1', { background: true })
+
+  const finalThread = store.getState().threads['bot-1']?.thread
+  assert.ok(finalThread)
+  assert.equal(getOldProposal()?.state, 'linked')
+  assert.equal(getOldProposal()?.ticket?.state, 'finished')
+  assert.equal(getOldProposal()?.ticket?.outcome, 'completed')
+
+  // Terminal report must be present immediately after reply-u-2 (not dropped despite newer created_at_ms),
+  // and newer tail turn u-36 must also be present!
+  const replyIdx = finalThread.messages.findIndex((m) => m.message_id === 'reply-u-2')
+  assert.ok(replyIdx >= 0)
+  assert.equal(finalThread.messages[replyIdx + 1]?.message_id, `report-${ticketId}`)
+  assert.ok(finalThread.messages.some((m) => m.message_id === 'u-36'))
+
+  // 4. Once settled (terminal + report), further refreshes do ZERO older-page fetches and zero duplicate decides.
+  const olderGetsAtSettled = fake.calls.filter((c) => c.method === 'bot_get' && c.params.before !== undefined).length
+  await store.refreshThread('bot-1', { background: true })
+  assert.equal(
+    fake.calls.filter((c) => c.method === 'bot_get' && c.params.before !== undefined).length,
+    olderGetsAtSettled,
+  )
+  assert.equal(fake.calls.filter((c) => c.method === 'bot_get' && c.params.before === 'u-1').length, 1)
+  assert.equal(fake.calls.filter((c) => c.method === 'bot_decide').length, 1)
+  store.dispose()
+})
+
+test('interrupted decideProposal on an older paginated card survives disconnect -> null -> reconnect and reconciles via cursor', async () => {
+  const store = createBotsStore({
+    pageSize: 30,
+    pollIntervalMs: 5000,
+    subscribeDebounceMs: 10,
+    callRefFactory: () => 'old-interrupted-ref',
+  })
+  const bot = makeBot('bot-1')
+  const draft = { title: '旧卡片', prompt: 'run', cwd: '/work', target_node: 'node-1', agent: 'codex', model: null }
+  const tailMessages: BotThread['messages'] = [
+    { message_id: 'u-31', role: 'user', content: '最新', created_at_ms: 3100, proposals: [] },
+  ]
+  let oldState: 'pending' | 'linked' = 'pending'
+  const buildOlderPage = (): BotThread => ({
+    bot,
+    messages: [
+      {
+        message_id: 'reply-u-1',
+        role: 'assistant',
+        content: '旧提议',
+        created_at_ms: 100,
+        proposals: [
+          {
+            proposal_id: 'p-old',
+            decision_ref: oldState === 'linked' ? 'old-interrupted-ref' : null,
+            draft,
+            state: oldState,
+            ticket_id: oldState === 'linked' ? makeTicket().ticket_id : null,
+            ticket: oldState === 'linked' ? makeTicket() : null,
+          },
+        ],
+      },
+    ],
+    next_before: null,
+    pending: null,
+  })
+
+  const decideDef = deferred<BotThread>()
+  const gen1 = createFakeTransport('net-1', async (method, params) => {
+    if (method === 'nodes') return { nodes: [] }
+    if (method === 'bot_list') return { bots: [bot] }
+    if (method === 'bot_get') {
+      if (params.before === 'u-31') return buildOlderPage()
+      return { bot, messages: tailMessages, next_before: 'u-31', pending: null }
+    }
+    if (method === 'bot_decide') return decideDef.promise
+    throw new Error(`unexpected ${method}`)
+  }, 1)
+
+  store.setTransport(gen1.transport)
+  await flush()
+  await store.loadOlderMessages('bot-1')
+
+  const deciding = store.decideProposal('bot-1', 'p-old', 'dispatch', draft)
+  gen1.invalidate()
+  store.setTransport(null)
+  decideDef.reject(new Error('connection closed'))
+  await deciding
+
+  const gen2 = createFakeTransport('net-1', async (method, params) => {
+    if (method === 'nodes') return { nodes: [] }
+    if (method === 'bot_list') return { bots: [bot] }
+    if (method === 'bot_get') {
+      if (params.before === 'u-31') return buildOlderPage()
+      return { bot, messages: tailMessages, next_before: 'u-31', pending: null }
+    }
+    if (method === 'bot_decide') {
+      oldState = 'linked'
+      return { bot, messages: tailMessages, next_before: 'u-31', pending: null }
+    }
+    throw new Error(`unexpected ${method}`)
+  }, 2)
+
+  store.setTransport(gen2.transport)
+  await flush()
+
+  // Even though threads only loaded tail after disconnect->null->reconnect, proposalDecisions is preserved.
+  assert.equal(store.getState().proposalDecisions['bot-1:p-old']?.uncertain, true)
+  assert.equal(store.getState().proposalDecisions['bot-1:p-old']?.callRef, 'old-interrupted-ref')
+  assert.equal(await store.decideProposal('bot-1', 'p-old', 'dispatch', draft), null)
+
+  // Explicit reconcileProposal probes older page via saved cursor, confirms still pending, and unlocks exact retry.
+  assert.equal(await store.reconcileProposal('bot-1', 'p-old'), 'not_found')
+  assert.equal(gen2.calls.some((c) => c.method === 'bot_get' && c.params.before === 'u-31'), true)
+
+  const retried = await store.decideProposal('bot-1', 'p-old', 'dispatch', { ...draft, title: '改写' })
+  assert.ok(retried)
+  const decideCalls = gen2.calls.filter((c) => c.method === 'bot_decide')
+  assert.equal(decideCalls.length, 1)
+  assert.equal(decideCalls[0].params.call_ref, 'old-interrupted-ref')
+  assert.equal((decideCalls[0].params.draft as Record<string, unknown>).title, '旧卡片')
+  store.dispose()
+})

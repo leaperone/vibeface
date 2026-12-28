@@ -235,7 +235,12 @@ impl Desktop {
 
         let mut detail_body = div().flex().flex_col().gap_3().p_4();
 
-        if self.ticket_create_open {
+        let direct_ticket_uncertain = self
+            .state
+            .writes
+            .get(&WriteKey::TicketCreate)
+            .is_some_and(WriteStatus::is_uncertain);
+        if self.ticket_create_open || direct_ticket_uncertain {
             detail_body = detail_body.child(self.render_direct_ticket_create_panel(palette, cx));
         }
 
@@ -255,11 +260,10 @@ impl Desktop {
                 | (TicketState::Cancelled, _) => palette.danger,
                 (TicketState::Finished, None) => palette.muted,
             };
-            let cancel_busy = self
-                .state
-                .writes
-                .get(&WriteKey::TicketCancel(tid.clone()))
-                .is_some_and(WriteStatus::is_in_flight);
+            let cancel_key = WriteKey::TicketCancel(tid.clone());
+            let cancel_status = self.state.writes.get(&cancel_key);
+            let cancel_busy = cancel_status.is_some_and(WriteStatus::is_in_flight);
+            let cancel_uncertain = cancel_status.is_some_and(WriteStatus::is_uncertain);
 
             let tid_refresh = tid.clone();
             let tid_logs = tid.clone();
@@ -312,13 +316,11 @@ impl Desktop {
                         .danger()
                         .small()
                         .w_auto()
-                        .disabled(!self.state.connected || cancel_busy)
+                        .disabled(!self.state.connected || cancel_busy || cancel_uncertain)
                         .on_click(cx.listener(move |this, _, _, cx| {
-                            this.send(
-                                Command::CancelTicket {
-                                    ticket_id: tid_cancel.clone(),
-                                    reason: Some("cancelled from desktop".into()),
-                                },
+                            this.cancel_ticket(
+                                tid_cancel.clone(),
+                                Some("cancelled from desktop".into()),
                                 cx,
                             );
                         })),
@@ -373,31 +375,44 @@ impl Desktop {
                         )
                         .child(actions),
                 )
-                .child(div().text_xs().text_color(palette.text_muted).child(meta))
-                .child(
-                    div()
-                        .p_3()
-                        .rounded_md()
-                        .bg(palette.surface)
-                        .border_1()
-                        .border_color(palette.border)
-                        .flex()
-                        .flex_col()
-                        .gap_1()
-                        .child(
-                            div()
-                                .text_xs()
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(palette.text_muted)
-                                .child("任务提示词"),
-                        )
-                        .child(
-                            div()
-                                .text_sm()
-                                .text_color(palette.foreground)
-                                .child(d.prompt.clone()),
-                        ),
-                );
+                .child(div().text_xs().text_color(palette.text_muted).child(meta));
+
+            if let Some(status) = cancel_status
+                && let Some(banner) = self.render_uncertain_write_banner(
+                    &format!("ticket-cancel-{tid}"),
+                    cancel_key,
+                    status,
+                    palette,
+                    cx,
+                )
+            {
+                detail_body = detail_body.child(banner);
+            }
+
+            detail_body = detail_body.child(
+                div()
+                    .p_3()
+                    .rounded_md()
+                    .bg(palette.surface)
+                    .border_1()
+                    .border_color(palette.border)
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(palette.text_muted)
+                            .child("任务提示词"),
+                    )
+                    .child(
+                        div()
+                            .text_sm()
+                            .text_color(palette.foreground)
+                            .child(d.prompt.clone()),
+                    ),
+            );
 
             if let Some(reason) = &d.failure_reason {
                 detail_body = detail_body.child(
@@ -620,62 +635,20 @@ impl Desktop {
             );
         }
 
-        if let Some(WriteStatus::Uncertain { message, .. }) = write_status {
-            card = card.child(
-                div()
-                    .p_2()
-                    .rounded_md()
-                    .bg(palette.surface_muted)
-                    .border_1()
-                    .border_color(palette.warning)
-                    .flex()
-                    .flex_col()
-                    .gap_2()
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(palette.warning)
-                            .child(format!(
-                                "上次创建结果未确认（{message}）。请先刷新列表确认工单是否已生成；原 call_ref 已保留。"
-                            )),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_wrap()
-                            .gap_2()
-                            .child(
-                                Button::new("direct-ticket-reconcile")
-                                    .label("刷新确认")
-                                    .small()
-                                    .w_auto()
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.send(Command::Refresh, cx);
-                                    })),
-                            )
-                            .child(
-                                Button::new("direct-ticket-manual-retry")
-                                    .label("使用原 call_ref 重试")
-                                    .small()
-                                    .w_auto()
-                                    .disabled(!self.state.connected || in_flight || !resolved.can_dispatch())
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.submit_direct_ticket(true, cx);
-                                    })),
-                            )
-                            .child(
-                                Button::new("direct-ticket-clear-uncertain")
-                                    .label("解除锁定")
-                                    .ghost()
-                                    .small()
-                                    .w_auto()
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.ticket_create_call_ref = None;
-                                        this.send(Command::ClearWriteState(WriteKey::TicketCreate), cx);
-                                    })),
-                            ),
-                    ),
-            );
+        if let Some(status) = write_status
+            && let Some(banner) = self.render_uncertain_write_banner(
+                "direct-ticket",
+                write_key.clone(),
+                status,
+                palette,
+                cx,
+            )
+        {
+            card = card.child(banner);
+        }
+
+        if is_uncertain {
+            return card.into_any_element();
         }
 
         card = card
@@ -785,7 +758,7 @@ impl Desktop {
                                     || !resolved.can_dispatch(),
                             )
                             .on_click(cx.listener(|this, _, _, cx| {
-                                this.submit_direct_ticket(false, cx);
+                                this.submit_direct_ticket(cx);
                             })),
                     ),
             );
@@ -896,62 +869,20 @@ impl Desktop {
             );
         }
 
-        if let Some(WriteStatus::Uncertain { message, .. }) = write_status {
-            let clear_key = write_key.clone();
-            panel = panel.child(
-                div()
-                    .p_2()
-                    .rounded_md()
-                    .bg(palette.surface_muted)
-                    .border_1()
-                    .border_color(palette.warning)
-                    .flex()
-                    .flex_col()
-                    .gap_2()
-                    .child(div().text_xs().text_color(palette.warning).child(format!(
-                        "重试创建结果未确认（{message}）。请先刷新工单列表确认是否已生成新工单。"
-                    )))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_wrap()
-                            .gap_2()
-                            .child(
-                                Button::new("retry-reconcile")
-                                    .label("刷新确认")
-                                    .small()
-                                    .w_auto()
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.send(Command::Refresh, cx);
-                                    })),
-                            )
-                            .child(
-                                Button::new("retry-manual-resubmit")
-                                    .label("使用原 call_ref 重试")
-                                    .small()
-                                    .w_auto()
-                                    .disabled(
-                                        !self.state.connected
-                                            || in_flight
-                                            || !resolved.can_dispatch(),
-                                    )
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.submit_retry_confirmation(true, cx);
-                                    })),
-                            )
-                            .child(
-                                Button::new("retry-clear-uncertain")
-                                    .label("关闭确认")
-                                    .ghost()
-                                    .small()
-                                    .w_auto()
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.retry_confirmation = None;
-                                        this.send(Command::ClearWriteState(clear_key.clone()), cx);
-                                    })),
-                            ),
-                    ),
-            );
+        if let Some(status) = write_status
+            && let Some(banner) = self.render_uncertain_write_banner(
+                &format!("retry-ticket-{}", confirm.source_ticket_id),
+                write_key.clone(),
+                status,
+                palette,
+                cx,
+            )
+        {
+            panel = panel.child(banner);
+        }
+
+        if is_uncertain {
+            return Some(panel.into_any_element());
         }
 
         panel = panel
@@ -1061,7 +992,7 @@ impl Desktop {
                                     || !resolved.can_dispatch(),
                             )
                             .on_click(cx.listener(|this, _, _, cx| {
-                                this.submit_retry_confirmation(false, cx);
+                                this.submit_retry_confirmation(cx);
                             })),
                     ),
             );

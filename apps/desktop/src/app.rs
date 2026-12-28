@@ -4,13 +4,13 @@
 use crate::{
     host,
     theme::{self, Palette},
-    ui::{AssistantProviderMode, ChatTarget, DesktopState, Route, WriteKey},
+    ui::{AssistantProviderMode, ChatTarget, DesktopState, FrozenWritePayload, Route, WriteKey},
     views::{
         backend::{Command, Event},
         bots_state::{
-            DEFAULT_AGENT, DraftStore, build_bot_create_request, build_bot_update_request,
-            build_ticket_create_request, build_ticket_draft, can_retry_ticket, next_call_ref,
-            resolve_ticket_target, submit_key,
+            DEFAULT_AGENT, DraftStore, build_bot_create_request, build_bot_decide_request,
+            build_bot_update_request, build_ticket_create_request, build_ticket_draft,
+            can_retry_ticket, resolve_ticket_target, submit_key,
         },
     },
     widgets::markdown::Markdown,
@@ -43,20 +43,16 @@ pub(crate) struct ProposalInputs {
     pub target_node: Entity<InputState>,
     pub cwd: Entity<InputState>,
     pub prompt: Entity<TextareaState>,
-    pub pending_call_ref: Option<String>,
     _target_events: Subscription,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum BotEditorMode {
     Closed,
-    Create {
-        call_ref: Option<String>,
-    },
+    Create,
     Edit {
         bot_id: String,
         base_revision: String,
-        call_ref: Option<String>,
     },
 }
 
@@ -64,7 +60,6 @@ pub(crate) enum BotEditorMode {
 pub(crate) struct RetryConfirmation {
     pub source_ticket_id: String,
     pub agent: String,
-    pub call_ref: Option<String>,
 }
 
 pub struct Desktop {
@@ -114,7 +109,6 @@ pub struct Desktop {
 
     // Direct ticket creation form (works even with no Bot)
     pub(crate) ticket_create_open: bool,
-    pub(crate) ticket_create_call_ref: Option<String>,
     pub(crate) ticket_title_input: Entity<InputState>,
     pub(crate) ticket_agent_choice: String,
     pub(crate) ticket_model_input: Entity<InputState>,
@@ -169,17 +163,21 @@ impl Desktop {
         });
         let composer_events = cx.subscribe(&composer, |this, _, event, cx| match event {
             InputEvent::Change => {
-                let text = this.composer.read(cx).value().to_string();
                 if let Some(target) = this.effective_chat_target() {
-                    let scope = this.state.network_scope_key();
-                    this.drafts.set_text(&scope, &target, text);
+                    let locked = matches!(&target, ChatTarget::Bot(bot_id)
+                        if this.state.writes.get(&WriteKey::BotSend(bot_id.clone())).is_some_and(|w| w.is_locked()));
+                    if !locked {
+                        let text = this.composer.read(cx).value().to_string();
+                        let scope = this.state.network_scope_key();
+                        this.drafts.set_text(&scope, &target, text);
+                    }
                 }
                 cx.notify();
             }
             InputEvent::PressEnter { secondary, shift }
                 if submit_key(*shift, *secondary, false) =>
             {
-                this.submit_composer(BotIntent::Chat, false, cx);
+                this.submit_composer(BotIntent::Chat, cx);
             }
             _ => {}
         });
@@ -286,7 +284,6 @@ impl Desktop {
             proposal_inputs: BTreeMap::new(),
             proposal_errors: BTreeMap::new(),
             ticket_create_open: false,
-            ticket_create_call_ref: None,
             ticket_title_input,
             ticket_agent_choice: DEFAULT_AGENT.into(),
             ticket_model_input,
@@ -349,10 +346,11 @@ impl Desktop {
             self.proposal_errors.clear();
             self.bot_editor_mode = BotEditorMode::Closed;
             self.bot_form_error = None;
+            self.ticket_form_error = None;
             self.retry_confirmation = None;
+            self.retry_form_error = None;
             self.pending_retry_fetch_ticket_id = None;
             self.pending_retry_seed = None;
-            self.ticket_create_call_ref = None;
             self.node_roots_target = None;
             self.markdown_cache.clear();
             if matches!(self.chat_target, Some(ChatTarget::Bot(_))) {
@@ -423,7 +421,6 @@ impl Desktop {
                 }
                 Event::TicketCreated { .. } => {
                     self.ticket_create_open = false;
-                    self.ticket_create_call_ref = None;
                     self.ticket_form_error = None;
                     self.pending_ticket_form_clear = true;
                 }
@@ -443,6 +440,12 @@ impl Desktop {
                             .confirm_accepted(&scope, &ChatTarget::LocalAssistant, None);
                     if cleared && self.effective_chat_target() == Some(ChatTarget::LocalAssistant) {
                         self.sync_composer_from_draft = true;
+                    }
+                }
+                Event::WriteDiscarded(key) => {
+                    if let WriteKey::BotSend(bot_id) = key {
+                        let scope = self.state.network_scope_key();
+                        self.drafts.mark_refused(&scope, &ChatTarget::Bot(bot_id));
                     }
                 }
             }
@@ -609,7 +612,6 @@ impl Desktop {
                                 target_node,
                                 cwd,
                                 prompt,
-                                pending_call_ref: None,
                                 _target_events: target_events,
                             },
                         );
@@ -647,23 +649,30 @@ impl Desktop {
     }
 
     pub(crate) fn open_create_bot_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.bot_editor_mode = BotEditorMode::Create { call_ref: None };
+        self.bot_editor_mode = BotEditorMode::Create;
         self.bot_form_error = None;
-        self.bot_agent_choice = DEFAULT_AGENT.into();
-        self.bot_name_input
-            .update(cx, |s, cx| s.set_value("", window, cx));
-        self.bot_project_input
-            .update(cx, |s, cx| s.set_value("", window, cx));
-        self.bot_instructions_input
-            .update(cx, |s, cx| s.set_value("", window, cx));
-        self.bot_memory_input
-            .update(cx, |s, cx| s.set_value("", window, cx));
-        self.bot_model_input
-            .update(cx, |s, cx| s.set_value("", window, cx));
-        self.bot_cwd_input
-            .update(cx, |s, cx| s.set_value("", window, cx));
-        self.bot_target_node_input
-            .update(cx, |s, cx| s.set_value("", window, cx));
+        if !self
+            .state
+            .writes
+            .get(&WriteKey::BotCreate)
+            .is_some_and(|w| w.is_locked())
+        {
+            self.bot_agent_choice = DEFAULT_AGENT.into();
+            self.bot_name_input
+                .update(cx, |s, cx| s.set_value("", window, cx));
+            self.bot_project_input
+                .update(cx, |s, cx| s.set_value("", window, cx));
+            self.bot_instructions_input
+                .update(cx, |s, cx| s.set_value("", window, cx));
+            self.bot_memory_input
+                .update(cx, |s, cx| s.set_value("", window, cx));
+            self.bot_model_input
+                .update(cx, |s, cx| s.set_value("", window, cx));
+            self.bot_cwd_input
+                .update(cx, |s, cx| s.set_value("", window, cx));
+            self.bot_target_node_input
+                .update(cx, |s, cx| s.set_value("", window, cx));
+        }
         self.route = Route::Chat;
         cx.notify();
     }
@@ -677,35 +686,46 @@ impl Desktop {
         self.bot_editor_mode = BotEditorMode::Edit {
             bot_id: bot.bot_id.clone(),
             base_revision: bot.revision.clone(),
-            call_ref: None,
         };
         self.bot_form_error = None;
-        self.bot_agent_choice = if bot.agent.trim().is_empty() {
-            DEFAULT_AGENT.into()
-        } else {
-            bot.agent.clone()
-        };
-        self.bot_name_input
-            .update(cx, |s, cx| s.set_value(bot.name.clone(), window, cx));
-        self.bot_project_input
-            .update(cx, |s, cx| s.set_value(bot.project.clone(), window, cx));
-        self.bot_instructions_input.update(cx, |s, cx| {
-            s.set_value(bot.instructions.clone(), window, cx)
-        });
-        self.bot_memory_input
-            .update(cx, |s, cx| s.set_value(bot.memory.clone(), window, cx));
-        self.bot_model_input.update(cx, |s, cx| {
-            s.set_value(bot.model.clone().unwrap_or_default(), window, cx)
-        });
-        self.bot_cwd_input
-            .update(cx, |s, cx| s.set_value(bot.cwd.clone(), window, cx));
-        self.bot_target_node_input.update(cx, |s, cx| {
-            s.set_value(bot.target_node.clone().unwrap_or_default(), window, cx)
-        });
+        if !self
+            .state
+            .writes
+            .get(&WriteKey::BotUpdate(bot.bot_id.clone()))
+            .is_some_and(|w| w.is_locked())
+        {
+            self.bot_agent_choice = if bot.agent.trim().is_empty() {
+                DEFAULT_AGENT.into()
+            } else {
+                bot.agent.clone()
+            };
+            self.bot_name_input
+                .update(cx, |s, cx| s.set_value(bot.name.clone(), window, cx));
+            self.bot_project_input
+                .update(cx, |s, cx| s.set_value(bot.project.clone(), window, cx));
+            self.bot_instructions_input.update(cx, |s, cx| {
+                s.set_value(bot.instructions.clone(), window, cx)
+            });
+            self.bot_memory_input
+                .update(cx, |s, cx| s.set_value(bot.memory.clone(), window, cx));
+            self.bot_model_input.update(cx, |s, cx| {
+                s.set_value(bot.model.clone().unwrap_or_default(), window, cx)
+            });
+            self.bot_cwd_input
+                .update(cx, |s, cx| s.set_value(bot.cwd.clone(), window, cx));
+            self.bot_target_node_input.update(cx, |s, cx| {
+                s.set_value(bot.target_node.clone().unwrap_or_default(), window, cx)
+            });
+        }
         cx.notify();
     }
 
-    pub(crate) fn submit_bot_form(&mut self, is_manual_retry: bool, cx: &mut Context<Self>) {
+    pub(crate) fn submit_bot_form(&mut self, cx: &mut Context<Self>) {
+        if !self.state.connected {
+            self.bot_form_error = Some("当前未连接到个人网络，无法保存 Bot 设置。".into());
+            cx.notify();
+            return;
+        }
         let name = self.bot_name_input.read(cx).value().to_string();
         let instructions = self.bot_instructions_input.read(cx).value().to_string();
         let memory = self.bot_memory_input.read(cx).value().to_string();
@@ -714,15 +734,25 @@ impl Desktop {
         let model = self.bot_model_input.read(cx).value().to_string();
         let target_node = self.bot_target_node_input.read(cx).value().to_string();
         let cwd = self.bot_cwd_input.read(cx).value().to_string();
+        let network_generation = self.state.network_generation;
 
-        match &mut self.bot_editor_mode {
+        match &self.bot_editor_mode {
             BotEditorMode::Closed => {}
-            BotEditorMode::Create { call_ref } => {
-                let status = self.state.writes.get(&WriteKey::BotCreate);
-                let stable_ref =
-                    next_call_ref(call_ref, status, || uuid::Uuid::new_v4().to_string());
+            BotEditorMode::Create => {
+                if self
+                    .state
+                    .writes
+                    .get(&WriteKey::BotCreate)
+                    .is_some_and(|w| w.is_locked())
+                {
+                    self.bot_form_error =
+                        Some("上次创建结果未确认，请先刷新对账后再决定重试或放弃。".into());
+                    cx.notify();
+                    return;
+                }
+                let call_ref = uuid::Uuid::new_v4().to_string();
                 match build_bot_create_request(
-                    stable_ref,
+                    call_ref,
                     &name,
                     &instructions,
                     &memory,
@@ -734,9 +764,9 @@ impl Desktop {
                 ) {
                     Ok(req) => {
                         self.bot_form_error = None;
-                        let _ = self.tx.send(Command::CreateBot {
-                            req,
-                            is_manual_retry,
+                        let _ = self.tx.send(Command::SubmitWrite {
+                            payload: FrozenWritePayload::BotCreate(req),
+                            network_generation,
                         });
                     }
                     Err(err) => {
@@ -747,15 +777,23 @@ impl Desktop {
             BotEditorMode::Edit {
                 bot_id,
                 base_revision,
-                call_ref,
             } => {
-                let status = self.state.writes.get(&WriteKey::BotUpdate(bot_id.clone()));
-                let stable_ref =
-                    next_call_ref(call_ref, status, || uuid::Uuid::new_v4().to_string());
+                if self
+                    .state
+                    .writes
+                    .get(&WriteKey::BotUpdate(bot_id.clone()))
+                    .is_some_and(|w| w.is_locked())
+                {
+                    self.bot_form_error =
+                        Some("上次保存结果未确认，请先刷新对账后再决定重试或放弃。".into());
+                    cx.notify();
+                    return;
+                }
+                let call_ref = uuid::Uuid::new_v4().to_string();
                 match build_bot_update_request(
                     bot_id.clone(),
                     base_revision.clone(),
-                    stable_ref,
+                    call_ref,
                     &name,
                     &instructions,
                     &memory,
@@ -767,9 +805,9 @@ impl Desktop {
                 ) {
                     Ok(req) => {
                         self.bot_form_error = None;
-                        let _ = self.tx.send(Command::UpdateBot {
-                            req,
-                            is_manual_retry,
+                        let _ = self.tx.send(Command::SubmitWrite {
+                            payload: FrozenWritePayload::BotUpdate(req),
+                            network_generation,
                         });
                     }
                     Err(err) => {
@@ -781,12 +819,7 @@ impl Desktop {
         cx.notify();
     }
 
-    pub(crate) fn submit_composer(
-        &mut self,
-        intent: BotIntent,
-        is_manual_retry: bool,
-        cx: &mut Context<Self>,
-    ) {
+    pub(crate) fn submit_composer(&mut self, intent: BotIntent, cx: &mut Context<Self>) {
         let content = self.composer.read(cx).value().to_string();
         if content.trim().is_empty() {
             return;
@@ -808,9 +841,9 @@ impl Desktop {
                     if status.is_in_flight() {
                         return;
                     }
-                    if status.is_uncertain() && !is_manual_retry {
+                    if status.is_uncertain() {
                         self.notice =
-                            Some("上一条发送结果尚未确认，请先刷新确认后再决定是否重发。".into());
+                            Some("上一条发送结果尚未确认，请先刷新对账后再决定是否重试。".into());
                         self.notice_is_error = true;
                         cx.notify();
                         return;
@@ -822,14 +855,14 @@ impl Desktop {
                     content.clone(),
                     || uuid::Uuid::new_v4().to_string(),
                 );
-                let _ = self.tx.send(Command::SendBotMessage {
-                    req: BotSendRequest {
+                let _ = self.tx.send(Command::SubmitWrite {
+                    payload: FrozenWritePayload::BotSend(BotSendRequest {
                         bot_id,
                         content,
                         call_ref,
                         intent,
-                    },
-                    is_manual_retry,
+                    }),
+                    network_generation: self.state.network_generation,
                 });
             }
             ChatTarget::LocalAssistant => {
@@ -876,7 +909,6 @@ impl Desktop {
         bot_id: String,
         proposal_id: String,
         decision: BotDecision,
-        is_manual_retry: bool,
         cx: &mut Context<Self>,
     ) {
         if !self.state.connected {
@@ -893,7 +925,7 @@ impl Desktop {
             if status.is_in_flight() {
                 return;
             }
-            if status.is_uncertain() && !is_manual_retry {
+            if status.is_uncertain() {
                 self.proposal_errors.insert(
                     proposal_id,
                     "上次操作结果未确认，请先刷新对账，切勿盲目重复派发。".into(),
@@ -903,10 +935,10 @@ impl Desktop {
             }
         }
 
-        let status = self.state.writes.get(&key);
-        let (draft_opt, stable_ref) = match decision {
+        let call_ref = uuid::Uuid::new_v4().to_string();
+        let req = match decision {
             BotDecision::Dispatch => {
-                let Some(inputs) = self.proposal_inputs.get_mut(&proposal_id) else {
+                let Some(inputs) = self.proposal_inputs.get(&proposal_id) else {
                     return;
                 };
                 let title = inputs.title.read(cx).value().to_string();
@@ -930,47 +962,83 @@ impl Desktop {
                     &self.state.nodes,
                     self.state.connected_node_id.as_deref(),
                 );
-                if !resolved.can_dispatch() {
-                    self.proposal_errors.insert(proposal_id, resolved.label());
+                match build_bot_decide_request(
+                    bot_id,
+                    proposal_id.clone(),
+                    call_ref,
+                    BotDecision::Dispatch,
+                    Some(draft),
+                    Some(&resolved),
+                ) {
+                    Ok(r) => r,
+                    Err(err) => {
+                        self.proposal_errors.insert(proposal_id, err);
+                        cx.notify();
+                        return;
+                    }
+                }
+            }
+            BotDecision::Dismiss => match build_bot_decide_request(
+                bot_id,
+                proposal_id.clone(),
+                call_ref,
+                BotDecision::Dismiss,
+                None,
+                None,
+            ) {
+                Ok(r) => r,
+                Err(err) => {
+                    self.proposal_errors.insert(proposal_id, err);
                     cx.notify();
                     return;
                 }
-                let call_ref = next_call_ref(&mut inputs.pending_call_ref, status, || {
-                    uuid::Uuid::new_v4().to_string()
-                });
-                (Some(draft), call_ref)
-            }
-            BotDecision::Dismiss => {
-                let call_ref = self
-                    .proposal_inputs
-                    .get_mut(&proposal_id)
-                    .map(|inputs| {
-                        next_call_ref(&mut inputs.pending_call_ref, status, || {
-                            uuid::Uuid::new_v4().to_string()
-                        })
-                    })
-                    .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
-                (None, call_ref)
-            }
+            },
         };
 
         self.proposal_errors.remove(&proposal_id);
-        let _ = self.tx.send(Command::DecideBotProposal {
-            req: BotDecideRequest {
-                bot_id,
-                proposal_id,
-                call_ref: stable_ref,
-                decision,
-                draft: draft_opt,
-            },
-            is_manual_retry,
+        let _ = self.tx.send(Command::SubmitWrite {
+            payload: FrozenWritePayload::BotDecide(req),
+            network_generation: self.state.network_generation,
         });
         cx.notify();
     }
 
-    pub(crate) fn submit_direct_ticket(&mut self, is_manual_retry: bool, cx: &mut Context<Self>) {
+    pub(crate) fn resume_dispatching_proposal(
+        &mut self,
+        req: BotDecideRequest,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.state.connected {
+            return;
+        }
+        let key = WriteKey::BotDecide {
+            bot_id: req.bot_id.clone(),
+            proposal_id: req.proposal_id.clone(),
+        };
+        if self.state.writes.get(&key).is_some_and(|w| w.is_locked()) {
+            return;
+        }
+        let _ = self.tx.send(Command::SubmitWrite {
+            payload: FrozenWritePayload::BotDecide(req),
+            network_generation: self.state.network_generation,
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn submit_direct_ticket(&mut self, cx: &mut Context<Self>) {
         if !self.state.connected {
             self.ticket_form_error = Some("当前未连接到个人网络，无法派发工单。".into());
+            cx.notify();
+            return;
+        }
+        if self
+            .state
+            .writes
+            .get(&WriteKey::TicketCreate)
+            .is_some_and(|w| w.is_locked())
+        {
+            self.ticket_form_error =
+                Some("上次创建结果未确认，请先刷新对账后再决定重试或放弃。".into());
             cx.notify();
             return;
         }
@@ -994,17 +1062,13 @@ impl Desktop {
             &self.state.nodes,
             self.state.connected_node_id.as_deref(),
         );
-        let status = self.state.writes.get(&WriteKey::TicketCreate);
-        let call_ref = next_call_ref(&mut self.ticket_create_call_ref, status, || {
-            uuid::Uuid::new_v4().to_string()
-        });
+        let call_ref = uuid::Uuid::new_v4().to_string();
         match build_ticket_create_request(&draft, call_ref, &resolved) {
             Ok(req) => {
                 self.ticket_form_error = None;
-                let _ = self.tx.send(Command::CreateTicket {
-                    req,
-                    retry_source_ticket_id: None,
-                    is_manual_retry,
+                let _ = self.tx.send(Command::SubmitWrite {
+                    payload: FrozenWritePayload::TicketCreate(req),
+                    network_generation: self.state.network_generation,
                 });
             }
             Err(err) => {
@@ -1055,6 +1119,11 @@ impl Desktop {
         if !can_retry_ticket(detail.state) {
             return;
         }
+        let locked = self
+            .state
+            .writes
+            .get(&WriteKey::TicketRetry(detail.ticket_id.clone()))
+            .is_some_and(|w| w.is_locked());
         self.retry_confirmation = Some(RetryConfirmation {
             source_ticket_id: detail.ticket_id.clone(),
             agent: if detail.agent.trim().is_empty() {
@@ -1062,30 +1131,27 @@ impl Desktop {
             } else {
                 detail.agent.clone()
             },
-            call_ref: None,
         });
         self.retry_form_error = None;
-        self.retry_title_input
-            .update(cx, |s, cx| s.set_value(detail.title.clone(), window, cx));
-        self.retry_model_input.update(cx, |s, cx| {
-            s.set_value(detail.model.clone().unwrap_or_default(), window, cx)
-        });
-        self.retry_target_node_input.update(cx, |s, cx| {
-            s.set_value(detail.target_node.clone(), window, cx)
-        });
-        self.retry_cwd_input
-            .update(cx, |s, cx| s.set_value(detail.cwd.clone(), window, cx));
-        self.retry_prompt_input
-            .update(cx, |s, cx| s.set_value(detail.prompt.clone(), window, cx));
+        if !locked {
+            self.retry_title_input
+                .update(cx, |s, cx| s.set_value(detail.title.clone(), window, cx));
+            self.retry_model_input.update(cx, |s, cx| {
+                s.set_value(detail.model.clone().unwrap_or_default(), window, cx)
+            });
+            self.retry_target_node_input.update(cx, |s, cx| {
+                s.set_value(detail.target_node.clone(), window, cx)
+            });
+            self.retry_cwd_input
+                .update(cx, |s, cx| s.set_value(detail.cwd.clone(), window, cx));
+            self.retry_prompt_input
+                .update(cx, |s, cx| s.set_value(detail.prompt.clone(), window, cx));
+        }
         cx.notify();
     }
 
-    pub(crate) fn submit_retry_confirmation(
-        &mut self,
-        is_manual_retry: bool,
-        cx: &mut Context<Self>,
-    ) {
-        let Some(confirm) = self.retry_confirmation.as_mut() else {
+    pub(crate) fn submit_retry_confirmation(&mut self, cx: &mut Context<Self>) {
+        let Some(confirm) = self.retry_confirmation.as_ref() else {
             return;
         };
         if !self.state.connected {
@@ -1094,15 +1160,18 @@ impl Desktop {
             return;
         }
         let source_ticket_id = confirm.source_ticket_id.clone();
-        let agent = confirm.agent.clone();
-        let status = self
+        if self
             .state
             .writes
-            .get(&WriteKey::TicketRetry(source_ticket_id.clone()));
-        let call_ref = next_call_ref(&mut confirm.call_ref, status, || {
-            uuid::Uuid::new_v4().to_string()
-        });
-
+            .get(&WriteKey::TicketRetry(source_ticket_id.clone()))
+            .is_some_and(|w| w.is_locked())
+        {
+            self.retry_form_error =
+                Some("上次重试结果未确认，请先刷新对账后再决定重试或放弃。".into());
+            cx.notify();
+            return;
+        }
+        let agent = confirm.agent.clone();
         let title = self.retry_title_input.read(cx).value().to_string();
         let prompt = self.retry_prompt_input.read(cx).value().to_string();
         let cwd = self.retry_cwd_input.read(cx).value().to_string();
@@ -1122,19 +1191,46 @@ impl Desktop {
             &self.state.nodes,
             self.state.connected_node_id.as_deref(),
         );
+        let call_ref = uuid::Uuid::new_v4().to_string();
         match build_ticket_create_request(&draft, call_ref, &resolved) {
             Ok(req) => {
                 self.retry_form_error = None;
-                let _ = self.tx.send(Command::CreateTicket {
-                    req,
-                    retry_source_ticket_id: Some(source_ticket_id),
-                    is_manual_retry,
+                let _ = self.tx.send(Command::SubmitWrite {
+                    payload: FrozenWritePayload::TicketRetry {
+                        source_ticket_id,
+                        req,
+                    },
+                    network_generation: self.state.network_generation,
                 });
             }
             Err(err) => {
                 self.retry_form_error = Some(err);
             }
         }
+        cx.notify();
+    }
+
+    pub(crate) fn cancel_ticket(
+        &mut self,
+        ticket_id: String,
+        reason: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.state.connected {
+            return;
+        }
+        if self
+            .state
+            .writes
+            .get(&WriteKey::TicketCancel(ticket_id.clone()))
+            .is_some_and(|w| w.is_locked())
+        {
+            return;
+        }
+        let _ = self.tx.send(Command::SubmitWrite {
+            payload: FrozenWritePayload::TicketCancel { ticket_id, reason },
+            network_generation: self.state.network_generation,
+        });
         cx.notify();
     }
 

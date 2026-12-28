@@ -226,6 +226,17 @@ fn only_adapter_that_accepted_turn_can_reply_or_decide_and_replays_are_pure() ->
     );
     assert_eq!(result.messages[1].proposals[0].state, ProposalState::Linked);
     assert!(result.messages[2].content.contains("controlled result"));
+    // The most recent result is still available when its originating turn is on an older page.
+    first.append_bot(&a, &network, question(&bot, "another-page"))?;
+    let mut latest = get(&bot);
+    latest.limit = Some(1);
+    assert_eq!(first.bot_thread(&network, &latest)?.messages.len(), 1);
+    assert_eq!(
+        first.bot_results(&network, &bot)?,
+        vec![result.messages[2].clone()]
+    );
+    assert!(first.bot_results(&network, "another-bot")?.is_empty());
+    assert!(first.bot_results("another-network", &bot)?.is_empty());
     assert!(first.running_ticket_ids()?.is_empty());
     assert!(second.running_ticket_ids()?.is_empty());
     Ok(())

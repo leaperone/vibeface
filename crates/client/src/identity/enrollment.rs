@@ -51,13 +51,135 @@ fn endpoint_for(origin: &str, ticket: &Ticket) -> Result<Endpoint> {
     Ok(endpoint)
 }
 
-fn ensure_invite_open(reply: &Value) -> Result<()> {
-    match reply["invite"].as_str() {
-        Some("open") => Ok(()),
-        Some("expired") => bail!("invitation has expired"),
-        Some("used") => bail!("invitation has already been used"),
-        _ => bail!("invitation is not open"),
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum InviteState {
+    Open,
+    Expired,
+    Used,
+}
+
+impl InviteState {
+    fn from_reply(reply: &Value) -> Result<Self> {
+        match reply["invite"].as_str() {
+            Some("open") => Ok(Self::Open),
+            Some("expired") => Ok(Self::Expired),
+            Some("used") => Ok(Self::Used),
+            _ => bail!("invitation is not open"),
+        }
     }
+
+    fn ensure_open(self) -> Result<()> {
+        match self {
+            Self::Open => Ok(()),
+            Self::Expired => bail!("invitation has expired"),
+            Self::Used => bail!("invitation has already been used"),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Admission {
+    Initial,
+    Resumed,
+}
+
+async fn ensure_can_enroll(session: &mut Session<'_>) -> Result<()> {
+    let authenticated = session.call("authenticate", json!({})).await?;
+    ensure!(
+        authenticated["revoked"] != true && authenticated["node_revoked"] != true,
+        "client was revoked; this enrollment cannot proceed"
+    );
+    ensure!(
+        authenticated.get("principal").is_some_and(Value::is_null),
+        "client is already a member"
+    );
+    Ok(())
+}
+
+async fn check_invite(session: &mut Session<'_>, ticket: &Ticket) -> Result<InviteState> {
+    let reply = session
+        .call("join_check", json!({"secret": hex::encode(ticket.secret)}))
+        .await?;
+    InviteState::from_reply(&reply)
+}
+
+async fn close_if_invite_ended(
+    key: &ClientKey,
+    session: &mut Session<'_>,
+    journal: &mut Journal,
+) -> Result<bool> {
+    let ticket = Ticket::from_link(&journal.link)?;
+    if ensure_can_enroll(session).await.is_err() {
+        return Ok(false);
+    }
+    if matches!(
+        check_invite(session, &ticket).await,
+        Ok(InviteState::Expired | InviteState::Used)
+    ) {
+        journal.terminal = true;
+        journal.save(key)?;
+        return Ok(true);
+    }
+    Ok(false)
+}
+
+async fn admit_enrollment(
+    key: &ClientKey,
+    session: &mut Session<'_>,
+    journal: &mut Journal,
+    ticket: &Ticket,
+    mode: Admission,
+) -> Result<()> {
+    ensure_can_enroll(session).await?;
+    let state = check_invite(session, ticket).await?;
+    match (mode, state) {
+        (_, InviteState::Open) => {}
+        (Admission::Initial, InviteState::Expired | InviteState::Used) => {
+            return state.ensure_open();
+        }
+        (Admission::Resumed, InviteState::Expired | InviteState::Used) => {
+            journal.terminal = true;
+            journal.save(key)?;
+            return state.ensure_open();
+        }
+    }
+    journal.verify_request(key, ticket)?;
+    match mode {
+        Admission::Initial => {
+            durable::publish_new(&key.dir.join(FILE), &journal.bytes(key)?)?;
+        }
+        Admission::Resumed => {
+            if !journal.sent {
+                journal.sent = true;
+                journal.save(key)?;
+            }
+        }
+    }
+    let submitted = match session.connection.call_bytes(journal.request.clone()).await {
+        Ok(reply) => reply,
+        Err(error) => {
+            if error.is::<crate::connection::Refused>() {
+                match mode {
+                    Admission::Initial => {
+                        let _ = std::fs::remove_file(key.dir.join(FILE));
+                        let _ = privatefs::sync_dir(&key.dir);
+                    }
+                    Admission::Resumed => {
+                        if matches!(
+                            check_invite(session, ticket).await,
+                            Ok(InviteState::Expired | InviteState::Used)
+                        ) {
+                            journal.terminal = true;
+                            let _ = journal.save(key);
+                        }
+                    }
+                }
+            }
+            return Err(error);
+        }
+    };
+    journal.verify_reply(key, &submitted, "Node returned another join request")?;
+    Ok(())
 }
 
 impl Journal {
@@ -93,14 +215,40 @@ impl Journal {
         privatefs::write_atomic(&key.dir.join(FILE), &self.bytes(key)?)
     }
 
-    fn withdrawal_receipt(&self, key: &ClientKey, reply: &Value) -> Result<Value> {
+    fn verify_request(&self, key: &ClientKey, ticket: &Ticket) -> Result<()> {
+        vibeface_secure::membership::validate_name(&self.name)?;
+        let request: Value =
+            serde_json::from_slice(&self.request).context("saved enrollment request is damaged")?;
+        ensure!(
+            request["id"] == format!("join-{}", self.join_id)
+                && request["method"] == "join"
+                && request["params"]["secret"] == hex::encode(ticket.secret)
+                && request["params"]["public_key"] == key.device_id()
+                && request["params"]["kind"] == "client"
+                && request["params"]["name"] == self.name
+                && request["params"]["commit"] == join_commit(key.device_id(), &self.nonce)?,
+            "saved enrollment request does not match this client identity"
+        );
+        Ok(())
+    }
+
+    fn verify_reply(&self, key: &ClientKey, reply: &Value, context: &str) -> Result<()> {
         ensure!(
             reply["join_id"] == self.join_id
                 && reply["invite_id"] == self.join_id
                 && reply["device_id"] == key.device_id()
                 && reply["commit"] == join_commit(key.device_id(), &self.nonce)?,
-            "withdrawal reply belongs to another enrollment; original request retained"
+            "{context}"
         );
+        Ok(())
+    }
+
+    fn withdrawal_receipt(&self, key: &ClientKey, reply: &Value) -> Result<Value> {
+        self.verify_reply(
+            key,
+            reply,
+            "withdrawal reply belongs to another enrollment; original request retained",
+        )?;
         let status = text(reply, "status")?;
         ensure!(
             matches!(status, "withdrawn" | "expired" | "rejected" | "joined"),
@@ -141,11 +289,23 @@ impl<'a> Enrollment<'a> {
             "the saved enrollment was never submitted; there is no remote join to withdraw"
         );
         let mut session = key.connect_endpoint(&journal.endpoint()?).await?;
-        let reply = session
+        let reply = match session
             .call("join_withdraw", json!({"join_id":journal.join_id}))
-            .await;
-        session.connection.close();
-        let receipt = journal.withdrawal_receipt(key, &reply?)?;
+            .await
+        {
+            Ok(reply) => {
+                session.connection.close();
+                reply
+            }
+            Err(error) => {
+                if error.is::<crate::connection::Refused>() {
+                    let _ = close_if_invite_ended(key, &mut session, &mut journal).await;
+                }
+                session.connection.close();
+                return Err(error);
+            }
+        };
+        let receipt = journal.withdrawal_receipt(key, &reply)?;
         if receipt["status"] != "joined" {
             journal.terminal = true;
             journal.save(key)?;
@@ -176,7 +336,7 @@ impl<'a> Enrollment<'a> {
             .call("join_check", json!({"secret": hex::encode(ticket.secret)}))
             .await;
         connection.close();
-        ensure_invite_open(&check?)
+        InviteState::from_reply(&check?)?.ensure_open()
     }
 
     pub async fn start(key: &'a ClientKey, origin: &str, link: &str, name: &str) -> Result<Self> {
@@ -215,20 +375,7 @@ impl<'a> Enrollment<'a> {
             &json!({"id":format!("join-{join_id}"),"method":"join","params":{"secret":hex::encode(ticket.secret),"public_key":key.device_id(),"kind":"client","name":name,"commit":join_commit(key.device_id(),&nonce)?}}),
         )?;
         let mut session = key.connect_endpoint(&endpoint).await?;
-        let authenticated = session.call("authenticate", json!({})).await?;
-        ensure!(
-            authenticated["revoked"] != true,
-            "client was revoked; this enrollment cannot proceed"
-        );
-        ensure!(
-            authenticated["principal"].is_null(),
-            "client is already a member"
-        );
-        let check = session
-            .call("join_check", json!({"secret": hex::encode(ticket.secret)}))
-            .await?;
-        ensure_invite_open(&check)?;
-        let journal = Journal {
+        let mut journal = Journal {
             device_id: key.device_id().into(),
             entry: Entry {
                 origin: origin.into(),
@@ -239,26 +386,12 @@ impl<'a> Enrollment<'a> {
             join_id: join_id.clone(),
             nonce,
             admin: None,
-            request: request.clone(),
+            request,
             sent: true,
             joined: None,
             terminal: false,
         };
-        durable::publish_new(&key.dir.join(FILE), &journal.bytes(key)?)?;
-        let submitted = match session.connection.call_bytes(request).await {
-            Ok(reply) => reply,
-            Err(error) => {
-                if error.is::<crate::connection::Refused>() {
-                    let _ = std::fs::remove_file(key.dir.join(FILE));
-                    let _ = privatefs::sync_dir(&key.dir);
-                }
-                return Err(error);
-            }
-        };
-        ensure!(
-            submitted["join_id"] == join_id && submitted["invite_id"] == join_id,
-            "Node returned another join request"
-        );
+        admit_enrollment(key, &mut session, &mut journal, &ticket, Admission::Initial).await?;
         Ok(Self {
             join_id,
             session,
@@ -271,38 +404,35 @@ impl<'a> Enrollment<'a> {
             !journal.terminal,
             "enrollment already ended; discard it with vibeface client discard-enrollment"
         );
+        let ticket = Ticket::from_link(&journal.link)?;
         let mut session = key.connect_endpoint(&journal.endpoint()?).await?;
         if !journal.sent {
-            let authenticated = session.call("authenticate", json!({})).await?;
-            ensure!(
-                authenticated["revoked"] != true,
-                "client was revoked; this enrollment cannot proceed"
-            );
-            ensure!(
-                authenticated["principal"].is_null(),
-                "client is already a member"
-            );
-            let ticket = Ticket::from_link(&journal.link)?;
-            let check = session
-                .call("join_check", json!({"secret": hex::encode(ticket.secret)}))
-                .await?;
-            ensure_invite_open(&check)?;
-            journal.sent = true;
-            journal.save(key)?;
-            let request = match session.connection.call_bytes(journal.request.clone()).await {
-                Ok(reply) => reply,
-                Err(error) => {
-                    if error.is::<crate::connection::Refused>() {
-                        journal.terminal = true;
-                        let _ = journal.save(key);
+            admit_enrollment(key, &mut session, &mut journal, &ticket, Admission::Resumed).await?;
+        } else {
+            match session
+                .call("join_status", json!({"join_id": journal.join_id}))
+                .await
+            {
+                Ok(status) => {
+                    journal.verify_reply(key, &status, "join status belongs to another request")?;
+                    match status["status"].as_str() {
+                        Some("pending" | "confirming" | "joined") => {}
+                        Some("expired" | "rejected" | "withdrawn") => {
+                            journal.terminal = true;
+                            journal.save(key)?;
+                            bail!("enrollment ended; the original request is retained for review");
+                        }
+                        _ => {
+                            bail!("enrollment has no recognized status; original request retained")
+                        }
                     }
-                    return Err(error);
                 }
-            };
-            ensure!(
-                request["join_id"] == journal.join_id && request["invite_id"] == journal.join_id,
-                "Node returned another join request"
-            );
+                Err(error) if error.is::<crate::connection::Refused>() => {
+                    admit_enrollment(key, &mut session, &mut journal, &ticket, Admission::Resumed)
+                        .await?;
+                }
+                Err(error) => return Err(error),
+            }
         }
         Ok(Self {
             join_id: journal.join_id.clone(),
@@ -318,27 +448,18 @@ impl<'a> Enrollment<'a> {
         {
             Ok(status) => status,
             Err(error) => {
-                let ticket = Ticket::from_link(&self.journal.link)?;
-                if self
-                    .session
-                    .call("join_check", json!({"secret":hex::encode(ticket.secret)}))
-                    .await
-                    .is_ok_and(|reply| reply["invite"] == "expired")
-                {
-                    self.journal.terminal = true;
-                    self.journal.save(self.session.key)?;
+                if error.is::<crate::connection::Refused>() {
+                    close_if_invite_ended(self.session.key, &mut self.session, &mut self.journal)
+                        .await?;
                 }
                 return Err(error);
             }
         };
-        ensure!(
-            status["join_id"] == self.join_id
-                && status["invite_id"] == self.join_id
-                && status["device_id"] == self.session.key.device_id()
-                && status["commit"]
-                    == join_commit(self.session.key.device_id(), &self.journal.nonce)?,
-            "join status belongs to another request"
-        );
+        self.journal.verify_reply(
+            self.session.key,
+            &status,
+            "join status belongs to another request",
+        )?;
         match status["status"].as_str() {
             Some("pending") => Ok(Progress::Waiting),
             Some("confirming") => {
@@ -440,203 +561,4 @@ pub(super) fn clear_joined(key: &ClientKey, network: &str) -> Result<()> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn journal(key: &ClientKey, entry: Entry) -> Result<Journal> {
-        let ticket = Ticket::new(NodeLink::new(&entry.node_id, vec![], None)?, [7; 32])?;
-        Ok(Journal {
-            device_id: key.device_id().into(),
-            entry,
-            link: Zeroizing::new(ticket.encode()?),
-            name: "fixture client".into(),
-            join_id: invite_id(&ticket.invite_hash())?,
-            nonce: Zeroizing::new("12".repeat(32)),
-            admin: None,
-            request: vec![],
-            sent: true,
-            joined: None,
-            terminal: false,
-        })
-    }
-
-    fn reply(key: &ClientKey, journal: &Journal, status: &str) -> Result<Value> {
-        Ok(json!({
-            "join_id":journal.join_id,
-            "invite_id":journal.join_id,
-            "device_id":key.device_id(),
-            "commit":join_commit(key.device_id(), &journal.nonce)?,
-            "status":status,
-            "admin_nonce":"fixture manager nonce",
-            "joiner_nonce":journal.nonce.as_str(),
-        }))
-    }
-
-    #[test]
-    fn withdrawal_receipts_bind_the_original_request_and_omit_nonces() -> Result<()> {
-        let dir = std::env::temp_dir().join(format!("withdraw-receipt-{}", uuid::Uuid::new_v4()));
-        let key = ClientKey::create(&dir, "fixture client passphrase")?;
-        let journal = journal(
-            &key,
-            Entry {
-                origin: "http://127.0.0.1:9".into(),
-                node_id: Identity::generate()?.device_id(),
-            },
-        )?;
-        for status in ["withdrawn", "expired", "rejected", "joined"] {
-            assert_eq!(
-                journal.withdrawal_receipt(&key, &reply(&key, &journal, status)?)?,
-                json!({"join_id":journal.join_id,"status":status})
-            );
-        }
-        for field in ["join_id", "invite_id", "device_id", "commit"] {
-            let mut wrong = reply(&key, &journal, "withdrawn")?;
-            wrong[field] = "another request".into();
-            assert!(journal.withdrawal_receipt(&key, &wrong).is_err());
-        }
-        for status in ["pending", "confirming", "unknown"] {
-            assert!(
-                journal
-                    .withdrawal_receipt(&key, &reply(&key, &journal, status)?)
-                    .is_err()
-            );
-        }
-        std::fs::remove_dir_all(dir)?;
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn withdrawal_requires_a_saved_submitted_request_without_creating_one() -> Result<()> {
-        let dir = std::env::temp_dir().join(format!("withdraw-unsent-{}", uuid::Uuid::new_v4()));
-        let key = ClientKey::create(&dir, "fixture client passphrase")?;
-        assert!(
-            Enrollment::withdraw_pending(&key)
-                .await
-                .unwrap_err()
-                .to_string()
-                .contains("no saved enrollment")
-        );
-        assert!(!Enrollment::pending(&key));
-        let mut journal = journal(
-            &key,
-            Entry {
-                origin: "http://127.0.0.1:9".into(),
-                node_id: Identity::generate()?.device_id(),
-            },
-        )?;
-        journal.sent = false;
-        journal.save(&key)?;
-        let original = std::fs::read(dir.join(FILE))?;
-        assert!(
-            Enrollment::withdraw_pending(&key)
-                .await
-                .unwrap_err()
-                .to_string()
-                .contains("never submitted")
-        );
-        assert_eq!(std::fs::read(dir.join(FILE))?, original);
-        std::fs::remove_dir_all(dir)?;
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn lost_withdrawal_reply_retains_the_original_id_and_reports_an_approval_race()
-    -> Result<()> {
-        use futures_util::{SinkExt, StreamExt};
-        use tokio_tungstenite::tungstenite::Message;
-        use vibeface_secure::Handshake;
-
-        for status in ["withdrawn", "joined"] {
-            let dir = std::env::temp_dir().join(format!("withdraw-retry-{}", uuid::Uuid::new_v4()));
-            let key = ClientKey::create(&dir, "fixture client passphrase")?;
-            let node = Identity::generate()?;
-            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
-            let journal = journal(
-                &key,
-                Entry {
-                    origin: format!("http://{}", listener.local_addr()?),
-                    node_id: node.device_id(),
-                },
-            )?;
-            journal.save(&key)?;
-            let original = std::fs::read(dir.join(FILE))?;
-            let original_id = journal.join_id.clone();
-            let expected_device = key.device_id().to_owned();
-            let expected_params = json!({"join_id":original_id});
-            let result = reply(&key, &journal, status)?;
-            let serving = tokio::spawn(async move {
-                for attempt in 0..2 {
-                    let (stream, _) = listener.accept().await?;
-                    let mut socket = tokio_tungstenite::accept_async(stream).await?;
-                    assert!(matches!(
-                        socket.next().await.context("missing preface")??,
-                        Message::Text(_)
-                    ));
-                    let mut handshake = Handshake::signed(false, &node, None, PROLOGUE)?;
-                    handshake.read(
-                        &socket
-                            .next()
-                            .await
-                            .context("missing handshake")??
-                            .into_data(),
-                    )?;
-                    socket
-                        .send(Message::Binary(handshake.write(&[])?.into()))
-                        .await?;
-                    handshake.read(
-                        &socket
-                            .next()
-                            .await
-                            .context("missing client proof")??
-                            .into_data(),
-                    )?;
-                    assert_eq!(
-                        handshake.remote_id().as_deref(),
-                        Some(expected_device.as_str())
-                    );
-                    let mut channel = handshake.finish()?;
-                    loop {
-                        let frame = socket.next().await.context("missing withdrawal")??;
-                        let Some(plain) = channel.open_record(&frame.into_data())? else {
-                            continue;
-                        };
-                        let request: Value = serde_json::from_slice(&plain)?;
-                        assert_eq!(request["method"], "join_withdraw", "never resubmit join");
-                        assert_eq!(request["params"], expected_params);
-                        if attempt != 0 {
-                            let response = json!({"id":request["id"],"result":result});
-                            for record in channel.seal_message(&serde_json::to_vec(&response)?)? {
-                                socket.send(Message::Binary(record.into())).await?;
-                            }
-                        }
-                        break;
-                    }
-                }
-                Ok::<_, anyhow::Error>(())
-            });
-            assert!(Enrollment::withdraw_pending(&key).await.is_err());
-            assert_eq!(
-                std::fs::read(dir.join(FILE))?,
-                original,
-                "unknown preserves the journal byte for byte"
-            );
-            assert_eq!(
-                Enrollment::withdraw_pending(&key).await?,
-                json!({"join_id":original_id,"status":status})
-            );
-            serving.await??;
-            let saved = Journal::load(&key)?;
-            assert_eq!(saved.join_id, original_id);
-            assert_eq!(saved.terminal, status == "withdrawn");
-            assert!(
-                saved.joined.is_none() && key.network_id().is_none(),
-                "a race never installs unverified membership"
-            );
-            if status == "joined" {
-                assert_eq!(std::fs::read(dir.join(FILE))?, original);
-            }
-            std::fs::remove_dir_all(dir)?;
-        }
-        Ok(())
-    }
-}
+mod tests;

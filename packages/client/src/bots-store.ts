@@ -8,8 +8,10 @@ import {
   createCallRef,
   decideBotProposal,
   getBot,
+  isTicketTerminal,
   isUncertainWriteError,
   listBots,
+  proposalHasActiveWork,
   sendBotMessage,
   threadHasActiveWork,
   updateBot,
@@ -19,6 +21,7 @@ import {
   type BotProfile,
   type BotProposal,
   type BotProposalDecision,
+  type BotProposalState,
   type BotSendInput,
   type BotSendIntent,
   type BotThread,
@@ -123,6 +126,8 @@ const DEFAULT_PAGE_SIZE = 30
 const DEFAULT_SUBSCRIBE_DEBOUNCE_MS = 200
 const DEFAULT_POLL_INTERVAL_MS = 2500
 const DEFAULT_MAX_POLL_TICKS = 40
+const MAX_OLDER_PAGES_PER_REFRESH = 6
+const MAX_RECONCILE_PAGE_WALKS = 5
 
 export function emptyComposerState(): BotComposerState {
   return {
@@ -205,8 +210,275 @@ function decisionKey(botId: string, proposalId: string): string {
   return `${botId}:${proposalId}`
 }
 
-function draftScopeKey(networkId: string, botId: string): string {
-  return `${networkId}:${botId}`
+function releaseGuard(map: Map<string, number>, key: string, token: number) {
+  if (map.get(key) === token) {
+    map.delete(key)
+  }
+}
+
+interface NetworkScopedPendingState {
+  composers: Record<string, BotComposerState>
+  proposalDecisions: Record<string, ProposalDecisionState>
+  createState: BotCreateState
+  updateStateByBot: Record<string, BotUpdateState>
+  proposalPageCursors: Record<string, string>
+}
+
+interface ThreadPageSlice {
+  messages: BotMessage[]
+  nextBefore: string | null
+  fetchedSeq: number
+}
+
+interface LoadedOlderPage extends ThreadPageSlice {
+  readonly before: string
+}
+
+interface BotPaginationState {
+  olderPages: LoadedOlderPage[]
+  tail: ThreadPageSlice | null
+}
+
+function emptyNetworkScopedPendingState(): NetworkScopedPendingState {
+  return {
+    composers: {},
+    proposalDecisions: {},
+    createState: emptyCreateState(),
+    updateStateByBot: {},
+    proposalPageCursors: {},
+  }
+}
+
+function downgradeComposerForSwitch(value: BotComposerState): BotComposerState | null {
+  if (value.sending) {
+    return {
+      ...value,
+      sending: false,
+      reconciling: false,
+      reconciled: false,
+      uncertain: Boolean(value.pendingRequest),
+      error: value.pendingRequest ? '连接已断开。请刷新，查看消息是否已送达。' : value.error,
+    }
+  }
+  if (value.uncertain && value.pendingRequest) {
+    return {
+      ...value,
+      sending: false,
+      reconciling: false,
+      reconciled: false,
+      uncertain: true,
+      error:
+        value.reconciling || value.reconciled || !value.error
+          ? '连接已断开。请刷新，查看消息是否已送达。'
+          : value.error,
+    }
+  }
+  if (value.text.length > 0 || value.intent !== 'chat') {
+    return {
+      ...emptyComposerState(),
+      text: value.text,
+      intent: value.intent,
+    }
+  }
+  return null
+}
+
+function downgradeProposalDecisionForSwitch(value: ProposalDecisionState): ProposalDecisionState | null {
+  if ((value.busy || value.uncertain) && value.pendingRequest) {
+    const resetMsg = value.busy || value.reconciling || value.reconciled || !value.error
+    return {
+      ...value,
+      busy: false,
+      reconciling: false,
+      reconciled: false,
+      uncertain: true,
+      error: resetMsg ? '连接已断开。请刷新，查看草稿处理结果。' : value.error,
+    }
+  }
+  return null
+}
+
+function downgradeCreateForSwitch(value: BotCreateState): BotCreateState {
+  if ((value.busy || value.uncertain) && value.pendingRequest) {
+    const resetMsg = value.busy || value.reconciling || value.reconciled || !value.error
+    return {
+      ...value,
+      busy: false,
+      reconciling: false,
+      reconciled: false,
+      uncertain: true,
+      reconciledBot: null,
+      error: resetMsg ? '连接已断开。请刷新列表，查看 Bot 是否已创建。' : value.error,
+    }
+  }
+  return emptyCreateState()
+}
+
+function downgradeUpdateForSwitch(value: BotUpdateState): BotUpdateState | null {
+  if ((value.busy || value.uncertain) && value.pendingRequest) {
+    const resetMsg = value.busy || value.reconciling || value.reconciled || !value.error
+    return {
+      ...value,
+      busy: false,
+      reconciling: false,
+      reconciled: false,
+      uncertain: true,
+      error: resetMsg ? '连接已断开。请刷新，查看设置是否已保存。' : value.error,
+    }
+  }
+  return null
+}
+
+function snapshotPendingForSwitch(
+  current: BotsState,
+  activeCursors: ReadonlyMap<string, string>,
+): NetworkScopedPendingState {
+  const composers: Record<string, BotComposerState> = {}
+  for (const [botId, composer] of Object.entries(current.composers)) {
+    const saved = downgradeComposerForSwitch(composer)
+    if (saved) composers[botId] = saved
+  }
+  const proposalDecisions: Record<string, ProposalDecisionState> = {}
+  const proposalPageCursors: Record<string, string> = {}
+  for (const [key, entry] of Object.entries(current.proposalDecisions)) {
+    const saved = downgradeProposalDecisionForSwitch(entry)
+    if (saved) {
+      proposalDecisions[key] = saved
+      const cursor = activeCursors.get(key)
+      if (cursor) proposalPageCursors[key] = cursor
+    }
+  }
+  const updateStateByBot: Record<string, BotUpdateState> = {}
+  for (const [botId, entry] of Object.entries(current.updateStateByBot)) {
+    const saved = downgradeUpdateForSwitch(entry)
+    if (saved) updateStateByBot[botId] = saved
+  }
+  return {
+    composers,
+    proposalDecisions,
+    createState: downgradeCreateForSwitch(current.createState),
+    updateStateByBot,
+    proposalPageCursors,
+  }
+}
+
+function proposalStateRank(state: BotProposalState): number {
+  switch (state) {
+    case 'pending':
+      return 0
+    case 'dispatching':
+      return 1
+    case 'linked':
+    case 'dismissed':
+      return 2
+  }
+}
+
+function pageHasTicketReport(messages: readonly BotMessage[], ticketId: string): boolean {
+  const reportId = `report-${ticketId}`
+  return messages.some((m) => m.message_id === reportId)
+}
+
+function proposalNeedsLiveRefresh(proposal: BotProposal, pageMessages: readonly BotMessage[]): boolean {
+  if (proposalHasActiveWork(proposal)) return true
+  if (
+    proposal.state === 'linked' &&
+    proposal.ticket &&
+    isTicketTerminal(proposal.ticket) &&
+    !pageHasTicketReport(pageMessages, proposal.ticket.ticket_id)
+  ) {
+    return true
+  }
+  return false
+}
+
+function mergeOrderedSlices(
+  older: readonly BotMessage[],
+  olderSeq: number,
+  newer: readonly BotMessage[],
+  newerSeq: number,
+): { messages: BotMessage[]; tailSeq: number } {
+  if (older.length === 0) return { messages: [...newer], tailSeq: newerSeq }
+  if (newer.length === 0) return { messages: [...older], tailSeq: olderSeq }
+  const newerIds = new Set(newer.map((m) => m.message_id))
+  const firstOverlapInOlder = older.findIndex((m) => newerIds.has(m.message_id))
+  if (firstOverlapInOlder === -1) {
+    return { messages: [...older, ...newer], tailSeq: newerSeq }
+  }
+  if (newerSeq >= olderSeq) {
+    return { messages: [...older.slice(0, firstOverlapInOlder), ...newer], tailSeq: newerSeq }
+  }
+  const olderIds = new Set(older.map((m) => m.message_id))
+  let lastOverlapInNewer = -1
+  for (let i = newer.length - 1; i >= 0; i -= 1) {
+    if (olderIds.has(newer[i].message_id)) {
+      lastOverlapInNewer = i
+      break
+    }
+  }
+  const remainder = newer.slice(lastOverlapInNewer + 1)
+  return {
+    messages: [...older, ...remainder],
+    tailSeq: remainder.length > 0 ? newerSeq : olderSeq,
+  }
+}
+
+function assemblePaginationMessages(pagination: BotPaginationState): BotMessage[] {
+  const slices: ThreadPageSlice[] = [...pagination.olderPages]
+  if (pagination.tail) slices.push(pagination.tail)
+  if (slices.length === 0) return []
+  let acc: BotMessage[] = [...slices[0].messages]
+  let accSeq = slices[0].fetchedSeq
+  for (let i = 1; i < slices.length; i += 1) {
+    const merged = mergeOrderedSlices(acc, accSeq, slices[i].messages, slices[i].fetchedSeq)
+    acc = merged.messages
+    accSeq = merged.tailSeq
+  }
+  const seen = new Set<string>()
+  const unique: BotMessage[] = []
+  for (const msg of acc) {
+    if (!seen.has(msg.message_id)) {
+      seen.add(msg.message_id)
+      unique.push(msg)
+    }
+  }
+  return unique
+}
+
+function applyDecidedProposalGuards(
+  messages: readonly BotMessage[],
+  decidedProposals: Map<string, BotProposal>,
+): { messages: BotMessage[]; replicaLagging: boolean } {
+  if (decidedProposals.size === 0) {
+    return { messages: [...messages], replicaLagging: false }
+  }
+  let replicaLagging = false
+  const nextMessages = messages.map((msg) => {
+    if (msg.proposals.length === 0) return msg
+    let changed = false
+    const proposals = msg.proposals.map((proposal) => {
+      const acked = decidedProposals.get(proposal.proposal_id)
+      if (!acked) return proposal
+      const incomingRank = proposalStateRank(proposal.state)
+      const ackedRank = proposalStateRank(acked.state)
+      if (incomingRank < ackedRank) {
+        replicaLagging = true
+        changed = true
+        return acked
+      }
+      if (proposal.state === 'linked' && acked.state === 'linked' && acked.ticket && !proposal.ticket) {
+        replicaLagging = true
+        changed = true
+        return acked
+      }
+      if (proposal.state !== 'pending') {
+        decidedProposals.delete(proposal.proposal_id)
+      }
+      return proposal
+    })
+    return changed ? { ...msg, proposals } : msg
+  })
+  return { messages: nextMessages, replicaLagging }
 }
 
 function sortBotsByActivity(bots: readonly BotProfile[]): BotProfile[] {
@@ -222,13 +494,14 @@ function upsertBotProfile(bots: readonly BotProfile[], profile: BotProfile): Bot
 }
 
 /**
- * Merges a freshly fetched latest thread page into existing state without dropping older
- * paginated messages or downgrading newer write-acknowledged proposals/messages when a
- * local replica lags behind a recent write.
+ * Merges a freshly fetched latest thread page and any loaded older pages into thread state
+ * without dropping older paginated messages or downgrading newer write-acknowledged
+ * proposals/messages when a local replica lags behind a recent write.
  */
 function mergeThreadRead(
   existing: BotThreadState | undefined,
   incoming: BotThread,
+  pagination: BotPaginationState,
   guards: {
     authoritativeMessageIds: Set<string>
     decidedProposals: Map<string, BotProposal>
@@ -236,12 +509,17 @@ function mergeThreadRead(
   },
 ): { thread: BotThread; loadedOlder: boolean; replicaLagging: boolean } {
   const prevThread = existing?.thread ?? null
-  const incomingIds = new Set(incoming.messages.map((m) => m.message_id))
+  const loadedOlder = pagination.olderPages.length > 0
+  let mergedMessages = assemblePaginationMessages(pagination)
+  const mergedMessageIds = new Set(mergedMessages.map((m) => m.message_id))
+  const nextBefore = loadedOlder
+    ? (pagination.olderPages[0].nextBefore ?? null)
+    : (incoming.next_before ?? null)
 
   // Detect replica lag: a message acknowledged by our own bot_send is not yet visible in bot_get.
   let replicaLagging = false
   for (const ackId of guards.authoritativeMessageIds) {
-    if (!incomingIds.has(ackId)) {
+    if (!mergedMessageIds.has(ackId)) {
       replicaLagging = true
       break
     }
@@ -252,68 +530,26 @@ function mergeThreadRead(
     }
   }
 
-  // Merge older paginated messages that precede the newest page.
-  let mergedMessages: BotMessage[]
-  let nextBefore = incoming.next_before ?? null
-  const loadedOlder = Boolean(existing?.loadedOlder)
-  if (prevThread && loadedOlder && incoming.messages.length > 0) {
-    const firstIncomingId = incoming.messages[0].message_id
-    const overlapIndex = prevThread.messages.findIndex((m) => m.message_id === firstIncomingId)
-    const olderPrefix =
-      overlapIndex > 0
-        ? prevThread.messages.slice(0, overlapIndex).filter((m) => !incomingIds.has(m.message_id))
-        : prevThread.messages.filter(
-            (m) => !incomingIds.has(m.message_id) && m.created_at_ms <= incoming.messages[0].created_at_ms,
-          )
-    mergedMessages = [...olderPrefix, ...incoming.messages]
-    nextBefore = prevThread.next_before ?? null
-  } else {
-    mergedMessages = [...incoming.messages]
-  }
-
   // If a write-acknowledged message is missing due to replica lag, keep it appended until replica catches up.
   if (replicaLagging && prevThread) {
-    const mergedIds = new Set(mergedMessages.map((m) => m.message_id))
     for (const msg of prevThread.messages) {
-      if (guards.authoritativeMessageIds.has(msg.message_id) && !mergedIds.has(msg.message_id)) {
+      if (guards.authoritativeMessageIds.has(msg.message_id) && !mergedMessageIds.has(msg.message_id)) {
         mergedMessages.push(msg)
-        mergedIds.add(msg.message_id)
+        mergedMessageIds.add(msg.message_id)
       }
     }
   }
 
   // Prevent a lagging read from reverting a write-acknowledged non-pending proposal back to pending.
-  if (guards.decidedProposals.size > 0) {
-    mergedMessages = mergedMessages.map((msg) => {
-      if (msg.proposals.length === 0) return msg
-      let changed = false
-      const proposals = msg.proposals.map((proposal) => {
-        const acked = guards.decidedProposals.get(proposal.proposal_id)
-        if (!acked) return proposal
-        if (proposal.state === 'pending' && acked.state !== 'pending') {
-          replicaLagging = true
-          changed = true
-          return acked
-        }
-        // Once the server confirms the non-pending state (with equal or richer ticket data), drop the guard.
-        if (proposal.state !== 'pending') {
-          if (proposal.ticket || !acked.ticket) {
-            guards.decidedProposals.delete(proposal.proposal_id)
-          } else {
-            replicaLagging = true
-            changed = true
-            return acked
-          }
-        }
-        return proposal
-      })
-      return changed ? { ...msg, proposals } : msg
-    })
+  const proposalGuarded = applyDecidedProposalGuards(mergedMessages, guards.decidedProposals)
+  mergedMessages = proposalGuarded.messages
+  if (proposalGuarded.replicaLagging) {
+    replicaLagging = true
   }
 
-  // Once all acknowledged messages appear in incoming, clear them from the lag set.
+  // Once all acknowledged messages appear in incoming or loaded pages, clear them from the lag set.
   for (const ackId of [...guards.authoritativeMessageIds]) {
-    if (incomingIds.has(ackId)) {
+    if (mergedMessageIds.has(ackId)) {
       guards.authoritativeMessageIds.delete(ackId)
     }
   }
@@ -384,14 +620,16 @@ export function createBotsStore(options: BotsStoreOptions = {}): BotsStore {
   const nextCallRef = options.callRefFactory ?? createCallRef
 
   const listeners = new Set<() => void>()
-  // Isolated per-(networkId, botId) composer drafts so network switches never mix or leak drafts.
-  const draftsByScope = new Map<string, BotComposerState>()
-  // Synchronous single-flight guards preventing double-click or re-entrant write submission.
-  const inFlightSends = new Set<string>()
-  const inFlightDecisions = new Set<string>()
-  const inFlightUpdates = new Set<string>()
-  const inFlightReconciles = new Set<string>()
-  let createInFlight = false
+  // Isolated per-network pending writes & drafts so disconnect/reconnect or network switches never mix or lose them.
+  const pendingByNetwork = new Map<string, NetworkScopedPendingState>()
+  const proposalPageCursors = new Map<string, string>()
+  // Synchronous single-flight guard tokens preventing double-submit and protecting active guards from stale callbacks.
+  let guardToken = 0
+  const inFlightSends = new Map<string, number>()
+  const inFlightDecisions = new Map<string, number>()
+  const inFlightUpdates = new Map<string, number>()
+  const inFlightReconciles = new Map<string, number>()
+  let createInFlightToken: number | null = null
 
   let transport: BotsTransport | null = null
   let unsubscribeTransport: (() => void) | null = null
@@ -404,6 +642,7 @@ export function createBotsStore(options: BotsStoreOptions = {}): BotsStore {
   let latestListAppliedSeq = 0
   let latestListWriteSeq = 0
   const latestThreadAppliedSeq = new Map<string, number>()
+  const paginationByBot = new Map<string, BotPaginationState>()
   const botWriteSeq = new Map<string, number>()
   const botWriteProfiles = new Map<string, BotProfile>()
   const botAckMessages = new Map<string, Set<string>>()
@@ -456,35 +695,143 @@ export function createBotsStore(options: BotsStoreOptions = {}): BotsStore {
   }
 
   function updateComposer(botId: string, updater: (prev: BotComposerState) => BotComposerState) {
-    const netId = state.networkId
     const prev = state.composers[botId] ?? emptyComposerState()
     const next = updater(prev)
-    if (netId) {
-      draftsByScope.set(draftScopeKey(netId, botId), next)
-    }
     setState((current) => ({
       ...current,
       composers: { ...current.composers, [botId]: next },
     }))
   }
 
-  function restoreComposersForNetwork(networkId: string): Record<string, BotComposerState> {
-    const prefix = `${networkId}:`
-    const restored: Record<string, BotComposerState> = {}
-    for (const [key, value] of draftsByScope.entries()) {
-      if (key.startsWith(prefix)) {
-        const botId = key.slice(prefix.length)
-        restored[botId] = {
-          ...value,
-          sending: false,
-          reconciling: false,
-          reconciled: false,
-          uncertain: value.uncertain || value.sending,
-          error: value.sending ? '连接已断开。请刷新，查看消息是否已送达。' : value.error,
+  function restorePendingForNetwork(networkId: string): NetworkScopedPendingState {
+    const saved = pendingByNetwork.get(networkId)
+    proposalPageCursors.clear()
+    if (!saved) return emptyNetworkScopedPendingState()
+    for (const [key, cursor] of Object.entries(saved.proposalPageCursors)) {
+      proposalPageCursors.set(key, cursor)
+    }
+    return {
+      composers: { ...saved.composers },
+      proposalDecisions: { ...saved.proposalDecisions },
+      createState: { ...saved.createState },
+      updateStateByBot: { ...saved.updateStateByBot },
+      proposalPageCursors: { ...saved.proposalPageCursors },
+    }
+  }
+
+  function getPagination(botId: string): BotPaginationState {
+    let entry = paginationByBot.get(botId)
+    if (!entry) {
+      entry = { olderPages: [], tail: null }
+      paginationByBot.set(botId, entry)
+    }
+    return entry
+  }
+
+  function findOlderPageCursorForProposal(botId: string, proposalId: string): string | null {
+    const pagination = paginationByBot.get(botId)
+    if (!pagination) return null
+    for (let i = pagination.olderPages.length - 1; i >= 0; i -= 1) {
+      const page = pagination.olderPages[i]
+      if (page.messages.some((m) => m.proposals.some((p) => p.proposal_id === proposalId))) {
+        return page.before
+      }
+    }
+    return null
+  }
+
+  function computeSlidOffPage(
+    pagination: BotPaginationState | undefined,
+    incoming: BotThread,
+  ): LoadedOlderPage | null {
+    if (!pagination || pagination.olderPages.length === 0 || !pagination.tail || incoming.messages.length === 0) {
+      return null
+    }
+    const nextBefore = incoming.next_before ?? null
+    if (!nextBefore || pagination.olderPages.some((p) => p.before === nextBefore)) {
+      return null
+    }
+    const prevTail = pagination.tail.messages
+    const incomingIds = new Set(incoming.messages.map((m) => m.message_id))
+    const overlapIndex = prevTail.findIndex((m) => m.message_id === incoming.messages[0].message_id)
+    if (overlapIndex === 0) return null
+    const candidates =
+      overlapIndex > 0
+        ? prevTail.slice(0, overlapIndex).filter((m) => !incomingIds.has(m.message_id))
+        : prevTail.filter((m) => !incomingIds.has(m.message_id))
+    const newestOlder = pagination.olderPages[pagination.olderPages.length - 1]
+    const newestOlderIds = new Set(newestOlder.messages.map((m) => m.message_id))
+    const slid = candidates.filter((m) => !newestOlderIds.has(m.message_id))
+    if (slid.length === 0) return null
+    return {
+      before: nextBefore,
+      messages: slid,
+      nextBefore: pagination.tail.nextBefore,
+      fetchedSeq: pagination.tail.fetchedSeq,
+    }
+  }
+
+  function selectOlderPagesToRefresh(
+    botId: string,
+    olderPages: readonly LoadedOlderPage[],
+    opts: { fromPoll?: boolean; targetProposalId?: string },
+  ): string[] {
+    if (olderPages.length === 0) return []
+    const selected: string[] = []
+    const seen = new Set<string>()
+    const add = (before: string) => {
+      if (selected.length >= MAX_OLDER_PAGES_PER_REFRESH || seen.has(before)) return
+      seen.add(before)
+      selected.push(before)
+    }
+
+    const proposalPrefix = `${botId}:`
+    const uncertainProposalIds = new Set<string>()
+    for (const [key, entry] of Object.entries(state.proposalDecisions)) {
+      if (key.startsWith(proposalPrefix) && entry.uncertain && entry.pendingRequest) {
+        uncertainProposalIds.add(key.slice(proposalPrefix.length))
+      }
+    }
+
+    // Priority 1: explicitly targeted proposal (e.g. reconcileProposal).
+    if (opts.targetProposalId) {
+      for (let i = olderPages.length - 1; i >= 0; i -= 1) {
+        const page = olderPages[i]
+        if (page.messages.some((m) => m.proposals.some((p) => p.proposal_id === opts.targetProposalId))) {
+          add(page.before)
         }
       }
     }
-    return restored
+
+    // Priority 2: pages containing uncertain decisions awaiting reconciliation.
+    if (uncertainProposalIds.size > 0) {
+      for (let i = olderPages.length - 1; i >= 0; i -= 1) {
+        const page = olderPages[i]
+        if (page.messages.some((m) => m.proposals.some((p) => uncertainProposalIds.has(p.proposal_id)))) {
+          add(page.before)
+        }
+      }
+    }
+
+    // Priority 3: pages containing dispatching, open/unhydrated linked tickets, or terminal tickets awaiting report.
+    for (let i = olderPages.length - 1; i >= 0; i -= 1) {
+      const page = olderPages[i]
+      if (page.messages.some((m) => m.proposals.some((p) => proposalNeedsLiveRefresh(p, page.messages)))) {
+        add(page.before)
+      }
+    }
+
+    // Priority 4: pages containing pending proposals on non-poll refreshes (subscription, foreground, manual refresh).
+    if (!opts.fromPoll) {
+      for (let i = olderPages.length - 1; i >= 0; i -= 1) {
+        const page = olderPages[i]
+        if (page.messages.some((m) => m.proposals.some((p) => p.state === 'pending'))) {
+          add(page.before)
+        }
+      }
+    }
+
+    return selected
   }
 
   function guardsForBot(botId: string) {
@@ -521,7 +868,7 @@ export function createBotsStore(options: BotsStoreOptions = {}): BotsStore {
       if (!isActiveSession(epoch, activeTransport)) return
       if (state.selectedBotId !== activeBotId) return
       pollTicks += 1
-      void refreshThread(activeBotId, { background: true })
+      void refreshThreadInternal(activeBotId, { background: true, fromPoll: true, allowMarkNotFound: false })
     }, pollIntervalMs)
   }
 
@@ -534,7 +881,7 @@ export function createBotsStore(options: BotsStoreOptions = {}): BotsStore {
       debounceTimer = null
       if (!isActiveSession(epoch, activeTransport)) return
       pollTicks = 0
-      void refreshAll({ background: true })
+      void refreshAllInternal({ background: true, allowMarkNotFound: false })
     }, subscribeDebounceMs)
   }
 
@@ -543,11 +890,18 @@ export function createBotsStore(options: BotsStoreOptions = {}): BotsStore {
       next &&
       transport &&
       next.networkId === transport.networkId &&
+      next.nodeId === transport.nodeId &&
       next.generation === transport.generation &&
-      next.rpc === transport.rpc
+      next.rpc === transport.rpc &&
+      next.isCurrent()
     ) {
       return
     }
+    // Snapshot & downgrade all pending/in-flight writes for the departing network before resetting state.
+    if (state.networkId !== null) {
+      pendingByNetwork.set(state.networkId, snapshotPendingForSwitch(state, proposalPageCursors))
+    }
+
     unsubscribeTransport?.()
     unsubscribeTransport = null
     clearTimers()
@@ -567,9 +921,11 @@ export function createBotsStore(options: BotsStoreOptions = {}): BotsStore {
     inFlightDecisions.clear()
     inFlightUpdates.clear()
     inFlightReconciles.clear()
-    createInFlight = false
+    createInFlightToken = null
 
     if (!next) {
+      paginationByBot.clear()
+      proposalPageCursors.clear()
       setState(() => ({
         connected: false,
         networkId: null,
@@ -590,7 +946,9 @@ export function createBotsStore(options: BotsStoreOptions = {}): BotsStore {
     }
 
     const networkChanged = state.networkId !== next.networkId
+    const restored = restorePendingForNetwork(next.networkId)
     if (networkChanged) {
+      paginationByBot.clear()
       setState(() => ({
         connected: true,
         networkId: next.networkId,
@@ -602,16 +960,19 @@ export function createBotsStore(options: BotsStoreOptions = {}): BotsStore {
         listError: null,
         selectedBotId: null,
         threads: {},
-        composers: restoreComposersForNetwork(next.networkId),
-        proposalDecisions: {},
-        createState: emptyCreateState(),
-        updateStateByBot: {},
+        composers: restored.composers,
+        proposalDecisions: restored.proposalDecisions,
+        createState: restored.createState,
+        updateStateByBot: restored.updateStateByBot,
       }))
     } else {
       setState((prev) => ({
         ...prev,
         connected: true,
-        composers: restoreComposersForNetwork(next.networkId),
+        composers: restored.composers,
+        proposalDecisions: restored.proposalDecisions,
+        createState: restored.createState,
+        updateStateByBot: restored.updateStateByBot,
       }))
     }
 
@@ -623,7 +984,7 @@ export function createBotsStore(options: BotsStoreOptions = {}): BotsStore {
       }
     })
 
-    void refreshAll({ background: !networkChanged })
+    void refreshAllInternal({ background: !networkChanged, allowMarkNotFound: false })
   }
 
   function reconcileCreateFromBots(
@@ -662,6 +1023,8 @@ export function createBotsStore(options: BotsStoreOptions = {}): BotsStore {
     thread: BotThread,
     replicaLagging: boolean,
     allowMarkNotFound: boolean,
+    refreshedProposalIds: ReadonlySet<string>,
+    extraRefreshedProposals?: ReadonlyMap<string, BotProposal>,
   ) {
     if (replicaLagging) return
 
@@ -677,12 +1040,21 @@ export function createBotsStore(options: BotsStoreOptions = {}): BotsStore {
           intent: prev.intent,
         }))
       } else if (allowMarkNotFound) {
-        updateComposer(botId, (prev) => ({
-          ...prev,
-          reconciled: true,
-          reconciling: false,
-          error: '暂时没看到这条消息，可以重试发送。',
-        }))
+        if (composer.acceptingNode && transport && composer.acceptingNode !== transport.nodeId) {
+          updateComposer(botId, (prev) => ({
+            ...prev,
+            reconciled: false,
+            reconciling: false,
+            error: '原设备还没有同步这条消息。请连接原设备检查发送状态，再决定是否重试。',
+          }))
+        } else {
+          updateComposer(botId, (prev) => ({
+            ...prev,
+            reconciled: true,
+            reconciling: false,
+            error: '暂时没看到这条消息，可以重试发送。',
+          }))
+        }
       }
     }
 
@@ -724,7 +1096,7 @@ export function createBotsStore(options: BotsStoreOptions = {}): BotsStore {
       }
     }
 
-    // 3. Reconcile uncertain bot_decide proposals for this bot.
+    // 3. Reconcile uncertain bot_decide proposals for this bot against fresh read data and call_ref/decision.
     const proposalPrefix = `${botId}:`
     const proposalById = new Map<string, BotProposal>()
     for (const message of thread.messages) {
@@ -737,11 +1109,24 @@ export function createBotsStore(options: BotsStoreOptions = {}): BotsStore {
     for (const [key, entry] of Object.entries(state.proposalDecisions)) {
       if (!key.startsWith(proposalPrefix) || !entry.uncertain || !entry.pendingRequest) continue
       const proposalId = key.slice(proposalPrefix.length)
-      const latest = proposalById.get(proposalId)
-      if (latest && latest.state !== 'pending') {
-        updates[key] = emptyProposalDecisionState()
+      const latest = extraRefreshedProposals?.get(proposalId) ?? proposalById.get(proposalId)
+      if (!latest) continue
+      const pending = entry.pendingRequest
+      if (latest.state !== 'pending') {
+        const matchesOperation =
+          (pending.decision === 'dismiss' && latest.state === 'dismissed') ||
+          (pending.decision === 'dispatch' && (latest.state === 'dispatching' || latest.state === 'linked'))
+        const refMatches = !latest.decision_ref || latest.decision_ref === pending.call_ref
+        proposalPageCursors.delete(key)
+        updates[key] =
+          matchesOperation && refMatches
+            ? emptyProposalDecisionState()
+            : {
+                ...emptyProposalDecisionState(),
+                error: '这项任务提议已由其他设备处理，请查看最新状态。',
+              }
         hasProposalUpdates = true
-      } else if (allowMarkNotFound && latest && latest.state === 'pending') {
+      } else if (allowMarkNotFound && refreshedProposalIds.has(proposalId)) {
         updates[key] = {
           ...entry,
           reconciled: true,
@@ -762,7 +1147,7 @@ export function createBotsStore(options: BotsStoreOptions = {}): BotsStore {
   async function refreshNodes(): Promise<boolean> {
     const active = transport
     const epoch = sessionEpoch
-    if (!active) return false
+    if (!active || !active.isCurrent()) return false
     const reqSeq = ++seq
     setState((prev) => ({ ...prev, nodesLoading: true }))
     try {
@@ -784,10 +1169,10 @@ export function createBotsStore(options: BotsStoreOptions = {}): BotsStore {
     }
   }
 
-  async function refreshBots(opts: { background?: boolean } = {}): Promise<boolean> {
+  async function refreshBotsInternal(opts: { background?: boolean; allowMarkNotFound: boolean }): Promise<boolean> {
     const active = transport
     const epoch = sessionEpoch
-    if (!active) return false
+    if (!active || !active.isCurrent()) return false
     const reqSeq = ++seq
     if (!opts.background) {
       setState((prev) => ({ ...prev, listLoading: true, listError: null }))
@@ -832,11 +1217,11 @@ export function createBotsStore(options: BotsStoreOptions = {}): BotsStore {
       }))
 
       if (state.createState.uncertain && state.createState.pendingRequest) {
-        reconcileCreateFromBots(merged, !opts.background)
+        reconcileCreateFromBots(merged, opts.allowMarkNotFound)
       }
 
       if (nextSelected && !state.threads[nextSelected]?.thread && !state.threads[nextSelected]?.loading) {
-        void refreshThread(nextSelected)
+        void refreshThreadInternal(nextSelected, { background: false, allowMarkNotFound: false })
       }
       return true
     } catch (error) {
@@ -851,10 +1236,17 @@ export function createBotsStore(options: BotsStoreOptions = {}): BotsStore {
     }
   }
 
-  async function refreshThread(botId: string, opts: { background?: boolean } = {}): Promise<boolean> {
+  async function refreshBots(opts: { background?: boolean } = {}): Promise<boolean> {
+    return refreshBotsInternal({ background: opts.background, allowMarkNotFound: !opts.background })
+  }
+
+  async function refreshThreadInternal(
+    botId: string,
+    opts: { background?: boolean; allowMarkNotFound: boolean; fromPoll?: boolean; targetProposalId?: string },
+  ): Promise<boolean> {
     const active = transport
     const epoch = sessionEpoch
-    if (!active || !botId) return false
+    if (!active || !active.isCurrent() || !botId) return false
     const reqSeq = ++seq
 
     setState((prev) => {
@@ -880,11 +1272,136 @@ export function createBotsStore(options: BotsStoreOptions = {}): BotsStore {
       const writeSeq = botWriteSeq.get(botId) ?? 0
       // Drop stale reads that started before a newer applied response or before a write completed.
       if (reqSeq < applied || reqSeq < writeSeq) return false
+
+      const currentPagination = paginationByBot.get(botId)
+      const slidPage = computeSlidOffPage(currentPagination, incoming)
+      const candidateOlderPages: LoadedOlderPage[] = currentPagination
+        ? slidPage
+          ? [...currentPagination.olderPages, slidPage]
+          : currentPagination.olderPages
+        : []
+
+      const cursorsToRefresh = selectOlderPagesToRefresh(botId, candidateOlderPages, {
+        fromPoll: opts.fromPoll,
+        targetProposalId: opts.targetProposalId,
+      })
+
+      const fetchedOlderByCursor = new Map<string, BotThread>()
+      if (cursorsToRefresh.length > 0) {
+        const fetched = await Promise.all(
+          cursorsToRefresh.map(async (before) => {
+            const pageThread = await getBot(active.rpc, botId, { before, limit: pageSize })
+            return [before, pageThread] as const
+          }),
+        )
+        if (!isActiveSession(epoch, active)) return false
+        for (const [before, pageThread] of fetched) {
+          fetchedOlderByCursor.set(before, pageThread)
+        }
+      }
+
+      const refreshedProposalIds = new Set<string>()
+      for (const message of incoming.messages) {
+        for (const proposal of message.proposals) {
+          refreshedProposalIds.add(proposal.proposal_id)
+        }
+      }
+      for (const pageThread of fetchedOlderByCursor.values()) {
+        for (const message of pageThread.messages) {
+          for (const proposal of message.proposals) {
+            refreshedProposalIds.add(proposal.proposal_id)
+          }
+        }
+      }
+
+      // If reconciling a specific proposal not present in tail or loaded older pages (e.g. after disconnect cleared threads),
+      // probe its recorded cursor hint or boundedly walk next_before to read its authoritative server state.
+      const extraRefreshedProposals = new Map<string, BotProposal>()
+      if (opts.targetProposalId && !refreshedProposalIds.has(opts.targetProposalId)) {
+        const targetId = opts.targetProposalId
+        const triedCursors = new Set<string>(fetchedOlderByCursor.keys())
+        const nextBeforeByCursor = new Map<string, string | null>()
+        for (const [cursor, pageThread] of fetchedOlderByCursor.entries()) {
+          nextBeforeByCursor.set(cursor, pageThread.next_before ?? null)
+        }
+        const findInMessages = (messages: readonly BotMessage[]): BotProposal | null => {
+          for (const message of messages) {
+            for (const proposal of message.proposals) {
+              if (proposal.proposal_id === targetId) return proposal
+            }
+          }
+          return null
+        }
+
+        const hintCursor = proposalPageCursors.get(decisionKey(botId, targetId))
+        if (hintCursor && !triedCursors.has(hintCursor)) {
+          triedCursors.add(hintCursor)
+          const hintPage = await getBot(active.rpc, botId, { before: hintCursor, limit: pageSize })
+          if (!isActiveSession(epoch, active)) return false
+          nextBeforeByCursor.set(hintCursor, hintPage.next_before ?? null)
+          const found = findInMessages(hintPage.messages)
+          if (found) {
+            extraRefreshedProposals.set(targetId, found)
+            refreshedProposalIds.add(targetId)
+          }
+        }
+
+        if (!refreshedProposalIds.has(targetId)) {
+          let cursor = incoming.next_before ?? null
+          let walks = 0
+          while (cursor && walks < MAX_RECONCILE_PAGE_WALKS) {
+            if (triedCursors.has(cursor)) {
+              cursor = nextBeforeByCursor.get(cursor) ?? null
+              continue
+            }
+            triedCursors.add(cursor)
+            walks += 1
+            const walkPage = await getBot(active.rpc, botId, { before: cursor, limit: pageSize })
+            if (!isActiveSession(epoch, active)) return false
+            nextBeforeByCursor.set(cursor, walkPage.next_before ?? null)
+            const found = findInMessages(walkPage.messages)
+            if (found) {
+              extraRefreshedProposals.set(targetId, found)
+              refreshedProposalIds.add(targetId)
+              break
+            }
+            cursor = walkPage.next_before ?? null
+          }
+        }
+      }
+
+      // Re-verify staleness after all async fetches complete so newer writes are never overwritten.
+      const appliedAfter = latestThreadAppliedSeq.get(botId) ?? 0
+      const writeSeqAfter = botWriteSeq.get(botId) ?? 0
+      if (reqSeq < appliedAfter || reqSeq < writeSeqAfter) return false
       latestThreadAppliedSeq.set(botId, reqSeq)
+
+      const pagination = getPagination(botId)
+      const latestSlid = computeSlidOffPage(pagination, incoming)
+      if (latestSlid) {
+        pagination.olderPages.push(latestSlid)
+      }
+      if (fetchedOlderByCursor.size > 0) {
+        pagination.olderPages = pagination.olderPages.map((page) => {
+          const fresh = fetchedOlderByCursor.get(page.before)
+          if (!fresh) return page
+          return {
+            before: page.before,
+            messages: fresh.messages,
+            nextBefore: fresh.next_before ?? null,
+            fetchedSeq: reqSeq,
+          }
+        })
+      }
+      pagination.tail = {
+        messages: incoming.messages,
+        nextBefore: incoming.next_before ?? null,
+        fetchedSeq: reqSeq,
+      }
 
       const { ackSet, decided } = guardsForBot(botId)
       const writeProfile = botWriteProfiles.get(botId) ?? null
-      const merged = mergeThreadRead(state.threads[botId], incoming, {
+      const merged = mergeThreadRead(state.threads[botId], incoming, pagination, {
         authoritativeMessageIds: ackSet,
         decidedProposals: decided,
         writeProfile,
@@ -911,7 +1428,14 @@ export function createBotsStore(options: BotsStoreOptions = {}): BotsStore {
         },
       }))
 
-      reconcileThreadOperations(botId, merged.thread, merged.replicaLagging, !opts.background)
+      reconcileThreadOperations(
+        botId,
+        merged.thread,
+        merged.replicaLagging,
+        opts.allowMarkNotFound,
+        refreshedProposalIds,
+        extraRefreshedProposals,
+      )
       return true
     } catch (error) {
       if (!isActiveSession(epoch, active)) return false
@@ -936,30 +1460,42 @@ export function createBotsStore(options: BotsStoreOptions = {}): BotsStore {
     }
   }
 
-  async function refreshAll(opts: { background?: boolean } = {}): Promise<void> {
+  async function refreshThread(botId: string, opts: { background?: boolean } = {}): Promise<boolean> {
+    return refreshThreadInternal(botId, { background: opts.background, allowMarkNotFound: !opts.background })
+  }
+
+  async function refreshAllInternal(opts: { background?: boolean; allowMarkNotFound: boolean }): Promise<void> {
     const activeBot = state.selectedBotId
     await Promise.all([
       refreshNodes(),
-      refreshBots(opts),
-      activeBot ? refreshThread(activeBot, opts) : Promise.resolve(),
+      refreshBotsInternal(opts),
+      activeBot ? refreshThreadInternal(activeBot, opts) : Promise.resolve(),
     ])
+  }
+
+  async function refreshAll(opts: { background?: boolean } = {}): Promise<void> {
+    await refreshAllInternal({ background: opts.background, allowMarkNotFound: !opts.background })
   }
 
   async function selectBot(botId: string | null): Promise<void> {
     pollTicks = 0
     setState((prev) => ({ ...prev, selectedBotId: botId }))
-    if (botId && transport) {
-      await refreshThread(botId, { background: Boolean(state.threads[botId]?.thread) })
+    if (botId && transport && transport.isCurrent()) {
+      await refreshThreadInternal(botId, {
+        background: Boolean(state.threads[botId]?.thread),
+        allowMarkNotFound: false,
+      })
     }
   }
 
   async function loadOlderMessages(botId: string): Promise<void> {
     const active = transport
     const epoch = sessionEpoch
-    if (!active) return
+    if (!active || !active.isCurrent()) return
     const current = state.threads[botId]
     const before = current?.thread?.next_before
     if (!current?.thread || !before || current.loadingOlder) return
+    const reqSeq = ++seq
 
     setState((prev) => {
       const entry = prev.threads[botId]
@@ -983,8 +1519,24 @@ export function createBotsStore(options: BotsStoreOptions = {}): BotsStore {
             threads: { ...prev.threads, [botId]: { ...entry, loadingOlder: false } },
           }
         }
-        const existingIds = new Set(entry.thread.messages.map((m) => m.message_id))
-        const prepended = older.messages.filter((m) => !existingIds.has(m.message_id))
+        const pagination = getPagination(botId)
+        if (!pagination.tail) {
+          pagination.tail = {
+            messages: entry.thread.messages,
+            nextBefore: entry.thread.next_before ?? null,
+            fetchedSeq: latestThreadAppliedSeq.get(botId) ?? 0,
+          }
+        }
+        if (!pagination.olderPages.some((p) => p.before === before)) {
+          pagination.olderPages.unshift({
+            before,
+            messages: older.messages,
+            nextBefore: older.next_before ?? null,
+            fetchedSeq: reqSeq,
+          })
+        }
+        const { decided } = guardsForBot(botId)
+        const assembled = applyDecidedProposalGuards(assemblePaginationMessages(pagination), decided)
         return {
           ...prev,
           threads: {
@@ -994,9 +1546,10 @@ export function createBotsStore(options: BotsStoreOptions = {}): BotsStore {
               loadingOlder: false,
               olderError: null,
               loadedOlder: true,
+              replicaLagging: entry.replicaLagging || assembled.replicaLagging,
               thread: {
                 ...entry.thread,
-                messages: [...prepended, ...entry.thread.messages],
+                messages: assembled.messages,
                 next_before: older.next_before ?? null,
               },
             },
@@ -1058,13 +1611,14 @@ export function createBotsStore(options: BotsStoreOptions = {}): BotsStore {
     const epoch = sessionEpoch
     const guardKey = `send:${botId}`
     const current = getComposer(botId)
-    if (!active || !current.uncertain || !current.pendingRequest) return 'failed'
+    if (!active || !active.isCurrent() || !current.uncertain || !current.pendingRequest) return 'failed'
     if (inFlightReconciles.has(guardKey) || current.sending || current.reconciling) return 'failed'
 
-    inFlightReconciles.add(guardKey)
+    const token = ++guardToken
+    inFlightReconciles.set(guardKey, token)
     updateComposer(botId, (prev) => ({ ...prev, reconciling: true }))
     try {
-      const ok = await refreshThread(botId, { background: false })
+      const ok = await refreshThreadInternal(botId, { background: false, allowMarkNotFound: true })
       if (!isActiveSession(epoch, active)) return 'failed'
       const after = getComposer(botId)
       if (!ok) {
@@ -1079,7 +1633,7 @@ export function createBotsStore(options: BotsStoreOptions = {}): BotsStore {
       if (!after.uncertain) return 'applied'
       return after.reconciled ? 'not_found' : 'failed'
     } finally {
-      inFlightReconciles.delete(guardKey)
+      releaseGuard(inFlightReconciles, guardKey, token)
       if (isActiveSession(epoch, active)) {
         const latest = getComposer(botId)
         if (latest.reconciling) {
@@ -1104,9 +1658,20 @@ export function createBotsStore(options: BotsStoreOptions = {}): BotsStore {
     botWriteProfiles.set(botId, returned.bot)
     latestThreadAppliedSeq.set(botId, writeSeq)
 
+    const pagination = getPagination(botId)
+    const slid = computeSlidOffPage(pagination, returned)
+    if (slid) {
+      pagination.olderPages.push(slid)
+    }
+    pagination.tail = {
+      messages: returned.messages,
+      nextBefore: returned.next_before ?? null,
+      fetchedSeq: writeSeq,
+    }
+
     const existing = state.threads[botId]
     // Preserve older paginated history without clearing replica-lag guards (those clear only when bot_get confirms).
-    const merged = mergeThreadRead(existing, returned, {
+    const merged = mergeThreadRead(existing, returned, pagination, {
       authoritativeMessageIds: new Set<string>(),
       decidedProposals: new Map<string, BotProposal>(),
       writeProfile: null,
@@ -1134,7 +1699,7 @@ export function createBotsStore(options: BotsStoreOptions = {}): BotsStore {
   async function sendMessage(botId: string): Promise<BotThread | null> {
     const active = transport
     const epoch = sessionEpoch
-    if (!active) {
+    if (!active || !active.isCurrent()) {
       updateComposer(botId, (prev) => ({ ...prev, error: '当前离线，连上设备后再发送。' }))
       return null
     }
@@ -1171,14 +1736,15 @@ export function createBotsStore(options: BotsStoreOptions = {}): BotsStore {
       }
     }
 
-    inFlightSends.add(botId)
+    const token = ++guardToken
+    inFlightSends.set(botId, token)
     updateComposer(botId, (prev) => ({
       ...prev,
       sending: true,
       error: null,
       reconciled: false,
       reconciling: false,
-      acceptingNode: active.nodeId,
+      acceptingNode: prev.uncertain && prev.acceptingNode ? prev.acceptingNode : active.nodeId,
       pendingCallRef: request.call_ref,
       pendingRequest: request,
     }))
@@ -1207,13 +1773,13 @@ export function createBotsStore(options: BotsStoreOptions = {}): BotsStore {
         reconciled: false,
         reconciling: false,
         // Retain exact request & call_ref on uncertain failure; clear on definite rejection.
-        acceptingNode: uncertain ? active.nodeId : null,
+        acceptingNode: uncertain ? (prev.acceptingNode ?? active.nodeId) : null,
         pendingCallRef: uncertain ? request.call_ref : null,
         pendingRequest: uncertain ? request : null,
       }))
       return null
     } finally {
-      inFlightSends.delete(botId)
+      releaseGuard(inFlightSends, botId, token)
     }
   }
 
@@ -1226,7 +1792,7 @@ export function createBotsStore(options: BotsStoreOptions = {}): BotsStore {
     const active = transport
     const epoch = sessionEpoch
     const key = decisionKey(botId, proposalId)
-    if (!active) {
+    if (!active || !active.isCurrent()) {
       setState((prev) => ({
         ...prev,
         proposalDecisions: {
@@ -1322,7 +1888,13 @@ export function createBotsStore(options: BotsStoreOptions = {}): BotsStore {
             }
     }
 
-    inFlightDecisions.add(key)
+    const olderPageCursor = findOlderPageCursorForProposal(botId, proposalId)
+    if (olderPageCursor) {
+      proposalPageCursors.set(key, olderPageCursor)
+    }
+
+    const token = ++guardToken
+    inFlightDecisions.set(key, token)
     setState((prev) => ({
       ...prev,
       proposalDecisions: {
@@ -1347,6 +1919,7 @@ export function createBotsStore(options: BotsStoreOptions = {}): BotsStore {
       const writeSeq = ++seq
       pollTicks = 0
       applyAuthoritativeThreadWrite(botId, returned, writeSeq)
+      proposalPageCursors.delete(key)
       setState((prev) => ({
         ...prev,
         proposalDecisions: {
@@ -1354,10 +1927,84 @@ export function createBotsStore(options: BotsStoreOptions = {}): BotsStore {
           [key]: emptyProposalDecisionState(),
         },
       }))
-      return returned
+
+      // bot_decide returns only the latest tail page. If the decided proposal lives on an older loaded page,
+      // refresh that older page immediately so card state and any terminal report update right away.
+      const proposalInReturned = returned.messages.some((m) =>
+        m.proposals.some((p) => p.proposal_id === proposalId),
+      )
+      const refreshCursor = !proposalInReturned
+        ? (findOlderPageCursorForProposal(botId, proposalId) ?? olderPageCursor)
+        : null
+      if (refreshCursor) {
+        try {
+          const olderFresh = await getBot(active.rpc, botId, { before: refreshCursor, limit: pageSize })
+          if (isActiveSession(epoch, active) && (botWriteSeq.get(botId) ?? 0) <= writeSeq) {
+            const pagination = paginationByBot.get(botId)
+            if (pagination) {
+              const { decided } = guardsForBot(botId)
+              for (const msg of olderFresh.messages) {
+                for (const proposal of msg.proposals) {
+                  if (proposal.proposal_id === proposalId && proposal.state !== 'pending') {
+                    decided.set(proposal.proposal_id, proposal)
+                  }
+                }
+              }
+              let matchedPage = false
+              pagination.olderPages = pagination.olderPages.map((page) => {
+                if (page.before !== refreshCursor) return page
+                matchedPage = true
+                return {
+                  before: page.before,
+                  messages: olderFresh.messages,
+                  nextBefore: olderFresh.next_before ?? null,
+                  fetchedSeq: writeSeq,
+                }
+              })
+              if (matchedPage) {
+                const currentThread = state.threads[botId]?.thread ?? returned
+                const assembled = applyDecidedProposalGuards(
+                  assemblePaginationMessages(pagination),
+                  new Map(decided),
+                )
+                const updatedThread: BotThread = {
+                  ...currentThread,
+                  bot: olderFresh.bot.updated_at_ms >= currentThread.bot.updated_at_ms ? olderFresh.bot : currentThread.bot,
+                  messages: assembled.messages,
+                  next_before: pagination.olderPages[0]?.nextBefore ?? currentThread.next_before ?? null,
+                }
+                setState((prev) => {
+                  const existing = prev.threads[botId]
+                  if (!existing) return prev
+                  return {
+                    ...prev,
+                    bots: upsertBotProfile(prev.bots, updatedThread.bot),
+                    threads: {
+                      ...prev.threads,
+                      [botId]: {
+                        ...existing,
+                        thread: updatedThread,
+                        loadedOlder: pagination.olderPages.length > 0,
+                      },
+                    },
+                  }
+                })
+                return updatedThread
+              }
+            }
+          }
+        } catch {
+          // Decision already succeeded on the server; leave recovery to subsequent refresh/polling.
+        }
+      }
+
+      return state.threads[botId]?.thread ?? returned
     } catch (error) {
       if (!isActiveSession(epoch, active)) return null
       const uncertain = isUncertainWriteError(error)
+      if (!uncertain) {
+        proposalPageCursors.delete(key)
+      }
       setState((prev) => ({
         ...prev,
         proposalDecisions: {
@@ -1378,7 +2025,7 @@ export function createBotsStore(options: BotsStoreOptions = {}): BotsStore {
       }))
       return null
     } finally {
-      inFlightDecisions.delete(key)
+      releaseGuard(inFlightDecisions, key, token)
     }
   }
 
@@ -1388,10 +2035,11 @@ export function createBotsStore(options: BotsStoreOptions = {}): BotsStore {
     const key = decisionKey(botId, proposalId)
     const guardKey = `proposal:${key}`
     const current = state.proposalDecisions[key]
-    if (!active || !current?.uncertain || !current.pendingRequest) return 'failed'
+    if (!active || !active.isCurrent() || !current?.uncertain || !current.pendingRequest) return 'failed'
     if (inFlightReconciles.has(guardKey) || current.busy || current.reconciling) return 'failed'
 
-    inFlightReconciles.add(guardKey)
+    const token = ++guardToken
+    inFlightReconciles.set(guardKey, token)
     setState((prev) => ({
       ...prev,
       proposalDecisions: {
@@ -1400,7 +2048,11 @@ export function createBotsStore(options: BotsStoreOptions = {}): BotsStore {
       },
     }))
     try {
-      const ok = await refreshThread(botId, { background: false })
+      const ok = await refreshThreadInternal(botId, {
+        background: false,
+        allowMarkNotFound: true,
+        targetProposalId: proposalId,
+      })
       if (!isActiveSession(epoch, active)) return 'failed'
       const after = state.proposalDecisions[key]
       if (!ok) {
@@ -1421,7 +2073,7 @@ export function createBotsStore(options: BotsStoreOptions = {}): BotsStore {
       if (!after?.uncertain) return 'applied'
       return after.reconciled ? 'not_found' : 'failed'
     } finally {
-      inFlightReconciles.delete(guardKey)
+      releaseGuard(inFlightReconciles, guardKey, token)
       if (isActiveSession(epoch, active) && state.proposalDecisions[key]?.reconciling) {
         setState((prev) => ({
           ...prev,
@@ -1450,12 +2102,12 @@ export function createBotsStore(options: BotsStoreOptions = {}): BotsStore {
   async function createBotAction(input: Omit<BotCreateInput, 'call_ref'>): Promise<BotProfile | null> {
     const active = transport
     const epoch = sessionEpoch
-    if (!active) {
+    if (!active || !active.isCurrent()) {
       setState((prev) => ({ ...prev, createState: { ...prev.createState, error: '当前离线，连上设备后再创建。' } }))
       return null
     }
     const current = state.createState
-    if (createInFlight || current.busy || current.reconciling) return null
+    if (createInFlightToken !== null || current.busy || current.reconciling) return null
 
     let request: BotCreateInput
 
@@ -1485,7 +2137,8 @@ export function createBotsStore(options: BotsStoreOptions = {}): BotsStore {
       }
     }
 
-    createInFlight = true
+    const token = ++guardToken
+    createInFlightToken = token
     setState((prev) => ({
       ...prev,
       createState: {
@@ -1512,7 +2165,7 @@ export function createBotsStore(options: BotsStoreOptions = {}): BotsStore {
         selectedBotId: profile.bot_id,
         createState: emptyCreateState(),
       }))
-      void refreshThread(profile.bot_id)
+      void refreshThreadInternal(profile.bot_id, { background: false, allowMarkNotFound: false })
       return profile
     } catch (error) {
       if (!isActiveSession(epoch, active)) return null
@@ -1534,7 +2187,9 @@ export function createBotsStore(options: BotsStoreOptions = {}): BotsStore {
       }))
       return null
     } finally {
-      createInFlight = false
+      if (createInFlightToken === token) {
+        createInFlightToken = null
+      }
     }
   }
 
@@ -1545,16 +2200,17 @@ export function createBotsStore(options: BotsStoreOptions = {}): BotsStore {
     const epoch = sessionEpoch
     const guardKey = 'create'
     const current = state.createState
-    if (!active || !current.uncertain || !current.pendingRequest) return { outcome: 'failed' }
+    if (!active || !active.isCurrent() || !current.uncertain || !current.pendingRequest) return { outcome: 'failed' }
     if (inFlightReconciles.has(guardKey) || current.busy || current.reconciling) return { outcome: 'failed' }
 
-    inFlightReconciles.add(guardKey)
+    const token = ++guardToken
+    inFlightReconciles.set(guardKey, token)
     setState((prev) => ({
       ...prev,
       createState: { ...prev.createState, reconciling: true },
     }))
     try {
-      const ok = await refreshBots({ background: false })
+      const ok = await refreshBotsInternal({ background: false, allowMarkNotFound: true })
       if (!isActiveSession(epoch, active)) return { outcome: 'failed' }
       if (!ok) {
         setState((prev) => ({
@@ -1574,7 +2230,7 @@ export function createBotsStore(options: BotsStoreOptions = {}): BotsStore {
       }
       return after.reconciled ? { outcome: 'not_found' } : { outcome: 'failed' }
     } finally {
-      inFlightReconciles.delete(guardKey)
+      releaseGuard(inFlightReconciles, guardKey, token)
       if (isActiveSession(epoch, active) && state.createState.reconciling) {
         setState((prev) => ({
           ...prev,
@@ -1600,7 +2256,7 @@ export function createBotsStore(options: BotsStoreOptions = {}): BotsStore {
     const epoch = sessionEpoch
     const botId = input.bot_id
     const current = state.updateStateByBot[botId]
-    if (!active) {
+    if (!active || !active.isCurrent()) {
       setState((prev) => ({
         ...prev,
         updateStateByBot: {
@@ -1649,7 +2305,8 @@ export function createBotsStore(options: BotsStoreOptions = {}): BotsStore {
       }
     }
 
-    inFlightUpdates.add(botId)
+    const token = ++guardToken
+    inFlightUpdates.set(botId, token)
     setState((prev) => ({
       ...prev,
       updateStateByBot: {
@@ -1716,7 +2373,7 @@ export function createBotsStore(options: BotsStoreOptions = {}): BotsStore {
       }))
       return null
     } finally {
-      inFlightUpdates.delete(botId)
+      releaseGuard(inFlightUpdates, botId, token)
     }
   }
 
@@ -1725,10 +2382,11 @@ export function createBotsStore(options: BotsStoreOptions = {}): BotsStore {
     const epoch = sessionEpoch
     const guardKey = `update:${botId}`
     const current = state.updateStateByBot[botId]
-    if (!active || !current?.uncertain || !current.pendingRequest) return 'failed'
+    if (!active || !active.isCurrent() || !current?.uncertain || !current.pendingRequest) return 'failed'
     if (inFlightReconciles.has(guardKey) || current.busy || current.reconciling) return 'failed'
 
-    inFlightReconciles.add(guardKey)
+    const token = ++guardToken
+    inFlightReconciles.set(guardKey, token)
     setState((prev) => ({
       ...prev,
       updateStateByBot: {
@@ -1737,7 +2395,7 @@ export function createBotsStore(options: BotsStoreOptions = {}): BotsStore {
       },
     }))
     try {
-      const ok = await refreshThread(botId, { background: false })
+      const ok = await refreshThreadInternal(botId, { background: false, allowMarkNotFound: true })
       if (!isActiveSession(epoch, active)) return 'failed'
       if (!ok) {
         setState((prev) => ({
@@ -1760,7 +2418,7 @@ export function createBotsStore(options: BotsStoreOptions = {}): BotsStore {
       }
       return after.reconciled ? 'not_found' : 'failed'
     } finally {
-      inFlightReconciles.delete(guardKey)
+      releaseGuard(inFlightReconciles, guardKey, token)
       if (isActiveSession(epoch, active) && state.updateStateByBot[botId]?.reconciling) {
         setState((prev) => ({
           ...prev,
@@ -1789,16 +2447,25 @@ export function createBotsStore(options: BotsStoreOptions = {}): BotsStore {
   }
 
   function onForegroundReturn() {
-    if (!transport || !state.connected) return
+    if (!transport || !transport.isCurrent() || !state.connected) return
     pollTicks = 0
-    void refreshAll({ background: true })
+    void refreshAllInternal({ background: true, allowMarkNotFound: false })
   }
 
   function dispose() {
     unsubscribeTransport?.()
     unsubscribeTransport = null
     clearTimers()
+    sessionEpoch += 1
     transport = null
+    paginationByBot.clear()
+    pendingByNetwork.clear()
+    proposalPageCursors.clear()
+    inFlightSends.clear()
+    inFlightDecisions.clear()
+    inFlightUpdates.clear()
+    inFlightReconciles.clear()
+    createInFlightToken = null
     listeners.clear()
   }
 

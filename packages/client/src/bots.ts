@@ -6,7 +6,6 @@ import { humanError } from './lib/errors.ts'
 import { isRecord, messageOf } from './lib/node.ts'
 import type { NodeInfo } from './nodes.ts'
 import {
-  listTickets,
   type RpcCaller,
   type TicketCreateInput,
   type TicketDetail,
@@ -720,39 +719,6 @@ export function buildRetryTicketInput(
     ...(model ? { model } : {}),
     call_ref: callRef,
   }
-}
-
-export interface PendingTicketWrite {
-  readonly payload: TicketCreateInput
-  readonly callRef: string
-  readonly uncertain: boolean
-  readonly reconciled: boolean
-  readonly reconciling: boolean
-  readonly error: string | null
-}
-
-/** Find a ticket created by an earlier request using its protocol call_ref. */
-export function findTicketByCallRef(
-  tickets: readonly TicketSummary[],
-  callRef: string | null | undefined,
-): TicketSummary | null {
-  const ref = callRef?.trim()
-  if (!ref) return null
-  return tickets.find((ticket) => ticket.call_ref === ref) ?? null
-}
-
-/** Reconcile an uncertain ticket_create by reading the authoritative ticket list across all states. */
-export async function reconcileTicketWrite(
-  rpc: RpcCaller,
-  callRef: string,
-): Promise<
-  | { status: 'found'; ticket: TicketSummary; tickets: TicketSummary[] }
-  | { status: 'not_found'; tickets: TicketSummary[] }
-> {
-  const tickets = await listTickets(rpc, { limit: 100 })
-  const found = findTicketByCallRef(tickets, callRef)
-  if (found) return { status: 'found', ticket: found, tickets }
-  return { status: 'not_found', tickets }
 }
 
 /** Friendly Chinese error message for Bot operations without internal jargon. */

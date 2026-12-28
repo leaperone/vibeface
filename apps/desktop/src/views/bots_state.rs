@@ -1,14 +1,16 @@
 //! Pure state management, validation, draft isolation, write guards, and replica-lag merge
 //! helpers for persistent Bots and Tickets on Vibeface Desktop.
-use crate::ui::{ChatTarget, DesktopState, WriteKey, WriteStatus};
+use crate::ui::{ChatTarget, DesktopState, FrozenWrite, FrozenWritePayload, WriteKey, WriteStatus};
 use std::collections::{BTreeMap, HashSet};
 use vibeface_client::{
-    BotCreateRequest, BotMessage, BotProfile, BotProposal, BotThread, BotUpdateRequest, NodeInfo,
-    ProposalState, TicketCreateRequest, TicketDraft, TicketOutcome, TicketState, TicketSummary,
+    BotCreateRequest, BotDecideRequest, BotDecision, BotMessage, BotProfile, BotProposal, BotRole,
+    BotSendRequest, BotThread, BotUpdateRequest, NodeInfo, ProposalState, TicketCreateRequest,
+    TicketDraft, TicketOutcome, TicketState, TicketSummary,
 };
 
 pub const ALLOWED_AGENTS: [&str; 3] = ["codex", "claude", "antigravity"];
 pub const DEFAULT_AGENT: &str = "codex";
+pub const MAX_OLDER_PAGE_REFRESH_READS: usize = 6;
 
 /// Whether a GPUI `PressEnter` event should submit the composer.
 /// Shift+Enter inserts a newline; active IME composition never submits.
@@ -156,19 +158,61 @@ pub fn build_ticket_create_request(
     if call_ref.is_empty() {
         return Err("缺少操作标识 call_ref。".into());
     }
-    if !resolved_target.can_dispatch() {
-        return Err(resolved_target.label());
-    }
+    let concrete_target = resolved_target
+        .node_id()
+        .map(str::to_owned)
+        .ok_or_else(|| resolved_target.label())?;
     Ok(TicketCreateRequest {
         title: draft.title.clone(),
         prompt: draft.prompt.clone(),
         cwd: draft.cwd.clone(),
-        target_node: draft.target_node.clone(),
+        target_node: Some(concrete_target),
         agent: Some(draft.agent.clone()),
         model: draft.model.clone(),
         effort: None,
         isolation: None,
         call_ref: Some(call_ref),
+    })
+}
+
+pub fn build_bot_decide_request(
+    bot_id: String,
+    proposal_id: String,
+    call_ref: String,
+    decision: BotDecision,
+    draft: Option<TicketDraft>,
+    resolved_target: Option<&ResolvedTarget>,
+) -> Result<BotDecideRequest, String> {
+    let call_ref = call_ref.trim().to_owned();
+    if call_ref.is_empty() {
+        return Err("缺少操作标识 call_ref。".into());
+    }
+    let frozen_draft = match decision {
+        BotDecision::Dispatch => {
+            let mut draft = draft.ok_or_else(|| "派发工单缺少提案草稿。".to_owned())?;
+            let target_id = if let Some(resolved) = resolved_target {
+                resolved
+                    .node_id()
+                    .map(str::to_owned)
+                    .ok_or_else(|| resolved.label())?
+            } else {
+                draft
+                    .target_node
+                    .clone()
+                    .filter(|s| !s.trim().is_empty())
+                    .ok_or_else(|| "尚未解析到目标节点：请先选择一个目标节点。".to_owned())?
+            };
+            draft.target_node = Some(target_id);
+            Some(draft)
+        }
+        BotDecision::Dismiss => None,
+    };
+    Ok(BotDecideRequest {
+        bot_id,
+        proposal_id,
+        call_ref,
+        decision,
+        draft: frozen_draft,
     })
 }
 
@@ -183,16 +227,20 @@ pub enum ResolvedTarget {
 }
 
 impl ResolvedTarget {
+    pub fn node_id(&self) -> Option<&str> {
+        match self {
+            Self::MatchedOnline { node_id, .. }
+            | Self::MatchedOffline { node_id, .. }
+            | Self::DefaultConnectedOnline { node_id, .. }
+            | Self::DefaultConnectedOffline { node_id, .. } => Some(node_id.as_str()),
+            Self::UnmatchedExplicit { .. } | Self::Unresolved => None,
+        }
+    }
+
     /// Only allow dispatch when a concrete target node is explicitly resolved (never silently
     /// fall back to an unknown or unverified node).
     pub fn can_dispatch(&self) -> bool {
-        matches!(
-            self,
-            Self::MatchedOnline { .. }
-                | Self::MatchedOffline { .. }
-                | Self::DefaultConnectedOnline { .. }
-                | Self::DefaultConnectedOffline { .. }
-        )
+        self.node_id().is_some()
     }
 
     pub fn is_warning(&self) -> bool {
@@ -438,61 +486,71 @@ impl DraftStore {
     }
 }
 
-/// Resolves the stable `call_ref` for a write slot: reuses an existing uncertain `call_ref`
-/// without creating a duplicate operation, and allocates a fresh `call_ref` after explicit
-/// refusals or on new writes.
-pub fn next_call_ref(
-    slot: &mut Option<String>,
-    status: Option<&WriteStatus>,
-    make_ref: impl FnOnce() -> String,
-) -> String {
-    if let Some(WriteStatus::Uncertain { call_ref, .. }) = status {
-        *slot = Some(call_ref.clone());
-        return call_ref.clone();
-    }
-    let fresh = make_ref();
-    *slot = Some(fresh.clone());
-    fresh
-}
-
-/// Guards writes against duplicate submissions while in-flight or awaiting reconciliation.
-pub fn begin_write(
+/// Starts a new write by freezing its full payload, accepting Node, and network generation.
+/// Refuses duplicate submission while the same `WriteKey` is in-flight or awaiting reconciliation.
+pub fn begin_new_write(
     writes: &mut BTreeMap<WriteKey, WriteStatus>,
-    key: WriteKey,
-    call_ref: String,
-    is_manual_retry: bool,
-) -> Result<String, String> {
+    payload: FrozenWritePayload,
+    accepting_node_id: String,
+    network_generation: u64,
+) -> Result<FrozenWrite, String> {
+    if accepting_node_id.trim().is_empty() {
+        return Err("缺少当前连接节点 ID，无法提交写入。".into());
+    }
+    let key = payload.write_key();
     match writes.get(&key) {
         Some(WriteStatus::InFlight { .. }) => Err("该操作正在提交中，请勿重复提交。".into()),
-        Some(WriteStatus::Uncertain {
-            call_ref: existing, ..
-        }) => {
-            if is_manual_retry {
-                let reused = existing.clone();
-                writes.insert(
-                    key,
-                    WriteStatus::InFlight {
-                        call_ref: reused.clone(),
-                    },
-                );
-                Ok(reused)
-            } else {
-                Err(
-                    "上次提交结果未确认，请先刷新确认；如确认未生效请显式使用原 call_ref 重试。"
-                        .into(),
-                )
-            }
+        Some(WriteStatus::Uncertain { .. }) => {
+            Err("上次提交结果未确认，请先刷新对账；未核对前禁止重新提交。".into())
         }
         Some(WriteStatus::Refused { .. }) | None => {
+            let frozen = FrozenWrite {
+                payload,
+                accepting_node_id,
+                network_generation,
+            };
             writes.insert(
                 key,
                 WriteStatus::InFlight {
-                    call_ref: call_ref.clone(),
+                    frozen: frozen.clone(),
                 },
             );
-            Ok(call_ref)
+            Ok(frozen)
         }
     }
+}
+
+/// Starts an explicit manual retry ONLY from the frozen payload after reconciliation succeeded
+/// on the same accepting Node and within the same personal network.
+pub fn begin_manual_retry(
+    writes: &mut BTreeMap<WriteKey, WriteStatus>,
+    key: &WriteKey,
+    connected_node_id: Option<&str>,
+    current_generation: u64,
+) -> Result<FrozenWrite, String> {
+    let Some(status) = writes.get(key) else {
+        return Err("没有可重试的冻结请求。".into());
+    };
+    if let Some(frozen) = status.frozen()
+        && frozen.network_generation != current_generation
+    {
+        writes.remove(key);
+        return Err("个人网络已切换，原冻结请求已失效。".into());
+    }
+    if let Some(reason) = status.retry_block_reason(true, connected_node_id, current_generation) {
+        return Err(reason);
+    }
+    let frozen = status
+        .frozen()
+        .cloned()
+        .ok_or_else(|| "缺少冻结请求快照。".to_owned())?;
+    writes.insert(
+        key.clone(),
+        WriteStatus::InFlight {
+            frozen: frozen.clone(),
+        },
+    );
+    Ok(frozen)
 }
 
 pub fn finish_write_ok(writes: &mut BTreeMap<WriteKey, WriteStatus>, key: &WriteKey) {
@@ -502,41 +560,268 @@ pub fn finish_write_ok(writes: &mut BTreeMap<WriteKey, WriteStatus>, key: &Write
 pub fn finish_write_err(
     writes: &mut BTreeMap<WriteKey, WriteStatus>,
     key: WriteKey,
-    call_ref: String,
+    frozen: FrozenWrite,
     is_refused: bool,
     message: String,
 ) {
     if is_refused {
         writes.insert(key, WriteStatus::Refused { message });
     } else {
-        writes.insert(key, WriteStatus::Uncertain { call_ref, message });
+        writes.insert(
+            key,
+            WriteStatus::Uncertain {
+                frozen,
+                message,
+                reconciled: false,
+                reconciling: false,
+                reconcile_note: None,
+            },
+        );
     }
 }
 
-/// Clears uncertain proposal write locks once a freshly read thread confirms the proposal is no
-/// longer `Pending`.
+/// Marks an uncertain write as currently querying the Node for receipt/state reconciliation.
+pub fn begin_reconcile(
+    writes: &mut BTreeMap<WriteKey, WriteStatus>,
+    key: &WriteKey,
+    current_generation: u64,
+) -> Result<FrozenWrite, String> {
+    let Some(status) = writes.get_mut(key) else {
+        return Err("没有待对账的请求。".into());
+    };
+    match status {
+        WriteStatus::Uncertain {
+            frozen,
+            reconciling,
+            reconcile_note,
+            ..
+        } => {
+            if frozen.network_generation != current_generation {
+                writes.remove(key);
+                return Err("个人网络已切换，原冻结请求已失效。".into());
+            }
+            if *reconciling {
+                return Err("正在对账中，请稍候。".into());
+            }
+            *reconciling = true;
+            *reconcile_note = None;
+            Ok(frozen.clone())
+        }
+        WriteStatus::InFlight { .. } => Err("操作正在提交中，请等待完成。".into()),
+        WriteStatus::Refused { .. } => Err("该请求已被明确拒绝，无需对账。".into()),
+    }
+}
+
+/// Records the result of a read-only reconciliation query when no matching receipt/state was
+/// observed. Permits manual retry ONLY if queried on the original accepting Node.
+pub fn finish_reconcile_not_found(
+    writes: &mut BTreeMap<WriteKey, WriteStatus>,
+    key: &WriteKey,
+    connected_node_id: Option<&str>,
+    same_node_note: Option<String>,
+) {
+    if let Some(WriteStatus::Uncertain {
+        frozen,
+        reconciled,
+        reconciling,
+        reconcile_note,
+        ..
+    }) = writes.get_mut(key)
+    {
+        *reconciling = false;
+        if connected_node_id == Some(frozen.accepting_node_id.as_str()) {
+            *reconciled = true;
+            *reconcile_note = Some(same_node_note.unwrap_or_else(|| {
+                "已在原受理节点核对，未查到生效记录；现可使用原参数与原 call_ref 手动重试，或放弃原请求。"
+                    .into()
+            }));
+        } else {
+            *reconciled = false;
+            *reconcile_note = Some(format!(
+                "当前连接节点与原受理节点 {} 不同，无法确认未生效；请连回原受理节点后再核对或重试。",
+                short_id(&frozen.accepting_node_id)
+            ));
+        }
+    }
+}
+
+pub fn finish_reconcile_failed(
+    writes: &mut BTreeMap<WriteKey, WriteStatus>,
+    key: &WriteKey,
+    error: String,
+) {
+    if let Some(WriteStatus::Uncertain {
+        reconciled,
+        reconciling,
+        reconcile_note,
+        ..
+    }) = writes.get_mut(key)
+    {
+        *reconciling = false;
+        *reconciled = false;
+        *reconcile_note = Some(format!("对账查询失败，尚无法确认状态：{error}"));
+    }
+}
+
+/// Only permits discarding a write lock after an explicit refusal or after a reconciliation
+/// query confirmed absence on the original accepting Node. Never drops an unconfirmed write.
+pub fn discard_write_if_allowed(
+    writes: &mut BTreeMap<WriteKey, WriteStatus>,
+    key: &WriteKey,
+) -> Result<(), String> {
+    let Some(status) = writes.get(key) else {
+        return Ok(());
+    };
+    if status.can_discard() {
+        writes.remove(key);
+        Ok(())
+    } else {
+        Err("未完成对账确认前禁止解除锁定或放弃原请求。".into())
+    }
+}
+
+/// Converts any in-flight write to `Uncertain` on disconnect so interrupted writes are never
+/// silently cleared as idle.
+pub fn mark_in_flight_uncertain(writes: &mut BTreeMap<WriteKey, WriteStatus>, message: &str) {
+    for status in writes.values_mut() {
+        if let WriteStatus::InFlight { frozen } = status {
+            *status = WriteStatus::Uncertain {
+                frozen: frozen.clone(),
+                message: message.to_owned(),
+                reconciled: false,
+                reconciling: false,
+                reconcile_note: None,
+            };
+        }
+    }
+}
+
+pub fn reconcile_bot_create_match<'a>(
+    req: &BotCreateRequest,
+    bots: &'a [BotProfile],
+) -> Option<&'a BotProfile> {
+    bots.iter().find(|b| b.call_ref == req.call_ref)
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum BotUpdateReconcile {
+    Applied(BotProfile),
+    Conflict(BotProfile),
+    NotFound,
+}
+
+pub fn reconcile_bot_update_match(
+    req: &BotUpdateRequest,
+    current: &BotProfile,
+) -> BotUpdateReconcile {
+    if current.revision == req.revision {
+        return BotUpdateReconcile::NotFound;
+    }
+    if current.call_ref == req.call_ref {
+        BotUpdateReconcile::Applied(current.clone())
+    } else {
+        BotUpdateReconcile::Conflict(current.clone())
+    }
+}
+
+pub fn reconcile_bot_send_match(req: &BotSendRequest, thread: &BotThread) -> bool {
+    thread
+        .messages
+        .iter()
+        .any(|m| m.role == BotRole::User && m.call_ref.as_deref() == Some(req.call_ref.as_str()))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BotDecideReconcile {
+    Applied,
+    StillDispatching,
+    PendingOnNode,
+    ProposalMissing,
+}
+
+pub fn reconcile_bot_decide_match(
+    req: &BotDecideRequest,
+    thread: &BotThread,
+) -> BotDecideReconcile {
+    let Some(proposal) = thread
+        .messages
+        .iter()
+        .flat_map(|m| m.proposals.iter())
+        .find(|p| p.proposal_id == req.proposal_id)
+    else {
+        return BotDecideReconcile::ProposalMissing;
+    };
+    match proposal.state {
+        ProposalState::Pending => BotDecideReconcile::PendingOnNode,
+        ProposalState::Dismissed | ProposalState::Linked => BotDecideReconcile::Applied,
+        ProposalState::Dispatching => match req.decision {
+            BotDecision::Dismiss => BotDecideReconcile::Applied,
+            BotDecision::Dispatch => BotDecideReconcile::StillDispatching,
+        },
+    }
+}
+
+pub fn reconcile_ticket_match<'a>(
+    req: &TicketCreateRequest,
+    tickets: &'a [TicketSummary],
+) -> Option<&'a TicketSummary> {
+    let expected_ref = req.call_ref.as_deref()?;
+    tickets.iter().find(|ticket| {
+        ticket.call_ref == expected_ref
+            && req
+                .target_node
+                .as_deref()
+                .is_none_or(|target| ticket.target_node == target)
+    })
+}
+
+/// Clears proposal write locks once a freshly read thread confirms the proposal reached a
+/// resolved state (`Linked` or `Dismissed`, or `Dispatching` when the frozen decision was
+/// `Dismiss`). Never clears an active `Dispatch` write while still `Dispatching`.
 pub fn reconcile_proposal_writes(
     writes: &mut BTreeMap<WriteKey, WriteStatus>,
     bot_id: &str,
     thread: &BotThread,
-) {
-    let decided_ids: HashSet<&str> = thread
+) -> Vec<String> {
+    let proposals: BTreeMap<&str, ProposalState> = thread
         .messages
         .iter()
         .flat_map(|m| m.proposals.iter())
-        .filter(|p| p.state != ProposalState::Pending)
-        .map(|p| p.proposal_id.as_str())
+        .map(|p| (p.proposal_id.as_str(), p.state))
         .collect();
+    let mut resolved_ids = Vec::new();
     writes.retain(|key, status| match key {
         WriteKey::BotDecide {
             bot_id: k_bot,
             proposal_id,
-        } if k_bot == bot_id && decided_ids.contains(proposal_id.as_str()) => !matches!(
-            status,
-            WriteStatus::Uncertain { .. } | WriteStatus::Refused { .. }
-        ),
+        } if k_bot == bot_id => {
+            let Some(&state) = proposals.get(proposal_id.as_str()) else {
+                return true;
+            };
+            let resolved = match status {
+                WriteStatus::Uncertain { frozen, .. } => match &frozen.payload {
+                    FrozenWritePayload::BotDecide(req) => {
+                        matches!(
+                            (req.decision, state),
+                            (_, ProposalState::Linked | ProposalState::Dismissed)
+                                | (BotDecision::Dismiss, ProposalState::Dispatching)
+                        )
+                    }
+                    _ => matches!(state, ProposalState::Linked | ProposalState::Dismissed),
+                },
+                WriteStatus::Refused { .. } => state != ProposalState::Pending,
+                WriteStatus::InFlight { .. } => false,
+            };
+            if resolved {
+                resolved_ids.push(proposal_id.clone());
+                false
+            } else {
+                true
+            }
+        }
         _ => true,
     });
+    resolved_ids
 }
 
 fn proposal_rank(proposal: &BotProposal) -> u8 {
@@ -597,7 +882,7 @@ fn merge_message(existing: &BotMessage, incoming: BotMessage) -> BotMessage {
         }
     }
     BotMessage {
-        call_ref: incoming.call_ref,
+        call_ref: incoming.call_ref.or_else(|| existing.call_ref.clone()),
         message_id: incoming.message_id,
         role: incoming.role,
         content: incoming.content,
@@ -655,15 +940,110 @@ fn sort_bots(bots: &mut [BotProfile]) {
     });
 }
 
-/// Merges a fetched `BotThread` with existing client state:
-/// - When `prepend_older` is true, prepends older paginated messages before existing messages.
-/// - When `prepend_older` is false, preserves previously loaded older prefix messages and guards
-///   against lagging replica reads downgrading fresher bot profiles, newly written messages, or
-///   higher-rank proposal states.
-pub fn merge_bot_thread(
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ThreadMergeMode {
+    Latest,
+    PrependOlder,
+    PatchOlderPage { before_turn_id: String },
+}
+
+#[derive(Clone, Debug)]
+struct TurnGroup {
+    turn_id: String,
+    created_at_ms: i64,
+    messages: Vec<BotMessage>,
+}
+
+fn split_into_turns(messages: Vec<BotMessage>) -> (Vec<BotMessage>, Vec<TurnGroup>) {
+    let mut leading_orphans = Vec::new();
+    let mut turns: Vec<TurnGroup> = Vec::new();
+    for msg in messages {
+        if msg.role == BotRole::User {
+            turns.push(TurnGroup {
+                turn_id: msg.message_id.clone(),
+                created_at_ms: msg.created_at_ms,
+                messages: vec![msg],
+            });
+        } else if let Some(last) = turns.last_mut() {
+            last.messages.push(msg);
+        } else {
+            leading_orphans.push(msg);
+        }
+    }
+    (leading_orphans, turns)
+}
+
+fn merge_turn_group(existing: &TurnGroup, incoming: TurnGroup) -> TurnGroup {
+    let existing_by_id: BTreeMap<&str, &BotMessage> = existing
+        .messages
+        .iter()
+        .map(|m| (m.message_id.as_str(), m))
+        .collect();
+    let mut merged_messages =
+        Vec::with_capacity(incoming.messages.len().max(existing.messages.len()));
+    let mut seen = HashSet::new();
+    for msg in incoming.messages {
+        seen.insert(msg.message_id.clone());
+        if let Some(prev) = existing_by_id.get(msg.message_id.as_str()) {
+            merged_messages.push(merge_message(prev, msg));
+        } else {
+            merged_messages.push(msg);
+        }
+    }
+    for prev in &existing.messages {
+        if !seen.contains(&prev.message_id) {
+            merged_messages.push(prev.clone());
+        }
+    }
+    TurnGroup {
+        turn_id: incoming.turn_id,
+        created_at_ms: incoming.created_at_ms,
+        messages: merged_messages,
+    }
+}
+
+fn flatten_turns(orphans: Vec<BotMessage>, turns: Vec<TurnGroup>) -> Vec<BotMessage> {
+    let mut out = orphans;
+    for turn in turns {
+        out.extend(turn.messages);
+    }
+    out
+}
+
+fn merge_orphan_messages(existing: &[BotMessage], incoming: Vec<BotMessage>) -> Vec<BotMessage> {
+    if existing.is_empty() {
+        return incoming;
+    }
+    let existing_by_id: BTreeMap<&str, &BotMessage> = existing
+        .iter()
+        .map(|m| (m.message_id.as_str(), m))
+        .collect();
+    let mut out = Vec::with_capacity(existing.len().max(incoming.len()));
+    let mut seen = HashSet::new();
+    for msg in incoming {
+        seen.insert(msg.message_id.clone());
+        if let Some(prev) = existing_by_id.get(msg.message_id.as_str()) {
+            out.push(merge_message(prev, msg));
+        } else {
+            out.push(msg);
+        }
+    }
+    for prev in existing {
+        if !seen.contains(&prev.message_id) {
+            out.push(prev.clone());
+        }
+    }
+    out
+}
+
+/// Merges a fetched `BotThread` page with existing client state using turn-grouped semantics so
+/// terminal ticket reports (`report-*`) remain attached to their originating turn regardless of
+/// `finished_at_ms`, older loaded pages can be patched in-place without corrupting `next_before`,
+/// and lagging replica reads never downgrade fresher profiles, messages, or proposal states.
+pub fn merge_bot_thread_with_mode(
     existing: Option<&BotThread>,
     fetched: BotThread,
-    prepend_older: bool,
+    mode: ThreadMergeMode,
 ) -> BotThread {
     let Some(existing) = existing else {
         return fetched;
@@ -675,92 +1055,394 @@ pub fn merge_bot_thread(
         fetched.bot
     };
 
-    if prepend_older {
-        let mut combined = Vec::with_capacity(fetched.messages.len() + existing.messages.len());
-        let existing_ids: HashSet<&str> = existing
-            .messages
-            .iter()
-            .map(|m| m.message_id.as_str())
-            .collect();
-        for older in fetched.messages {
-            if !existing_ids.contains(older.message_id.as_str()) {
-                combined.push(older);
+    let (existing_orphans, existing_turns) = split_into_turns(existing.messages.clone());
+    let (fetched_orphans, fetched_turns) = split_into_turns(fetched.messages);
+
+    // Fallback when neither thread carries User-anchored turns (e.g. minimal unit fixtures).
+    if existing_turns.is_empty() && fetched_turns.is_empty() {
+        let messages = match mode {
+            ThreadMergeMode::PrependOlder => {
+                let existing_ids: HashSet<&str> = existing_orphans
+                    .iter()
+                    .map(|m| m.message_id.as_str())
+                    .collect();
+                let mut combined: Vec<BotMessage> = fetched_orphans
+                    .into_iter()
+                    .filter(|m| !existing_ids.contains(m.message_id.as_str()))
+                    .collect();
+                combined.extend(existing_orphans);
+                combined
             }
-        }
-        combined.extend(existing.messages.iter().cloned());
+            ThreadMergeMode::Latest | ThreadMergeMode::PatchOlderPage { .. } => {
+                merge_orphan_messages(&existing_orphans, fetched_orphans)
+            }
+        };
+        let next_before = match mode {
+            ThreadMergeMode::PrependOlder => fetched.next_before,
+            ThreadMergeMode::PatchOlderPage { .. } => existing.next_before.clone(),
+            ThreadMergeMode::Latest => existing.next_before.clone().or(fetched.next_before),
+        };
         return BotThread {
             bot,
-            messages: combined,
-            next_before: fetched.next_before,
-            pending: existing.pending.clone().or(fetched.pending),
+            messages,
+            next_before,
+            pending: fetched.pending.or_else(|| existing.pending.clone()),
         };
     }
 
-    let existing_by_id: BTreeMap<&str, &BotMessage> = existing
-        .messages
-        .iter()
-        .map(|m| (m.message_id.as_str(), m))
-        .collect();
-    let fetched_ids: HashSet<String> = fetched
-        .messages
-        .iter()
-        .map(|m| m.message_id.clone())
-        .collect();
+    match mode {
+        ThreadMergeMode::PrependOlder => {
+            let existing_ids: HashSet<&str> =
+                existing_turns.iter().map(|t| t.turn_id.as_str()).collect();
+            let mut combined = Vec::with_capacity(fetched_turns.len() + existing_turns.len());
+            for older in fetched_turns {
+                if !existing_ids.contains(older.turn_id.as_str()) {
+                    combined.push(older);
+                }
+            }
+            combined.extend(existing_turns);
+            let orphans = if fetched_orphans.is_empty() {
+                existing_orphans
+            } else {
+                merge_orphan_messages(&existing_orphans, fetched_orphans)
+            };
+            BotThread {
+                bot,
+                messages: flatten_turns(orphans, combined),
+                next_before: fetched.next_before,
+                pending: existing.pending.clone().or(fetched.pending),
+            }
+        }
+        ThreadMergeMode::PatchOlderPage { before_turn_id } => {
+            if fetched_turns.is_empty() {
+                return BotThread {
+                    bot,
+                    messages: existing.messages.clone(),
+                    next_before: existing.next_before.clone(),
+                    pending: fetched.pending.or_else(|| existing.pending.clone()),
+                };
+            }
+            let existing_by_id: BTreeMap<&str, &TurnGroup> = existing_turns
+                .iter()
+                .map(|t| (t.turn_id.as_str(), t))
+                .collect();
+            let fetched_ids: HashSet<String> =
+                fetched_turns.iter().map(|t| t.turn_id.clone()).collect();
 
-    let first_fetched_ts = fetched.messages.first().map(|m| m.created_at_ms);
+            let anchor_idx = existing_turns
+                .iter()
+                .position(|t| t.turn_id == before_turn_id)
+                .unwrap_or(existing_turns.len());
 
-    let mut merged = Vec::with_capacity(existing.messages.len().max(fetched.messages.len()));
-    // Preserve any earlier paginated messages that predate the fetched latest window.
-    if let Some(cutoff_ts) = first_fetched_ts {
-        for old in &existing.messages {
-            if !fetched_ids.contains(old.message_id.as_str()) && old.created_at_ms <= cutoff_ts {
-                merged.push(old.clone());
+            let first_match_in_prefix = existing_turns[..anchor_idx]
+                .iter()
+                .position(|t| fetched_ids.contains(t.turn_id.as_str()));
+
+            // Never let a mid-thread older-page patch expand past an unpaginated `next_before` boundary.
+            let fetched_turns = if existing.next_before.is_some()
+                && let Some(oldest) = existing_turns.first()
+                && let Some(oldest_pos) = fetched_turns
+                    .iter()
+                    .position(|t| t.turn_id == oldest.turn_id)
+            {
+                fetched_turns.into_iter().skip(oldest_pos).collect()
+            } else {
+                fetched_turns
+            };
+
+            let mut combined = Vec::with_capacity(existing_turns.len() + fetched_turns.len());
+            match first_match_in_prefix {
+                Some(lo) => {
+                    for t in &existing_turns[..lo] {
+                        if !fetched_ids.contains(t.turn_id.as_str()) {
+                            combined.push(t.clone());
+                        }
+                    }
+                    let mut inserted: HashSet<String> = HashSet::new();
+                    for incoming in fetched_turns {
+                        inserted.insert(incoming.turn_id.clone());
+                        if let Some(prev) = existing_by_id.get(incoming.turn_id.as_str()) {
+                            combined.push(merge_turn_group(prev, incoming));
+                        } else {
+                            combined.push(incoming);
+                        }
+                    }
+                    // Preserve any turn in [lo..anchor_idx] not seen by a lagging replica read.
+                    for t in &existing_turns[lo..anchor_idx] {
+                        if !inserted.contains(&t.turn_id) {
+                            combined.push(t.clone());
+                        }
+                    }
+                    for t in &existing_turns[anchor_idx..] {
+                        if !inserted.contains(&t.turn_id) {
+                            combined.push(t.clone());
+                        }
+                    }
+                }
+                None => {
+                    for t in &existing_turns[..anchor_idx] {
+                        combined.push(t.clone());
+                    }
+                    for incoming in fetched_turns {
+                        if let Some(prev) = existing_by_id.get(incoming.turn_id.as_str()) {
+                            combined.push(merge_turn_group(prev, incoming));
+                        } else {
+                            combined.push(incoming);
+                        }
+                    }
+                    for t in &existing_turns[anchor_idx..] {
+                        if !fetched_ids.contains(t.turn_id.as_str()) {
+                            combined.push(t.clone());
+                        }
+                    }
+                }
+            }
+
+            let pending = if fetched.pending.is_some() {
+                fetched.pending
+            } else if let Some(prev_pending) = &existing.pending
+                && !fetched_ids.contains(prev_pending.as_str())
+            {
+                Some(prev_pending.clone())
+            } else {
+                None
+            };
+
+            BotThread {
+                bot,
+                messages: flatten_turns(existing_orphans, combined),
+                next_before: existing.next_before.clone(),
+                pending,
+            }
+        }
+        ThreadMergeMode::Latest => {
+            let existing_by_id: BTreeMap<&str, &TurnGroup> = existing_turns
+                .iter()
+                .map(|t| (t.turn_id.as_str(), t))
+                .collect();
+            let fetched_ids: HashSet<String> =
+                fetched_turns.iter().map(|t| t.turn_id.clone()).collect();
+
+            let mut combined = Vec::with_capacity(existing_turns.len().max(fetched_turns.len()));
+            let mut preserved_older_prefix = false;
+
+            if let Some(first_fetched) = fetched_turns.first() {
+                let first_overlap = existing_turns
+                    .iter()
+                    .position(|t| t.turn_id == first_fetched.turn_id);
+                match first_overlap {
+                    Some(idx) => {
+                        for old in &existing_turns[..idx] {
+                            if !fetched_ids.contains(&old.turn_id) {
+                                preserved_older_prefix = true;
+                                combined.push(old.clone());
+                            }
+                        }
+                    }
+                    None => {
+                        for old in &existing_turns {
+                            if !fetched_ids.contains(&old.turn_id)
+                                && old.created_at_ms <= first_fetched.created_at_ms
+                            {
+                                preserved_older_prefix = true;
+                                combined.push(old.clone());
+                            }
+                        }
+                    }
+                }
+            }
+
+            for incoming in fetched_turns {
+                if let Some(prev) = existing_by_id.get(incoming.turn_id.as_str()) {
+                    combined.push(merge_turn_group(prev, incoming));
+                } else {
+                    combined.push(incoming);
+                }
+            }
+
+            // Preserve fresher write-returned tail turns a lagging replica read hasn't seen yet.
+            let combined_ids: HashSet<String> =
+                combined.iter().map(|t| t.turn_id.clone()).collect();
+            if let Some(last_ts) = combined.last().map(|t| t.created_at_ms) {
+                for old in &existing_turns {
+                    if !combined_ids.contains(&old.turn_id) && old.created_at_ms >= last_ts {
+                        combined.push(old.clone());
+                    }
+                }
+            } else {
+                combined.extend(existing_turns);
+            }
+
+            let next_before = if preserved_older_prefix {
+                existing.next_before.clone()
+            } else {
+                fetched.next_before
+            };
+
+            let pending = if fetched.pending.is_some() {
+                fetched.pending
+            } else if let Some(prev_pending) = &existing.pending
+                && !fetched_ids.contains(prev_pending.as_str())
+            {
+                Some(prev_pending.clone())
+            } else {
+                None
+            };
+
+            let orphans = merge_orphan_messages(&existing_orphans, fetched_orphans);
+            BotThread {
+                bot,
+                messages: flatten_turns(orphans, combined),
+                next_before,
+                pending,
             }
         }
     }
+}
 
-    for msg in fetched.messages {
-        if let Some(prev) = existing_by_id.get(msg.message_id.as_str()) {
-            merged.push(merge_message(prev, msg));
+pub fn merge_bot_thread(
+    existing: Option<&BotThread>,
+    fetched: BotThread,
+    prepend_older: bool,
+) -> BotThread {
+    merge_bot_thread_with_mode(
+        existing,
+        fetched,
+        if prepend_older {
+            ThreadMergeMode::PrependOlder
         } else {
-            merged.push(msg);
+            ThreadMergeMode::Latest
+        },
+    )
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct OlderRefreshTargets {
+    pub proposal_ids: HashSet<String>,
+    pub ticket_ids: HashSet<String>,
+    pub include_pending: bool,
+}
+
+impl OlderRefreshTargets {
+    pub fn for_background_poll() -> Self {
+        Self::default()
+    }
+
+    pub fn for_explicit_refresh() -> Self {
+        Self {
+            include_pending: true,
+            ..Self::default()
         }
     }
 
-    // Preserve any fresher write-returned tail messages that a lagging replica read hasn't seen yet.
-    if let Some(last_fetched_ts) = merged.last().map(|m| m.created_at_ms) {
-        let merged_ids: HashSet<String> = merged.iter().map(|m| m.message_id.clone()).collect();
-        for old in &existing.messages {
-            if !merged_ids.contains(&old.message_id) && old.created_at_ms >= last_fetched_ts {
-                merged.push(old.clone());
+    pub fn for_proposal(proposal_id: &str) -> Self {
+        let mut targets = Self::default();
+        targets.proposal_ids.insert(proposal_id.to_owned());
+        targets
+    }
+
+    pub fn for_ticket(ticket_id: &str) -> Self {
+        let mut targets = Self::default();
+        targets.ticket_ids.insert(ticket_id.to_owned());
+        targets
+    }
+
+    pub fn with_uncertain_writes(
+        mut self,
+        writes: &BTreeMap<WriteKey, WriteStatus>,
+        bot_id: &str,
+    ) -> Self {
+        for (key, status) in writes {
+            if let WriteKey::BotDecide {
+                bot_id: k_bot,
+                proposal_id,
+            } = key
+                && k_bot == bot_id
+                && status.is_uncertain()
+            {
+                self.proposal_ids.insert(proposal_id.clone());
             }
         }
-    } else {
-        merged.extend(existing.messages.iter().cloned());
+        self
     }
+}
 
-    let next_before = if existing.next_before.is_some() && merged.len() > fetched_ids.len() {
-        existing.next_before.clone()
-    } else {
-        fetched.next_before
-    };
+pub fn turn_ids_in_thread(thread: &BotThread) -> HashSet<String> {
+    thread
+        .messages
+        .iter()
+        .filter(|m| m.role == BotRole::User)
+        .map(|m| m.message_id.clone())
+        .collect()
+}
 
-    let pending = if fetched.pending.is_some() {
-        fetched.pending
-    } else if let Some(prev_pending) = &existing.pending
-        && !fetched_ids.contains(prev_pending.as_str())
-    {
-        Some(prev_pending.clone())
-    } else {
-        None
-    };
+fn turn_needs_older_refresh(turn: &TurnGroup, targets: &OlderRefreshTargets) -> bool {
+    turn.messages
+        .iter()
+        .flat_map(|m| m.proposals.iter())
+        .any(|p| {
+            if targets.proposal_ids.contains(&p.proposal_id) {
+                return true;
+            }
+            if p.ticket_id
+                .as_deref()
+                .is_some_and(|tid| targets.ticket_ids.contains(tid))
+            {
+                return true;
+            }
+            match p.state {
+                ProposalState::Dispatching => true,
+                ProposalState::Linked => {
+                    p.ticket.is_none()
+                        || p.ticket
+                            .as_ref()
+                            .is_some_and(|t| t.state == TicketState::Open)
+                }
+                ProposalState::Pending => targets.include_pending,
+                ProposalState::Dismissed => false,
+            }
+        })
+}
 
-    BotThread {
-        bot,
-        messages: merged,
-        next_before,
-        pending,
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OlderPageRefreshPlan {
+    pub before: String,
+    pub limit: usize,
+}
+
+/// Picks the next `before` user-message-ID cursor and bounded `limit` to refresh an already-loaded
+/// older page containing an active or targeted proposal not covered by `covered_turn_ids`.
+/// Caps `limit` to `idx + 1` so refreshing near the oldest loaded turn never pulls unloaded history
+/// past `thread.next_before`.
+pub fn next_older_refresh_cursor(
+    thread: &BotThread,
+    covered_turn_ids: &HashSet<String>,
+    visited_cursors: &HashSet<String>,
+    targets: &OlderRefreshTargets,
+    max_page_limit: usize,
+) -> Option<OlderPageRefreshPlan> {
+    let (_, turns) = split_into_turns(thread.messages.clone());
+    if turns.len() < 2 {
+        return None;
     }
+    let cap = max_page_limit.max(1);
+    for idx in (0..turns.len() - 1).rev() {
+        let turn = &turns[idx];
+        if covered_turn_ids.contains(&turn.turn_id) {
+            continue;
+        }
+        if !turn_needs_older_refresh(turn, targets) {
+            continue;
+        }
+        let cursor = &turns[idx + 1].turn_id;
+        if !visited_cursors.contains(cursor) {
+            return Some(OlderPageRefreshPlan {
+                before: cursor.clone(),
+                limit: (idx + 1).min(cap).max(1),
+            });
+        }
+    }
+    None
 }
 
 /// Returns true when bounded background polling should refresh read-only state (e.g. a bot reply
@@ -963,41 +1645,611 @@ mod tests {
     }
 
     #[test]
-    fn write_guard_blocks_duplicates_and_reuses_uncertain_call_ref() {
+    fn write_guard_freezes_full_payload_requires_same_node_reconcile_and_blocks_blind_retry() {
         let mut writes = BTreeMap::new();
-        let key = WriteKey::BotSend("bot-1".into());
+        let send_payload = FrozenWritePayload::BotSend(BotSendRequest {
+            bot_id: "bot-1".into(),
+            content: "create deployment ticket".into(),
+            call_ref: "ref-ticket-intent".into(),
+            intent: vibeface_client::BotIntent::Ticket,
+        });
+        let key = send_payload.write_key();
 
-        let r1 = begin_write(&mut writes, key.clone(), "ref-a".into(), false).unwrap();
-        assert_eq!(r1, "ref-a");
-        assert!(begin_write(&mut writes, key.clone(), "ref-b".into(), false).is_err());
+        let frozen = begin_new_write(&mut writes, send_payload, "node-a".into(), 1).unwrap();
+        // Duplicate submit while in-flight is rejected.
+        assert!(
+            begin_new_write(
+                &mut writes,
+                FrozenWritePayload::BotSend(BotSendRequest {
+                    bot_id: "bot-1".into(),
+                    content: "different".into(),
+                    call_ref: "ref-other".into(),
+                    intent: vibeface_client::BotIntent::Chat,
+                }),
+                "node-a".into(),
+                1,
+            )
+            .is_err()
+        );
 
-        finish_write_err(&mut writes, key.clone(), r1, false, "timeout".into());
+        finish_write_err(&mut writes, key.clone(), frozen, false, "timeout".into());
         assert!(writes.get(&key).unwrap().is_uncertain());
-        // Normal submit is blocked while uncertain.
-        assert!(begin_write(&mut writes, key.clone(), "ref-c".into(), false).is_err());
-        // Explicit manual retry reuses original call_ref.
-        let r_retry = begin_write(&mut writes, key.clone(), "ref-ignored".into(), true).unwrap();
-        assert_eq!(r_retry, "ref-a");
+        // Cannot discard an unreconciled uncertain write.
+        assert!(discard_write_if_allowed(&mut writes, &key).is_err());
+        // Cannot blindly retry before querying/reconciling.
+        assert!(begin_manual_retry(&mut writes, &key, Some("node-a"), 1).is_err());
 
-        // Explicit refusal unlocks normal submit with a new call_ref.
-        finish_write_err(&mut writes, key.clone(), r_retry, true, "refused".into());
-        let mut slot = Some("ref-a".into());
-        let next_after_refusal = next_call_ref(&mut slot, writes.get(&key), || "ref-d".into());
-        assert_eq!(next_after_refusal, "ref-d");
-        let r_new = begin_write(&mut writes, key.clone(), next_after_refusal, false).unwrap();
-        assert_eq!(r_new, "ref-d");
-        finish_write_ok(&mut writes, &key);
+        // Reconciling on a different Node does NOT permit retry when not found.
+        begin_reconcile(&mut writes, &key, 1).unwrap();
+        finish_reconcile_not_found(&mut writes, &key, Some("node-b"), None);
+        assert!(!writes.get(&key).unwrap().is_reconciled());
+        assert!(begin_manual_retry(&mut writes, &key, Some("node-b"), 1).is_err());
+
+        // Reconciling on the SAME accepting Node permits manual retry with EXACT frozen payload.
+        begin_reconcile(&mut writes, &key, 1).unwrap();
+        finish_reconcile_not_found(&mut writes, &key, Some("node-a"), None);
+        assert!(writes.get(&key).unwrap().is_reconciled());
+        // Switching away from accepting Node still refuses retry.
+        assert!(begin_manual_retry(&mut writes, &key, Some("node-b"), 1).is_err());
+        // Switching personal network generation invalidates the frozen request.
+        assert!(begin_manual_retry(&mut writes, &key, Some("node-a"), 2).is_err());
         assert!(!writes.contains_key(&key));
 
-        // Uncertain status forces next_call_ref to reuse the exact uncertain call_ref.
-        let mut uncertain_slot = None;
-        let uncertain = WriteStatus::Uncertain {
-            call_ref: "ref-keep".into(),
-            message: "timeout".into(),
+        // Repeat with matching generation to verify BotIntent::Ticket is preserved verbatim.
+        let frozen2 = begin_new_write(
+            &mut writes,
+            FrozenWritePayload::BotSend(BotSendRequest {
+                bot_id: "bot-1".into(),
+                content: "draft release".into(),
+                call_ref: "ref-ticket-2".into(),
+                intent: vibeface_client::BotIntent::Ticket,
+            }),
+            "node-a".into(),
+            2,
+        )
+        .unwrap();
+        finish_write_err(&mut writes, key.clone(), frozen2, false, "timeout".into());
+        begin_reconcile(&mut writes, &key, 2).unwrap();
+        finish_reconcile_not_found(&mut writes, &key, Some("node-a"), None);
+        let retried = begin_manual_retry(&mut writes, &key, Some("node-a"), 2).unwrap();
+        match &retried.payload {
+            FrozenWritePayload::BotSend(req) => {
+                assert_eq!(req.intent, vibeface_client::BotIntent::Ticket);
+                assert_eq!(req.call_ref, "ref-ticket-2");
+                assert_eq!(req.content, "draft release");
+            }
+            other => panic!("unexpected payload: {other:?}"),
+        }
+
+        // Disconnect converts in-flight writes into Uncertain instead of clearing busy.
+        mark_in_flight_uncertain(&mut writes, "disconnected");
+        assert!(writes.get(&key).unwrap().is_uncertain());
+        assert!(!writes.get(&key).unwrap().is_reconciled());
+
+        // Explicit refusal clears uncertain lock and permits discarding or fresh submit.
+        finish_write_err(&mut writes, key.clone(), retried, true, "refused".into());
+        assert!(discard_write_if_allowed(&mut writes, &key).is_ok());
+        assert!(!writes.contains_key(&key));
+    }
+
+    #[test]
+    fn ticket_and_proposal_builders_freeze_concrete_target_node_and_reconcile_by_target_ref() {
+        let nodes = vec![
+            sample_node("node-local-1111", "MacBook", true, true),
+            sample_node("node-remote-2222", "Server", false, true),
+        ];
+        // Draft omits explicit target_node -> resolves to connected default node and freezes it.
+        let draft_default = build_ticket_draft("Deploy", "run deploy", "/repo", "", "codex", "")
+            .expect("valid draft");
+        assert_eq!(draft_default.target_node, None);
+        let resolved = resolve_ticket_target(
+            draft_default.target_node.as_deref(),
+            &nodes,
+            Some("node-local-1111"),
+        );
+        let req = build_ticket_create_request(&draft_default, "ref-tkt-1".into(), &resolved)
+            .expect("concrete target frozen");
+        assert_eq!(req.target_node.as_deref(), Some("node-local-1111"));
+        assert_eq!(req.call_ref.as_deref(), Some("ref-tkt-1"));
+
+        // Freeze into TicketRetry and verify retry cannot switch target even if form changes.
+        let mut writes = BTreeMap::new();
+        let retry_payload = FrozenWritePayload::TicketRetry {
+            source_ticket_id: "tkt-old".into(),
+            req: req.clone(),
+        };
+        let key = retry_payload.write_key();
+        let frozen = begin_new_write(&mut writes, retry_payload, "node-local-1111".into(), 3)
+            .expect("begin retry write");
+        finish_write_err(&mut writes, key.clone(), frozen, false, "unknown".into());
+        begin_reconcile(&mut writes, &key, 3).unwrap();
+        finish_reconcile_not_found(&mut writes, &key, Some("node-local-1111"), None);
+        let replayed = begin_manual_retry(&mut writes, &key, Some("node-local-1111"), 3).unwrap();
+        match replayed.payload {
+            FrozenWritePayload::TicketRetry {
+                source_ticket_id,
+                req: replayed_req,
+            } => {
+                assert_eq!(source_ticket_id, "tkt-old");
+                assert_eq!(replayed_req.target_node.as_deref(), Some("node-local-1111"));
+                assert_eq!(replayed_req.call_ref.as_deref(), Some("ref-tkt-1"));
+            }
+            other => panic!("unexpected payload: {other:?}"),
+        }
+
+        // Proposal dispatch also freezes concrete target_node for strict protocol validation.
+        let decide_req = build_bot_decide_request(
+            "bot-1".into(),
+            "prop-1".into(),
+            "ref-dec-1".into(),
+            BotDecision::Dispatch,
+            Some(draft_default),
+            Some(&resolved),
+        )
+        .expect("decide request");
+        assert_eq!(
+            decide_req
+                .draft
+                .as_ref()
+                .and_then(|d| d.target_node.as_deref()),
+            Some("node-local-1111")
+        );
+        assert!(decide_req.validate().is_ok());
+
+        // Ticket reconciliation matches by BOTH target_node and call_ref.
+        let mut wrong_target = sample_summary("tkt-wrong", TicketState::Open, 200);
+        wrong_target.target_node = "node-remote-2222".into();
+        wrong_target.call_ref = "ref-tkt-1".into();
+        let mut right_target = sample_summary("tkt-right", TicketState::Open, 210);
+        right_target.target_node = "node-local-1111".into();
+        right_target.call_ref = "ref-tkt-1".into();
+        assert!(reconcile_ticket_match(&req, &[wrong_target.clone()]).is_none());
+        assert_eq!(
+            reconcile_ticket_match(&req, &[wrong_target, right_target])
+                .map(|t| t.ticket_id.as_str()),
+            Some("tkt-right")
+        );
+    }
+
+    #[test]
+    fn reconcile_matchers_cover_bot_create_update_send_and_decide() {
+        let bot = BotProfile {
+            call_ref: "ref-create".into(),
+            bot_id: "bot-1".into(),
+            name: "Ops".into(),
+            instructions: String::new(),
+            memory: String::new(),
+            project: String::new(),
+            agent: "codex".into(),
+            model: None,
+            target_node: None,
+            cwd: "/repo".into(),
+            revision: "rev-2".into(),
+            updated_at_ms: 200,
+        };
+        let create_req = BotCreateRequest {
+            call_ref: "ref-create".into(),
+            name: "Ops".into(),
+            ..Default::default()
         };
         assert_eq!(
-            next_call_ref(&mut uncertain_slot, Some(&uncertain), || "ref-other".into()),
-            "ref-keep"
+            reconcile_bot_create_match(&create_req, std::slice::from_ref(&bot))
+                .map(|b| b.bot_id.as_str()),
+            Some("bot-1")
+        );
+
+        let mut update_applied = BotUpdateRequest {
+            bot_id: "bot-1".into(),
+            revision: "rev-1".into(),
+            call_ref: "ref-create".into(),
+            name: "Ops".into(),
+            instructions: String::new(),
+            memory: String::new(),
+            project: String::new(),
+            agent: "codex".into(),
+            model: None,
+            target_node: None,
+            cwd: "/repo".into(),
+        };
+        assert!(matches!(
+            reconcile_bot_update_match(&update_applied, &bot),
+            BotUpdateReconcile::Applied(_)
+        ));
+        update_applied.call_ref = "ref-different".into();
+        assert!(matches!(
+            reconcile_bot_update_match(&update_applied, &bot),
+            BotUpdateReconcile::Conflict(_)
+        ));
+        update_applied.revision = "rev-2".into();
+        assert_eq!(
+            reconcile_bot_update_match(&update_applied, &bot),
+            BotUpdateReconcile::NotFound
+        );
+
+        let thread = BotThread {
+            bot,
+            messages: vec![
+                BotMessage {
+                    call_ref: Some("ref-send-1".into()),
+                    message_id: "turn-1".into(),
+                    role: BotRole::User,
+                    content: "check".into(),
+                    created_at_ms: 100,
+                    proposals: vec![],
+                },
+                BotMessage {
+                    call_ref: None,
+                    message_id: "reply-turn-1".into(),
+                    role: BotRole::Assistant,
+                    content: "ok".into(),
+                    created_at_ms: 110,
+                    proposals: vec![BotProposal {
+                        decision_ref: Some("ref-dec".into()),
+                        proposal_id: "prop-1".into(),
+                        draft: sample_draft(),
+                        state: ProposalState::Dispatching,
+                        ticket_id: Some("tkt-1".into()),
+                        ticket: None,
+                    }],
+                },
+            ],
+            next_before: None,
+            pending: None,
+        };
+        let send_req = BotSendRequest {
+            bot_id: "bot-1".into(),
+            content: "check".into(),
+            call_ref: "ref-send-1".into(),
+            intent: vibeface_client::BotIntent::Ticket,
+        };
+        assert!(reconcile_bot_send_match(&send_req, &thread));
+
+        let decide_dispatch = BotDecideRequest {
+            bot_id: "bot-1".into(),
+            proposal_id: "prop-1".into(),
+            call_ref: "ref-dec".into(),
+            decision: BotDecision::Dispatch,
+            draft: Some(sample_draft()),
+        };
+        assert_eq!(
+            reconcile_bot_decide_match(&decide_dispatch, &thread),
+            BotDecideReconcile::StillDispatching
+        );
+        let decide_missing = BotDecideRequest {
+            bot_id: "bot-1".into(),
+            proposal_id: "prop-older-unloaded".into(),
+            call_ref: "ref-dec-2".into(),
+            decision: BotDecision::Dispatch,
+            draft: Some(sample_draft()),
+        };
+        assert_eq!(
+            reconcile_bot_decide_match(&decide_missing, &thread),
+            BotDecideReconcile::ProposalMissing
+        );
+    }
+
+    #[test]
+    fn older_page_proposal_refresh_updates_card_preserves_cursor_and_inserts_terminal_report() {
+        let bot = sample_bot("bot-1", "Ops Bot", "rev-1", 1000);
+        let make_turn = |idx: usize, proposal: Option<BotProposal>, report: Option<BotMessage>| {
+            let turn_id = format!("turn-{idx:03}");
+            let ts = (idx as i64 + 1) * 100;
+            let mut msgs = vec![
+                BotMessage {
+                    call_ref: Some(format!("ref-{idx}")),
+                    message_id: turn_id.clone(),
+                    role: BotRole::User,
+                    content: format!("question {idx}"),
+                    created_at_ms: ts,
+                    proposals: vec![],
+                },
+                BotMessage {
+                    call_ref: None,
+                    message_id: format!("reply-{turn_id}"),
+                    role: BotRole::Assistant,
+                    content: format!("answer {idx}"),
+                    created_at_ms: ts + 10,
+                    proposals: proposal.into_iter().collect(),
+                },
+            ];
+            if let Some(r) = report {
+                msgs.push(r);
+            }
+            msgs
+        };
+
+        // 40 loaded turns (>32 latest window). Turn 3 holds a Pending proposal on an older page.
+        let mut loaded_messages = Vec::new();
+        for idx in 0..40 {
+            let proposal = (idx == 3).then(|| BotProposal {
+                decision_ref: None,
+                proposal_id: "prop-old-3".into(),
+                draft: sample_draft(),
+                state: ProposalState::Pending,
+                ticket_id: None,
+                ticket: None,
+            });
+            loaded_messages.extend(make_turn(idx, proposal, None));
+        }
+        let mut thread = BotThread {
+            bot: bot.clone(),
+            messages: loaded_messages,
+            next_before: None, // Already loaded to the beginning of history.
+            pending: None,
+        };
+
+        // Latest page (turns 8..40, 32 turns) does NOT include turn 3, and carries next_before = turn-008.
+        let latest_page = BotThread {
+            bot: bot.clone(),
+            messages: (8..40).flat_map(|i| make_turn(i, None, None)).collect(),
+            next_before: Some("turn-008".into()),
+            pending: None,
+        };
+        let covered = turn_ids_in_thread(&latest_page);
+        thread = merge_bot_thread_with_mode(Some(&thread), latest_page, ThreadMergeMode::Latest);
+        // Preserving older prefix must keep existing `next_before: None` instead of re-introducing turn-008.
+        assert_eq!(thread.next_before, None);
+
+        // Immediately after accepting prop-old-3, planner selects turn-004 as `before` cursor
+        // and bounds limit to 4 (turns 0..=3) so unloaded history is never pulled.
+        let mut visited = HashSet::new();
+        let targets = OlderRefreshTargets::for_proposal("prop-old-3");
+        let plan = next_older_refresh_cursor(&thread, &covered, &visited, &targets, 50).unwrap();
+        assert_eq!(plan.before, "turn-004");
+        assert_eq!(plan.limit, 4);
+        visited.insert(plan.before);
+
+        // Older page fetched with `before = turn-004` returns turns 0..=3 with prop-old-3 Linked (Open).
+        let open_proposal = BotProposal {
+            decision_ref: Some("ref-dec-3".into()),
+            proposal_id: "prop-old-3".into(),
+            draft: sample_draft(),
+            state: ProposalState::Linked,
+            ticket_id: Some("tkt-old-3".into()),
+            ticket: Some(sample_summary("tkt-old-3", TicketState::Open, 50_000)),
+        };
+        let older_page_open = BotThread {
+            bot: bot.clone(),
+            messages: (0..=3)
+                .flat_map(|i| make_turn(i, (i == 3).then(|| open_proposal.clone()), None))
+                .collect(),
+            next_before: None,
+            pending: None,
+        };
+        let mut covered_after = covered.clone();
+        covered_after.extend(turn_ids_in_thread(&older_page_open));
+        thread = merge_bot_thread_with_mode(
+            Some(&thread),
+            older_page_open,
+            ThreadMergeMode::PatchOlderPage {
+                before_turn_id: "turn-004".into(),
+            },
+        );
+        // No more reads needed once turn-003 is covered.
+        assert_eq!(
+            next_older_refresh_cursor(&thread, &covered_after, &visited, &targets, 50),
+            None
+        );
+
+        // Verify proposal on older turn 3 is now Linked(Open) and polling stays active.
+        let prop_open = thread
+            .messages
+            .iter()
+            .flat_map(|m| m.proposals.iter())
+            .find(|p| p.proposal_id == "prop-old-3")
+            .unwrap();
+        assert_eq!(prop_open.state, ProposalState::Linked);
+        assert_eq!(prop_open.ticket.as_ref().unwrap().state, TicketState::Open);
+
+        let mut desktop_state = DesktopState {
+            connected: true,
+            selected_bot_id: Some("bot-1".into()),
+            ..Default::default()
+        };
+        desktop_state
+            .bot_threads
+            .insert("bot-1".into(), thread.clone());
+        assert!(should_poll_active(&desktop_state));
+
+        // Now the ticket finishes with a terminal report whose finished_at_ms is LATER than turn 39!
+        let finished_proposal = BotProposal {
+            decision_ref: Some("ref-dec-3".into()),
+            proposal_id: "prop-old-3".into(),
+            draft: sample_draft(),
+            state: ProposalState::Linked,
+            ticket_id: Some("tkt-old-3".into()),
+            ticket: Some(sample_summary("tkt-old-3", TicketState::Finished, 999_999)),
+        };
+        let terminal_report = BotMessage {
+            call_ref: None,
+            message_id: "report-tkt-old-3".into(),
+            role: BotRole::Assistant,
+            content: "工单「Run tests」已完成\nAll green".into(),
+            created_at_ms: 999_999,
+            proposals: vec![],
+        };
+        let poll_plan = next_older_refresh_cursor(
+            &thread,
+            &covered,
+            &HashSet::new(),
+            &OlderRefreshTargets::for_background_poll(),
+            50,
+        )
+        .unwrap();
+        assert_eq!(poll_plan.before, "turn-004");
+        assert_eq!(poll_plan.limit, 4);
+
+        let older_page_done = BotThread {
+            bot: bot.clone(),
+            messages: (0..=3)
+                .flat_map(|i| {
+                    make_turn(
+                        i,
+                        (i == 3).then(|| finished_proposal.clone()),
+                        (i == 3).then(|| terminal_report.clone()),
+                    )
+                })
+                .collect(),
+            next_before: None,
+            pending: None,
+        };
+        thread = merge_bot_thread_with_mode(
+            Some(&thread),
+            older_page_done,
+            ThreadMergeMode::PatchOlderPage {
+                before_turn_id: "turn-004".into(),
+            },
+        );
+
+        // Verify report-tkt-old-3 sits immediately after reply-turn-003 (not misplaced at the end).
+        let reply_idx = thread
+            .messages
+            .iter()
+            .position(|m| m.message_id == "reply-turn-003")
+            .unwrap();
+        assert_eq!(
+            thread.messages[reply_idx + 1].message_id,
+            "report-tkt-old-3"
+        );
+        assert_eq!(
+            thread
+                .messages
+                .iter()
+                .filter(|m| m.message_id == "report-tkt-old-3")
+                .count(),
+            1
+        );
+
+        // A subsequent latest-page refresh must keep report-tkt-old-3 inside turn-003 without duplicating it.
+        let latest_again = BotThread {
+            bot,
+            messages: (8..40).flat_map(|i| make_turn(i, None, None)).collect(),
+            next_before: Some("turn-008".into()),
+            pending: None,
+        };
+        thread = merge_bot_thread_with_mode(Some(&thread), latest_again, ThreadMergeMode::Latest);
+        let reply_idx_after = thread
+            .messages
+            .iter()
+            .position(|m| m.message_id == "reply-turn-003")
+            .unwrap();
+        assert_eq!(
+            thread.messages[reply_idx_after + 1].message_id,
+            "report-tkt-old-3"
+        );
+        assert_eq!(
+            thread
+                .messages
+                .iter()
+                .filter(|m| m.message_id == "report-tkt-old-3")
+                .count(),
+            1
+        );
+
+        // Polling stops once the older proposal's ticket is terminal.
+        desktop_state.bot_threads.insert("bot-1".into(), thread);
+        assert!(!should_poll_active(&desktop_state));
+    }
+
+    #[test]
+    fn older_refresh_cursor_guards_against_repeated_cursors_and_bounds_reads() {
+        let bot = sample_bot("bot-1", "Ops Bot", "rev-1", 1000);
+        let mut msgs = Vec::new();
+        for idx in 0..10 {
+            let turn_id = format!("t-{idx}");
+            msgs.push(BotMessage {
+                call_ref: None,
+                message_id: turn_id.clone(),
+                role: BotRole::User,
+                content: format!("q {idx}"),
+                created_at_ms: idx as i64 * 10,
+                proposals: vec![],
+            });
+            msgs.push(BotMessage {
+                call_ref: None,
+                message_id: format!("reply-{turn_id}"),
+                role: BotRole::Assistant,
+                content: format!("a {idx}"),
+                created_at_ms: idx as i64 * 10 + 1,
+                proposals: if idx == 1 || idx == 4 {
+                    vec![BotProposal {
+                        decision_ref: Some(format!("ref-{idx}")),
+                        proposal_id: format!("p-{idx}"),
+                        draft: sample_draft(),
+                        state: ProposalState::Dispatching,
+                        ticket_id: None,
+                        ticket: None,
+                    }]
+                } else {
+                    vec![]
+                },
+            });
+        }
+        let thread = BotThread {
+            bot,
+            messages: msgs,
+            next_before: Some("t-0".into()),
+            pending: None,
+        };
+        let covered: HashSet<String> = ["t-8", "t-9"].into_iter().map(String::from).collect();
+        let mut visited = HashSet::new();
+        let targets = OlderRefreshTargets::for_background_poll();
+
+        // First picks cursor after newest active older turn (t-4 -> cursor t-5, limit 5).
+        let c1 = next_older_refresh_cursor(&thread, &covered, &visited, &targets, 50).unwrap();
+        assert_eq!(c1.before, "t-5");
+        assert_eq!(c1.limit, 5);
+        visited.insert(c1.before);
+
+        // Even if t-4 wasn't covered, visited cursor t-5 is not repeated; advances to t-1 -> cursor t-2, limit 2.
+        let c2 = next_older_refresh_cursor(&thread, &covered, &visited, &targets, 50).unwrap();
+        assert_eq!(c2.before, "t-2");
+        assert_eq!(c2.limit, 2);
+        visited.insert(c2.before);
+
+        // No unvisited cursors remain -> terminates cleanly.
+        assert_eq!(
+            next_older_refresh_cursor(&thread, &covered, &visited, &targets, 50),
+            None
+        );
+
+        // Patching the oldest loaded turn never expands past an active `next_before` boundary.
+        let boundary_patch = BotThread {
+            bot: sample_bot("bot-1", "Ops Bot", "rev-1", 1000),
+            messages: vec![
+                BotMessage {
+                    call_ref: None,
+                    message_id: "t-unloaded".into(),
+                    role: BotRole::User,
+                    content: "unloaded".into(),
+                    created_at_ms: 1,
+                    proposals: vec![],
+                },
+                BotMessage {
+                    call_ref: None,
+                    message_id: "t-0".into(),
+                    role: BotRole::User,
+                    content: "q 0".into(),
+                    created_at_ms: 0,
+                    proposals: vec![],
+                },
+            ],
+            next_before: Some("t-unloaded".into()),
+            pending: None,
+        };
+        let patched = merge_bot_thread_with_mode(
+            Some(&thread),
+            boundary_patch,
+            ThreadMergeMode::PatchOlderPage {
+                before_turn_id: "t-1".into(),
+            },
+        );
+        assert_eq!(patched.next_before.as_deref(), Some("t-0"));
+        assert!(
+            !patched
+                .messages
+                .iter()
+                .any(|m| m.message_id == "t-unloaded")
         );
     }
 

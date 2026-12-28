@@ -11,22 +11,27 @@ import {
   BOT_AGENT_LABELS,
   botErrorMessage,
   buildRetryTicketInput,
-  createCallRef,
   isBotAgent,
   isTicketTerminal,
-  isUncertainWriteError,
-  reconcileTicketWrite,
   resolveTargetNode,
   ticketStatusBadge,
   validateDispatchDraft,
   type BotAgent,
-  type PendingTicketWrite,
 } from '@vibeface/client/bots.ts'
 import { useDevice } from '@vibeface/client/identity/context.tsx'
 import { listNodes, type NodeInfo } from '@vibeface/client/nodes.ts'
 import {
+  IDLE_TICKET_SUBMISSION,
+  canExplicitReconcile,
+  canManualResubmit,
+  isTicketSubmissionBusy,
+  isTicketSubmissionGuarded,
+  ticketRetryScope,
+  ticketSubmissionStore,
+  toTicketSubmissionConnection,
+} from '@vibeface/client/ticket-submission.ts'
+import {
   cancelTicket,
-  createTicket,
   getTicket,
   getTicketLogs,
   type TicketDetail,
@@ -34,7 +39,7 @@ import {
   type TicketSummary,
 } from '@vibeface/client/tickets.ts'
 import { router, useFocusEffect, useLocalSearchParams } from 'expo-router'
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
 import { ScrollView, View } from 'react-native'
 import { SafeAreaView } from 'react-native-safe-area-context'
 
@@ -48,9 +53,10 @@ const toneClass: Record<ReturnType<typeof ticketStatusBadge>['tone'], string> = 
 
 export default function TicketDetailScreen() {
   const { ticketId } = useLocalSearchParams<{ ticketId: string }>()
-  const { ready } = useDevice()
+  const { ready, displayScope } = useDevice()
   const networkId = ready?.principal.network_id ?? null
-  const scopeKey = `${networkId ?? 'offline'}:${ticketId ?? ''}`
+  const activeNetworkId = networkId ?? displayScope?.network_id ?? null
+  const scopeKey = `${activeNetworkId ?? 'offline'}:${ticketId ?? ''}`
 
   const [detail, setDetail] = useState<TicketDetail | null>(null)
   const [nodes, setNodes] = useState<NodeInfo[]>([])
@@ -66,15 +72,30 @@ export default function TicketDetailScreen() {
   const [retryTargetNode, setRetryTargetNode] = useState<string | null>(null)
   const [retryAgent, setRetryAgent] = useState<string>('')
   const [retryModel, setRetryModel] = useState('')
-  const [pendingRetry, setPendingRetry] = useState<PendingTicketWrite | null>(null)
   const [retryError, setRetryError] = useState<string | null>(null)
   const [retriedTicket, setRetriedTicket] = useState<TicketSummary | null>(null)
 
   const reqSeq = useRef(0)
+  const actionSeq = useRef(0)
   const activeScopeRef = useRef(scopeKey)
   activeScopeRef.current = scopeKey
-  const actionInFlightRef = useRef(false)
-  const reconcileInFlightRef = useRef(false)
+  const hasDetailRef = useRef(false)
+  hasDetailRef.current = Boolean(detail)
+
+  const submissionScope = useMemo(
+    () => (activeNetworkId && ticketId ? ticketRetryScope(activeNetworkId, ticketId) : null),
+    [activeNetworkId, ticketId],
+  )
+  const submissionConnection = useMemo(() => toTicketSubmissionConnection(ready), [ready])
+  const submission = useSyncExternalStore(
+    ticketSubmissionStore.subscribe,
+    () => ticketSubmissionStore.getEntry(submissionScope),
+    () => IDLE_TICKET_SUBMISSION,
+  )
+
+  useEffect(() => {
+    ticketSubmissionStore.syncConnection(submissionConnection)
+  }, [submissionConnection])
 
   const rpc = useCallback(
     (method: string, params: Record<string, unknown>) => ready!.rpc(method, params),
@@ -108,19 +129,23 @@ export default function TicketDetailScreen() {
 
   useEffect(() => {
     setNodes([])
-  }, [networkId])
+  }, [activeNetworkId])
 
   useEffect(() => {
     reqSeq.current += 1
+    actionSeq.current += 1
     setDetail(null)
     setLogs(null)
     setError(null)
+    setBusy(false)
     setRetryOpen(false)
-    setPendingRetry(null)
     setRetryError(null)
     setRetriedTicket(null)
+  }, [scopeKey])
+
+  useEffect(() => {
     if (!ready || !ticketId) return
-    void load()
+    void load(hasDetailRef.current)
     let timer: ReturnType<typeof setTimeout> | null = null
     const stop = ready.subscribe((event) => {
       if (event.type === 'resync' || event.type === 'invalidate' || event.type === 'records') {
@@ -135,10 +160,7 @@ export default function TicketDetailScreen() {
       stop()
       if (timer) clearTimeout(timer)
     }
-  }, [ready, load, scopeKey, ticketId])
-
-  const hasDetailRef = useRef(false)
-  hasDetailRef.current = Boolean(detail)
+  }, [ready, load, ticketId])
 
   useFocusEffect(
     useCallback(() => {
@@ -146,12 +168,27 @@ export default function TicketDetailScreen() {
     }, [ready, ticketId, load]),
   )
 
+  const guarded = isTicketSubmissionGuarded(submission)
+  const retrying = submission.kind === 'submitting'
+  const reconciling = submission.kind === 'uncertain' && submission.phase === 'reconciling'
+  const submissionBusy = isTicketSubmissionBusy(submission)
+  const canReconcile = canExplicitReconcile(submission, submissionConnection)
+  const canResubmit = canManualResubmit(submission, submissionConnection)
+  const frozenRequest = submission.kind !== 'idle' ? submission.request : null
+
+  const displayRetryTitle = frozenRequest ? frozenRequest.title : retryTitle
+  const displayRetryPrompt = frozenRequest ? frozenRequest.prompt : retryPrompt
+  const displayRetryCwd = frozenRequest ? frozenRequest.cwd : retryCwd
+  const displayRetryTargetNode = frozenRequest ? frozenRequest.target_node : retryTargetNode
+  const displayRetryAgent = frozenRequest ? frozenRequest.agent : retryAgent
+  const displayRetryModel = frozenRequest ? (frozenRequest.model ?? '') : retryModel
+
   function openRetry() {
-    if (!detail || !isTicketTerminal(detail)) return
-    if (pendingRetry?.uncertain) {
+    if (guarded) {
       setRetryOpen(true)
       return
     }
+    if (!detail || !isTicketTerminal(detail)) return
     setRetryTitle(detail.title)
     setRetryPrompt(detail.prompt)
     setRetryCwd(detail.cwd)
@@ -164,40 +201,38 @@ export default function TicketDetailScreen() {
   }
 
   async function onLoadLogs() {
-    if (!ready || !ticketId || actionInFlightRef.current || busy) return
-    const startScope = scopeKey
-    actionInFlightRef.current = true
+    if (!ready || !ticketId || busy) return
+    const startScope = `${ready.principal.network_id}:${ticketId}`
+    const seq = ++actionSeq.current
     setBusy(true)
     setError(null)
     try {
       const fetched = await getTicketLogs(rpc, ticketId, { tail: true })
-      if (activeScopeRef.current !== startScope || !ready.isCurrent()) return
+      if (seq !== actionSeq.current || activeScopeRef.current !== startScope || !ready.isCurrent()) return
       setLogs(fetched)
     } catch (err) {
-      if (activeScopeRef.current !== startScope || !ready.isCurrent()) return
+      if (seq !== actionSeq.current || activeScopeRef.current !== startScope || !ready.isCurrent()) return
       setError(botErrorMessage(err, '拉取执行日志'))
     } finally {
-      actionInFlightRef.current = false
-      setBusy(false)
+      if (seq === actionSeq.current) setBusy(false)
     }
   }
 
   async function onCancel() {
-    if (!ready || !ticketId || actionInFlightRef.current || busy || detail?.state !== 'open') return
-    const startScope = scopeKey
-    actionInFlightRef.current = true
+    if (!ready || !ticketId || busy || detail?.state !== 'open') return
+    const startScope = `${ready.principal.network_id}:${ticketId}`
+    const seq = ++actionSeq.current
     setBusy(true)
     setError(null)
     try {
       const updated = await cancelTicket(rpc, ticketId, 'cancelled from mobile')
-      if (activeScopeRef.current !== startScope || !ready.isCurrent()) return
+      if (seq !== actionSeq.current || activeScopeRef.current !== startScope || !ready.isCurrent()) return
       setDetail(updated)
     } catch (err) {
-      if (activeScopeRef.current !== startScope || !ready.isCurrent()) return
+      if (seq !== actionSeq.current || activeScopeRef.current !== startScope || !ready.isCurrent()) return
       setError(botErrorMessage(err, '取消工单'))
     } finally {
-      actionInFlightRef.current = false
-      setBusy(false)
+      if (seq === actionSeq.current) setBusy(false)
     }
   }
 
@@ -208,133 +243,89 @@ export default function TicketDetailScreen() {
 
   const retryBlocker = validateDispatchDraft(
     {
-      title: retryTitle,
-      prompt: retryPrompt,
-      cwd: retryCwd,
-      target_node: retryTargetNode,
-      agent: retryAgent,
-      model: retryModel.trim() || null,
+      title: displayRetryTitle,
+      prompt: displayRetryPrompt,
+      cwd: displayRetryCwd,
+      target_node: displayRetryTargetNode,
+      agent: displayRetryAgent,
+      model: displayRetryModel.trim() || null,
     },
     nodes,
   )
 
-  const retryFormLocked = busy || Boolean(pendingRetry?.uncertain) || Boolean(pendingRetry?.reconciling)
+  const retryFormLocked = busy || guarded
 
   async function handleReconcileRetry() {
-    if (!ready || !pendingRetry?.uncertain || reconcileInFlightRef.current || actionInFlightRef.current) return
-    const startScope = scopeKey
-    reconcileInFlightRef.current = true
-    setPendingRetry((prev) => (prev ? { ...prev, reconciling: true } : prev))
+    if (!ready || !ticketId || !submissionScope || !submissionConnection || !canReconcile || busy) return
+    const startScope = `${ready.principal.network_id}:${ticketId}`
     setRetryError(null)
-    try {
-      const [result, nList] = await Promise.all([
-        reconcileTicketWrite(rpc, pendingRetry.callRef),
-        listNodes(rpc),
-      ])
-      if (activeScopeRef.current !== startScope || !ready.isCurrent()) return
-      setNodes(nList)
-      if (result.status === 'found') {
-        setPendingRetry(null)
-        setRetryOpen(false)
-        setRetriedTicket(result.ticket)
-      } else {
-        setPendingRetry((prev) =>
-          prev
-            ? {
-                ...prev,
-                reconciling: false,
-                reconciled: true,
-                error: '暂时没看到新工单。重试会沿用原来的工单编号。',
-              }
-            : prev,
-        )
-      }
-    } catch (err) {
-      if (activeScopeRef.current !== startScope || !ready.isCurrent()) return
-      setPendingRetry((prev) =>
-        prev
-          ? {
-              ...prev,
-              reconciling: false,
-              reconciled: false,
-              error: `${botErrorMessage(err, '刷新状态')}暂时查不到结果，请稍后刷新。`,
-            }
-          : prev,
-      )
-    } finally {
-      reconcileInFlightRef.current = false
+    const result = await ticketSubmissionStore.reconcile(submissionScope, submissionConnection)
+    if (activeScopeRef.current !== startScope || !ready.isCurrent()) return
+    if (result.outcome === 'found') {
+      setRetryError(null)
+      setRetryOpen(false)
+      setRetriedTicket(result.ticket)
+      void load(true)
+    } else if (result.outcome === 'not_found') {
+      void load(true)
     }
   }
 
   async function onConfirmRetry() {
-    if (!ready || !detail || !isTicketTerminal(detail) || actionInFlightRef.current || reconcileInFlightRef.current || busy) {
+    if (!ready || !ticketId || !submissionScope || !submissionConnection) {
+      setRetryError('当前离线，连上设备后再派发。')
       return
     }
-    if (pendingRetry?.uncertain && !pendingRetry.reconciled) {
-      setRetryError('请先刷新，查看工单是否已创建。')
-      return
-    }
-    if (!pendingRetry?.uncertain && retryBlocker) {
-      setRetryError(retryBlocker)
-      return
+    if (busy || submissionBusy) return
+
+    if (submission.kind === 'uncertain') {
+      if (!canResubmit) {
+        setRetryError('请先刷新状态，查看工单是否已创建。')
+        return
+      }
+    } else {
+      if (!detail || !isTicketTerminal(detail)) return
+      if (retryBlocker) {
+        setRetryError(retryBlocker)
+        return
+      }
     }
 
-    const startScope = scopeKey
-    actionInFlightRef.current = true
-    setBusy(true)
+    const startScope = `${ready.principal.network_id}:${ticketId}`
     setRetryError(null)
 
-    const prepared: PendingTicketWrite = pendingRetry?.uncertain
-      ? pendingRetry
-      : (() => {
-          const callRef = createCallRef()
-          const payload = buildRetryTicketInput(
-            detail,
-            {
-              title: retryTitle,
-              prompt: retryPrompt,
-              cwd: retryCwd,
-              target_node: retryTargetNode ?? undefined,
-              agent: retryAgent,
-              model: retryModel.trim() || undefined,
-            },
-            callRef,
-          )
-          return {
-            payload,
-            callRef,
-            uncertain: false,
-            reconciled: false,
-            reconciling: false,
-            error: null,
-          }
-        })()
-
-    try {
-      const created = await createTicket(rpc, prepared.payload)
-      if (activeScopeRef.current !== startScope || !ready.isCurrent()) return
-      setPendingRetry(null)
-      setRetryOpen(false)
-      setRetriedTicket(created)
-    } catch (err) {
-      if (activeScopeRef.current !== startScope || !ready.isCurrent()) return
-      const uncertain = isUncertainWriteError(err)
-      if (uncertain) {
-        setPendingRetry({
-          ...prepared,
-          uncertain: true,
-          reconciled: false,
-          reconciling: false,
-          error: `${botErrorMessage(err, '重新派发工单')}请先刷新，查看工单是否已创建。`,
+    let initialInput = null
+    if (submission.kind === 'idle' && detail) {
+      try {
+        initialInput = buildRetryTicketInput(detail, {
+          title: retryTitle,
+          prompt: retryPrompt,
+          cwd: retryCwd,
+          target_node: retryTargetNode ?? undefined,
+          agent: retryAgent,
+          model: retryModel.trim() || undefined,
         })
-        setRetryError(null)
-      } else {
-        setPendingRetry(null)
+      } catch (err) {
         setRetryError(botErrorMessage(err, '重新派发工单'))
+        return
       }
-    } finally {
-      actionInFlightRef.current = false
-      setBusy(false)
+    }
+
+    const result = await ticketSubmissionStore.submit(
+      submissionScope,
+      submissionConnection,
+      initialInput,
+      { actionLabel: '重新派发工单' },
+    )
+    if (activeScopeRef.current !== startScope || !ready.isCurrent()) return
+    if (result.outcome === 'created') {
+      setRetryError(null)
+      setRetryOpen(false)
+      setRetriedTicket(result.ticket)
+    } else if (result.outcome === 'rejected' || result.outcome === 'blocked') {
+      setRetryError(result.error)
+    } else if (result.outcome === 'uncertain') {
+      setRetryError(null)
     }
   }
 
@@ -385,204 +376,205 @@ export default function TicketDetailScreen() {
         {loading && !detail ? (
           <Skeleton className="h-32 rounded-panel" />
         ) : detail && status ? (
-          <>
-            <Card>
-              <View className="flex-row items-start justify-between gap-2">
-                <Text role="heading" className="min-w-0 flex-1 text-lg font-medium text-foreground">
-                  {detail.title}
-                </Text>
-                <Text className={`text-xs font-medium ${toneClass[status.tone]}`}>{status.label}</Text>
-              </View>
-              <Text className="text-xs text-muted">
-                节点：{resolvedNode?.kind === 'matched' ? resolvedNode.label : detail.target_node.slice(0, 12)} · 代理：
-                {detail.agent}
-                {detail.model ? ` (${detail.model})` : ''} · {detail.cwd}
+          <Card>
+            <View className="flex-row items-start justify-between gap-2">
+              <Text role="heading" className="min-w-0 flex-1 text-lg font-medium text-foreground">
+                {detail.title}
               </Text>
+              <Text className={`text-xs font-medium ${toneClass[status.tone]}`}>{status.label}</Text>
+            </View>
+            <Text className="text-xs text-muted">
+              节点：{resolvedNode?.kind === 'matched' ? resolvedNode.label : detail.target_node.slice(0, 12)} · 代理：
+              {detail.agent}
+              {detail.model ? ` (${detail.model})` : ''} · {detail.cwd}
+            </Text>
+            <View className="gap-1">
+              <Text className="text-xs text-secondary">任务说明</Text>
+              <Text className="text-sm text-foreground">{detail.prompt}</Text>
+            </View>
+            {detail.result_text ? (
               <View className="gap-1">
-                <Text className="text-xs text-secondary">任务说明</Text>
-                <Text className="text-sm text-foreground">{detail.prompt}</Text>
+                <Text className="text-xs text-secondary">执行结果</Text>
+                <Text className="text-sm text-secondary">{detail.result_text}</Text>
               </View>
-              {detail.result_text ? (
-                <View className="gap-1">
-                  <Text className="text-xs text-secondary">执行结果</Text>
-                  <Text className="text-sm text-secondary">{detail.result_text}</Text>
-                </View>
-              ) : null}
-              {detail.failure_reason ? (
-                <AlertPanel>
-                  <Text className="text-xs text-danger">失败说明：{detail.failure_reason}</Text>
-                </AlertPanel>
-              ) : null}
-              {detail.cancel_reason ? (
-                <AlertPanel>
-                  <Text className="text-xs text-warning">取消说明：{detail.cancel_reason}</Text>
-                </AlertPanel>
-              ) : null}
-              <View className="flex-row flex-wrap gap-2">
-                <Button variant="ghost" size="sm" onPress={() => void load()} disabled={loading || busy}>
-                  <Text>刷新</Text>
-                </Button>
-                <Button variant="secondary" size="sm" onPress={() => void onLoadLogs()} disabled={busy}>
-                  <Text>拉取日志</Text>
-                </Button>
-                {detail.state === 'open' ? (
-                  <Button variant="danger" size="sm" onPress={() => void onCancel()} disabled={busy}>
-                    <Text>取消工单</Text>
-                  </Button>
-                ) : null}
-                {terminal ? (
-                  <Button
-                    variant="secondary"
-                    size="sm"
-                    onPress={() => (retryOpen && !pendingRetry?.uncertain ? setRetryOpen(false) : openRetry())}
-                    disabled={busy}
-                  >
-                    <Text>{pendingRetry?.uncertain ? '查看重试进度' : '重新派发'}</Text>
-                  </Button>
-                ) : null}
-              </View>
-            </Card>
-
-            {terminal && (retryOpen || pendingRetry?.uncertain) ? (
-              <Card>
-                <Text role="heading" className="text-base font-medium text-foreground">
-                  确认重新派发
-                </Text>
-                <Text className="text-xs text-secondary">将创建全新工单，原工单记录保持不变。</Text>
-                {pendingRetry?.uncertain && pendingRetry.error ? (
-                  <AlertPanel>
-                    <Text className="text-xs text-danger">{pendingRetry.error}</Text>
-                    <Button
-                      variant="secondary"
-                      size="sm"
-                      onPress={() => void handleReconcileRetry()}
-                      disabled={pendingRetry.reconciling || busy}
-                    >
-                      <Text>{pendingRetry.reconciling ? '正在检查…' : '刷新状态'}</Text>
-                    </Button>
-                  </AlertPanel>
-                ) : null}
-                {retryError ? (
-                  <AlertPanel>
-                    <Text className="text-xs text-danger">{retryError}</Text>
-                  </AlertPanel>
-                ) : null}
-                <Input
-                  placeholder="标题"
-                  value={retryTitle}
-                  onChangeText={(value) => {
-                    if (retryFormLocked) return
-                    setRetryError(null)
-                    setRetryTitle(value)
-                  }}
-                  editable={!retryFormLocked}
-                />
-                <NodePicker
-                  label="目标节点（必选）"
-                  nodes={nodes}
-                  value={retryTargetNode}
-                  onChange={(next) => {
-                    if (retryFormLocked) return
-                    setRetryError(null)
-                    setRetryTargetNode(next)
-                  }}
-                  disabled={retryFormLocked}
-                  refreshing={loading}
-                  onRefreshNodes={() => void load()}
-                />
-                <View className="gap-2">
-                  <Text className="text-sm font-medium text-foreground">执行代理</Text>
-                  <Segmented
-                    options={agentOptions}
-                    value={retryAgent}
-                    onChange={(next) => {
-                      if (retryFormLocked) return
-                      setRetryError(null)
-                      setRetryAgent(next)
-                    }}
-                    disabled={retryFormLocked}
-                  />
-                  {!isBotAgent(retryAgent.trim()) ? (
-                    <Text className="text-xs text-danger">
-                      当前代理「{retryAgent || '未设置'}」不受支持，请改选 Codex、Claude Code 或 Antigravity。
-                    </Text>
-                  ) : null}
-                </View>
-                <Input
-                  placeholder="模型（可选）"
-                  value={retryModel}
-                  onChangeText={(value) => {
-                    if (retryFormLocked) return
-                    setRetryError(null)
-                    setRetryModel(value)
-                  }}
-                  editable={!retryFormLocked}
-                />
-                <Input
-                  placeholder="工作目录（绝对路径，如 /Users/name/repo 或 C:\work\repo）"
-                  value={retryCwd}
-                  onChangeText={(value) => {
-                    if (retryFormLocked) return
-                    setRetryError(null)
-                    setRetryCwd(value)
-                  }}
-                  editable={!retryFormLocked}
-                />
-                <Textarea
-                  placeholder="任务说明"
-                  value={retryPrompt}
-                  onChangeText={(value) => {
-                    if (retryFormLocked) return
-                    setRetryError(null)
-                    setRetryPrompt(value)
-                  }}
-                  editable={!retryFormLocked}
-                />
-                <Text className="text-xs text-secondary">
-                  {pendingRetry?.uncertain
-                    ? pendingRetry.reconciled
-                      ? '暂时没看到这张工单，重试时会沿用原来的内容和编号。'
-                      : '内容已保留，请先刷新状态。'
-                    : retryBlocker ?? ''}
-                </Text>
-                <View className="flex-row flex-wrap justify-end gap-2">
-                  {!pendingRetry?.uncertain ? (
-                    <Button variant="secondary" size="sm" onPress={() => setRetryOpen(false)} disabled={busy}>
-                      <Text>取消</Text>
-                    </Button>
-                  ) : null}
-                  <Button
-                    size="sm"
-                    onPress={() => void onConfirmRetry()}
-                    disabled={
-                      busy ||
-                      Boolean(pendingRetry?.reconciling) ||
-                      (pendingRetry?.uncertain ? !pendingRetry.reconciled : Boolean(retryBlocker))
-                    }
-                  >
-                    <Text>
-                      {busy
-                        ? '派发中…'
-                        : pendingRetry?.uncertain
-                          ? '重试派发'
-                          : '确认派发新工单'}
-                    </Text>
-                  </Button>
-                </View>
-              </Card>
             ) : null}
-
-            {logs ? (
-              <Card>
-                <Text className="text-sm font-medium text-foreground">执行节点日志</Text>
-                <Text className="font-mono text-xs text-secondary">
-                  {logs.lines.length === 0
-                    ? '（暂无日志输出）'
-                    : logs.lines.map((line) => `[${line.stream}] ${line.text}`).join('\n')}
-                </Text>
-              </Card>
+            {detail.failure_reason ? (
+              <AlertPanel>
+                <Text className="text-xs text-danger">失败说明：{detail.failure_reason}</Text>
+              </AlertPanel>
             ) : null}
-          </>
+            {detail.cancel_reason ? (
+              <AlertPanel>
+                <Text className="text-xs text-warning">取消说明：{detail.cancel_reason}</Text>
+              </AlertPanel>
+            ) : null}
+            <View className="flex-row flex-wrap gap-2">
+              <Button variant="ghost" size="sm" onPress={() => void load()} disabled={loading || busy}>
+                <Text>刷新</Text>
+              </Button>
+              <Button variant="secondary" size="sm" onPress={() => void onLoadLogs()} disabled={busy}>
+                <Text>拉取日志</Text>
+              </Button>
+              {detail.state === 'open' ? (
+                <Button variant="danger" size="sm" onPress={() => void onCancel()} disabled={busy}>
+                  <Text>取消工单</Text>
+                </Button>
+              ) : null}
+              {terminal || guarded ? (
+                <Button
+                  variant="secondary"
+                  size="sm"
+                  onPress={() => (retryOpen && !guarded ? setRetryOpen(false) : openRetry())}
+                  disabled={busy || submissionBusy}
+                >
+                  <Text>{guarded ? '查看重试进度' : '重新派发'}</Text>
+                </Button>
+              ) : null}
+            </View>
+          </Card>
+        ) : null}
+
+        {(terminal && retryOpen) || guarded ? (
+          <Card>
+            <Text role="heading" className="text-base font-medium text-foreground">
+              确认重新派发
+            </Text>
+            <Text className="text-xs text-secondary">将创建全新工单，原工单记录保持不变。</Text>
+            {submission.kind === 'uncertain' ? (
+              <AlertPanel>
+                <Text className="text-xs text-danger">{submission.message}</Text>
+                <Button
+                  variant="secondary"
+                  size="sm"
+                  onPress={() => void handleReconcileRetry()}
+                  disabled={!canReconcile || busy || submissionBusy}
+                >
+                  <Text>{reconciling ? '正在检查…' : '刷新状态'}</Text>
+                </Button>
+              </AlertPanel>
+            ) : null}
+            {retryError ? (
+              <AlertPanel>
+                <Text className="text-xs text-danger">{retryError}</Text>
+              </AlertPanel>
+            ) : null}
+            <Input
+              placeholder="标题"
+              value={displayRetryTitle}
+              onChangeText={(value) => {
+                if (retryFormLocked) return
+                setRetryError(null)
+                setRetryTitle(value)
+              }}
+              editable={!retryFormLocked}
+            />
+            <NodePicker
+              label="目标节点（必选）"
+              nodes={nodes}
+              value={displayRetryTargetNode}
+              onChange={(next) => {
+                if (retryFormLocked) return
+                setRetryError(null)
+                setRetryTargetNode(next)
+              }}
+              disabled={retryFormLocked}
+              refreshing={loading}
+              onRefreshNodes={() => void load()}
+            />
+            <View className="gap-2">
+              <Text className="text-sm font-medium text-foreground">执行代理</Text>
+              <Segmented
+                options={agentOptions}
+                value={displayRetryAgent}
+                onChange={(next) => {
+                  if (retryFormLocked) return
+                  setRetryError(null)
+                  setRetryAgent(next)
+                }}
+                disabled={retryFormLocked}
+              />
+              {!isBotAgent(displayRetryAgent.trim()) ? (
+                <Text className="text-xs text-danger">
+                  当前代理「{displayRetryAgent || '未设置'}」不受支持，请改选 Codex、Claude Code 或 Antigravity。
+                </Text>
+              ) : null}
+            </View>
+            <Input
+              placeholder="模型（可选）"
+              value={displayRetryModel}
+              onChangeText={(value) => {
+                if (retryFormLocked) return
+                setRetryError(null)
+                setRetryModel(value)
+              }}
+              editable={!retryFormLocked}
+            />
+            <Input
+              placeholder="工作目录（绝对路径，如 /Users/name/repo 或 C:\work\repo）"
+              value={displayRetryCwd}
+              onChangeText={(value) => {
+                if (retryFormLocked) return
+                setRetryError(null)
+                setRetryCwd(value)
+              }}
+              editable={!retryFormLocked}
+            />
+            <Textarea
+              placeholder="任务说明"
+              value={displayRetryPrompt}
+              onChangeText={(value) => {
+                if (retryFormLocked) return
+                setRetryError(null)
+                setRetryPrompt(value)
+              }}
+              editable={!retryFormLocked}
+            />
+            <Text className="text-xs text-secondary">
+              {retrying
+                ? '正在向目标节点派发新工单，内容和目标节点已锁定。'
+                : submission.kind === 'uncertain'
+                  ? submission.phase === 'ready_to_resubmit'
+                    ? '暂时没看到这张工单，重试时会沿用原来的内容、目标节点和编号。'
+                    : '内容和目标节点已锁定，请先刷新状态。'
+                  : retryBlocker ?? ''}
+            </Text>
+            <View className="flex-row flex-wrap justify-end gap-2">
+              {!guarded ? (
+                <Button variant="secondary" size="sm" onPress={() => setRetryOpen(false)} disabled={busy || submissionBusy}>
+                  <Text>取消</Text>
+                </Button>
+              ) : null}
+              <Button
+                size="sm"
+                onPress={() => void onConfirmRetry()}
+                disabled={
+                  !ready ||
+                  busy ||
+                  submissionBusy ||
+                  (submission.kind === 'uncertain' ? !canResubmit : Boolean(retryBlocker))
+                }
+              >
+                <Text>
+                  {retrying
+                    ? '派发中…'
+                    : submission.kind === 'uncertain'
+                      ? '重试派发'
+                      : '确认派发新工单'}
+                </Text>
+              </Button>
+            </View>
+          </Card>
+        ) : null}
+
+        {logs && detail ? (
+          <Card>
+            <Text className="text-sm font-medium text-foreground">执行节点日志</Text>
+            <Text className="font-mono text-xs text-secondary">
+              {logs.lines.length === 0
+                ? '（暂无日志输出）'
+                : logs.lines.map((line) => `[${line.stream}] ${line.text}`).join('\n')}
+            </Text>
+          </Card>
         ) : null}
       </ScrollView>
     </SafeAreaView>

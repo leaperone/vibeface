@@ -108,6 +108,8 @@ manager=("$VF" client --json --data-dir "$DATA" --client-dir "$CLIENT" \
 
 在 B 继续读取 `node-join-status`，直到 `status` 为 `joined`。在 A 检查两个设备编号都在同一网络。用完即移除私密的临时邀请和短码。若断线，只查询原请求，避免反复发起加入。
 
+加入成功表示成员身份已生效。设备交换地址和同步记录可能稍后才完成。派发前，在 `client --json nodes` 中按 `device_id` 确认目标在线，按需等待原 Bot 出现在另一端。远程查询失败时可以在截止时间内重查，不能把连接失败当作工单不存在。
+
 ## 5. 只加入一个客户端
 
 不运行 Node 的 Agent 也可以有自己的客户端身份。在 A 另发一份邀请。在新客户端设置独立的 `CLIENT` 和 `CLIENT_PASS`，并把 `GATEWAY` 设为可信且可达的入口地址。跨公网使用 HTTPS。

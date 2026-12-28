@@ -3,15 +3,29 @@
 //! local-only private assistant isolated in memory/local profile storage.
 use crate::{
     host::DesktopHost,
-    ui::{AssistantProviderMode, DesktopState, LocalAssistantConfig, WriteKey},
+    ui::{
+        AssistantProviderMode, DesktopState, FrozenWrite, FrozenWritePayload, LocalAssistantConfig,
+        WriteKey, WriteStatus,
+    },
     views::bots_state::{
-        begin_write, finish_write_err, finish_write_ok, merge_bot_list, merge_bot_profile,
-        merge_bot_thread, reconcile_proposal_writes, should_poll_active,
+        BotDecideReconcile, BotUpdateReconcile, MAX_OLDER_PAGE_REFRESH_READS, OlderRefreshTargets,
+        ThreadMergeMode, begin_manual_retry, begin_new_write, begin_reconcile,
+        discard_write_if_allowed, finish_reconcile_failed, finish_reconcile_not_found,
+        finish_write_err, finish_write_ok, mark_in_flight_uncertain, merge_bot_list,
+        merge_bot_profile, merge_bot_thread_with_mode, next_older_refresh_cursor,
+        reconcile_bot_create_match, reconcile_bot_decide_match, reconcile_bot_send_match,
+        reconcile_bot_update_match, reconcile_proposal_writes, reconcile_ticket_match,
+        should_poll_active, turn_ids_in_thread,
     },
 };
 use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
-use std::{collections::BTreeMap, path::PathBuf, sync::Arc, time::Duration};
+use std::{
+    collections::{BTreeMap, HashSet},
+    path::PathBuf,
+    sync::Arc,
+    time::Duration,
+};
 use tokio::{
     runtime::Handle,
     sync::{broadcast, mpsc, watch},
@@ -19,8 +33,8 @@ use tokio::{
 };
 use vibeface_bridge::platform::privatefs;
 use vibeface_client::{
-    BotCreateRequest, BotDecideRequest, BotProfile, BotSendRequest, BotUpdateRequest, ChatMessage,
-    Client, ClientKey, NodeChatRequest, Refused, TicketCreateRequest, TicketState, replay::Vector,
+    BotProfile, ChatMessage, Client, ClientKey, NodeChatRequest, Refused, TicketState,
+    replay::Vector,
 };
 
 const POLL_INTERVAL: Duration = Duration::from_secs(2);
@@ -37,34 +51,15 @@ pub enum Command {
         before: Option<String>,
         limit: Option<usize>,
     },
-    CreateBot {
-        req: BotCreateRequest,
-        is_manual_retry: bool,
+    SubmitWrite {
+        payload: FrozenWritePayload,
+        network_generation: u64,
     },
-    UpdateBot {
-        req: BotUpdateRequest,
-        is_manual_retry: bool,
-    },
-    SendBotMessage {
-        req: BotSendRequest,
-        is_manual_retry: bool,
-    },
-    DecideBotProposal {
-        req: BotDecideRequest,
-        is_manual_retry: bool,
-    },
-    ClearWriteState(WriteKey),
+    ReconcileWrite(WriteKey),
+    RetryWrite(WriteKey),
+    DiscardWrite(WriteKey),
     SetTicketFilter(Option<TicketState>),
     SelectTicket(String),
-    CreateTicket {
-        req: TicketCreateRequest,
-        retry_source_ticket_id: Option<String>,
-        is_manual_retry: bool,
-    },
-    CancelTicket {
-        ticket_id: String,
-        reason: Option<String>,
-    },
     LoadTicketLogs {
         ticket_id: String,
         tail: bool,
@@ -139,6 +134,7 @@ pub enum Event {
     LocalChatAccepted {
         request_id: u64,
     },
+    WriteDiscarded(WriteKey),
 }
 
 pub struct Backend {
@@ -228,7 +224,7 @@ impl Backend {
                     _ = poll_timer.tick() => {
                         if should_poll_active(&backend.state) && backend.poll_ticks < MAX_CONSECUTIVE_POLLS {
                             backend.poll_ticks += 1;
-                            backend.refresh_live_state().await;
+                            backend.refresh_live_state(true).await;
                             backend.publish();
                         }
                     }
@@ -289,6 +285,7 @@ impl Backend {
         self.state.refreshing = false;
         self.state.bots_loading = false;
         self.state.tickets_loading = false;
+        mark_in_flight_uncertain(&mut self.state.writes, "连接已断开，操作结果未确认。");
     }
 
     async fn ensure_client(&mut self) -> Result<Client> {
@@ -348,11 +345,11 @@ impl Backend {
                     return;
                 }
                 self.poll_ticks = 0;
-                self.refresh_live_state().await;
+                self.refresh_live_state(false).await;
             }
             Err(broadcast::error::RecvError::Lagged(_)) => {
                 self.poll_ticks = 0;
-                self.refresh_live_state().await;
+                self.refresh_live_state(false).await;
             }
             Err(broadcast::error::RecvError::Closed) => {
                 self.handle_disconnect();
@@ -361,7 +358,7 @@ impl Backend {
     }
 
     /// Read-only refresh triggered by pushes or bounded polling. Never starts work or retries writes.
-    async fn refresh_live_state(&mut self) {
+    async fn refresh_live_state(&mut self, from_poll: bool) {
         let Some(client) = self.client.clone() else {
             return;
         };
@@ -378,8 +375,19 @@ impl Backend {
         }
         let _ = self.refresh_bots_read_only(&client).await;
         if let Some(bot_id) = self.state.selected_bot_id.clone() {
+            let targets = if from_poll {
+                OlderRefreshTargets::for_background_poll()
+            } else {
+                OlderRefreshTargets::for_explicit_refresh()
+            };
             let _ = self
-                .fetch_bot_thread_read_only(&client, &bot_id, None, Some(DEFAULT_THREAD_LIMIT))
+                .fetch_bot_thread_read_only(
+                    &client,
+                    &bot_id,
+                    None,
+                    Some(DEFAULT_THREAD_LIMIT),
+                    targets,
+                )
                 .await;
         }
         let _ = self.refresh_tickets_read_only(&client).await;
@@ -407,6 +415,7 @@ impl Backend {
         let merged = merge_bot_list(fetched, &mut self.recent_bot_writes);
         self.state.bots = merged;
         self.state.bots_error = None;
+        self.reconcile_passive_bots();
         if let Some(selected) = self.state.selected_bot_id.as_deref()
             && !self.state.bots.iter().any(|b| b.bot_id == selected)
         {
@@ -423,6 +432,7 @@ impl Backend {
         bot_id: &str,
         before: Option<&str>,
         limit: Option<usize>,
+        older_targets: OlderRefreshTargets,
     ) -> Result<()> {
         let entry = self.bot_thread_seq.entry(bot_id.to_owned()).or_insert(0);
         *entry = entry.wrapping_add(1);
@@ -431,16 +441,78 @@ impl Backend {
         if self.bot_thread_seq.get(bot_id).copied() != Some(seq) {
             return Ok(());
         }
-        let merged = merge_bot_thread(
-            self.state.bot_threads.get(bot_id),
-            fetched,
-            before.is_some(),
-        );
-        reconcile_proposal_writes(&mut self.state.writes, bot_id, &merged);
+        let covered = turn_ids_in_thread(&fetched);
+        let mode = if before.is_some() {
+            ThreadMergeMode::PrependOlder
+        } else {
+            ThreadMergeMode::Latest
+        };
+        let merged = merge_bot_thread_with_mode(self.state.bot_threads.get(bot_id), fetched, mode);
         merge_bot_profile(&mut self.state.bots, merged.bot.clone());
         self.state.bot_threads.insert(bot_id.to_owned(), merged);
         self.state.bot_thread_error.remove(bot_id);
+
+        if before.is_none() {
+            self.refresh_older_pages_for_bot(client, bot_id, seq, covered, older_targets)
+                .await;
+        }
+        self.reconcile_passive_thread(bot_id);
         Ok(())
+    }
+
+    /// Bounded read-only refresh of already-loaded older pages containing active or targeted
+    /// proposals so accepted proposals and terminal reports on older pages (>32 turns) update
+    /// without starting work or altering `next_before`.
+    async fn refresh_older_pages_for_bot(
+        &mut self,
+        client: &Client,
+        bot_id: &str,
+        seq: u64,
+        mut covered_turn_ids: HashSet<String>,
+        targets: OlderRefreshTargets,
+    ) {
+        let targets = targets.with_uncertain_writes(&self.state.writes, bot_id);
+        let mut visited_cursors = HashSet::new();
+        let mut reads = 0usize;
+
+        while reads < MAX_OLDER_PAGE_REFRESH_READS {
+            if self.bot_thread_seq.get(bot_id).copied() != Some(seq) {
+                break;
+            }
+            let Some(plan) = self.state.bot_threads.get(bot_id).and_then(|thread| {
+                next_older_refresh_cursor(
+                    thread,
+                    &covered_turn_ids,
+                    &visited_cursors,
+                    &targets,
+                    DEFAULT_THREAD_LIMIT,
+                )
+            }) else {
+                break;
+            };
+            visited_cursors.insert(plan.before.clone());
+            reads += 1;
+
+            let Ok(older) = client
+                .bot_get(bot_id, Some(&plan.before), Some(plan.limit))
+                .await
+            else {
+                break;
+            };
+            if self.bot_thread_seq.get(bot_id).copied() != Some(seq) {
+                break;
+            }
+            covered_turn_ids.extend(turn_ids_in_thread(&older));
+            let merged = merge_bot_thread_with_mode(
+                self.state.bot_threads.get(bot_id),
+                older,
+                ThreadMergeMode::PatchOlderPage {
+                    before_turn_id: plan.before,
+                },
+            );
+            merge_bot_profile(&mut self.state.bots, merged.bot.clone());
+            self.state.bot_threads.insert(bot_id.to_owned(), merged);
+        }
     }
 
     async fn refresh_tickets_read_only(&mut self, client: &Client) -> Result<()> {
@@ -453,6 +525,776 @@ impl Backend {
             return Ok(());
         }
         self.state.tickets = fetched;
+        self.reconcile_passive_tickets();
+        Ok(())
+    }
+
+    /// Passive auto-resolution when a read observes that an uncertain write has already landed.
+    /// Never marks a write as `reconciled = true` on absence (only explicit `ReconcileWrite` may).
+    fn reconcile_passive_bots(&mut self) {
+        if let Some(WriteStatus::Uncertain { frozen, .. }) =
+            self.state.writes.get(&WriteKey::BotCreate)
+            && let FrozenWritePayload::BotCreate(req) = &frozen.payload
+            && let Some(matched) = reconcile_bot_create_match(req, &self.state.bots).cloned()
+        {
+            let call_ref = req.call_ref.clone();
+            finish_write_ok(&mut self.state.writes, &WriteKey::BotCreate);
+            self.state.selected_bot_id = Some(matched.bot_id.clone());
+            let _ = self.events.send(Event::BotCreated {
+                bot_id: matched.bot_id,
+                call_ref,
+            });
+        }
+        let update_keys: Vec<WriteKey> = self
+            .state
+            .writes
+            .keys()
+            .filter(|k| matches!(k, WriteKey::BotUpdate(_)))
+            .cloned()
+            .collect();
+        for key in update_keys {
+            if let Some(WriteStatus::Uncertain { frozen, .. }) = self.state.writes.get(&key)
+                && let FrozenWritePayload::BotUpdate(req) = &frozen.payload
+                && let Some(current) = self.state.bots.iter().find(|b| b.bot_id == req.bot_id)
+            {
+                match reconcile_bot_update_match(req, current) {
+                    BotUpdateReconcile::Applied(profile) => {
+                        let call_ref = req.call_ref.clone();
+                        finish_write_ok(&mut self.state.writes, &key);
+                        let _ = self.events.send(Event::BotUpdated {
+                            bot_id: profile.bot_id,
+                            call_ref,
+                        });
+                    }
+                    BotUpdateReconcile::Conflict(_) => {
+                        self.state.writes.insert(
+                            key,
+                            WriteStatus::Refused {
+                                message: "其他设备已更新此 Bot，请先载入最新版本后再保存。".into(),
+                            },
+                        );
+                    }
+                    BotUpdateReconcile::NotFound => {}
+                }
+            }
+        }
+    }
+
+    fn reconcile_passive_thread(&mut self, bot_id: &str) {
+        let Some(thread) = self.state.bot_threads.get(bot_id).cloned() else {
+            return;
+        };
+        let resolved_proposals = reconcile_proposal_writes(&mut self.state.writes, bot_id, &thread);
+        for proposal_id in resolved_proposals {
+            let _ = self.events.send(Event::BotProposalDecided {
+                bot_id: bot_id.to_owned(),
+                proposal_id,
+                call_ref: String::new(),
+            });
+        }
+        let send_key = WriteKey::BotSend(bot_id.to_owned());
+        if let Some(WriteStatus::Uncertain { frozen, .. }) = self.state.writes.get(&send_key)
+            && let FrozenWritePayload::BotSend(req) = &frozen.payload
+            && reconcile_bot_send_match(req, &thread)
+        {
+            let call_ref = req.call_ref.clone();
+            finish_write_ok(&mut self.state.writes, &send_key);
+            let _ = self.events.send(Event::BotMessageAccepted {
+                bot_id: bot_id.to_owned(),
+                call_ref,
+            });
+        }
+        let update_key = WriteKey::BotUpdate(bot_id.to_owned());
+        if let Some(WriteStatus::Uncertain { frozen, .. }) = self.state.writes.get(&update_key)
+            && let FrozenWritePayload::BotUpdate(req) = &frozen.payload
+        {
+            match reconcile_bot_update_match(req, &thread.bot) {
+                BotUpdateReconcile::Applied(profile) => {
+                    let call_ref = req.call_ref.clone();
+                    finish_write_ok(&mut self.state.writes, &update_key);
+                    let _ = self.events.send(Event::BotUpdated {
+                        bot_id: profile.bot_id,
+                        call_ref,
+                    });
+                }
+                BotUpdateReconcile::Conflict(_) => {
+                    self.state.writes.insert(
+                        update_key,
+                        WriteStatus::Refused {
+                            message: "其他设备已更新此 Bot，请先载入最新版本后再保存。".into(),
+                        },
+                    );
+                }
+                BotUpdateReconcile::NotFound => {}
+            }
+        }
+    }
+
+    fn reconcile_passive_tickets(&mut self) {
+        let ticket_keys: Vec<WriteKey> = self
+            .state
+            .writes
+            .keys()
+            .filter(|k| matches!(k, WriteKey::TicketCreate | WriteKey::TicketRetry(_)))
+            .cloned()
+            .collect();
+        for key in ticket_keys {
+            let matched = match self.state.writes.get(&key) {
+                Some(WriteStatus::Uncertain { frozen, .. }) => match &frozen.payload {
+                    FrozenWritePayload::TicketCreate(req) => {
+                        reconcile_ticket_match(req, &self.state.tickets).map(|t| {
+                            (
+                                t.ticket_id.clone(),
+                                req.call_ref.clone().unwrap_or_default(),
+                                None,
+                            )
+                        })
+                    }
+                    FrozenWritePayload::TicketRetry {
+                        source_ticket_id,
+                        req,
+                    } => reconcile_ticket_match(req, &self.state.tickets).map(|t| {
+                        (
+                            t.ticket_id.clone(),
+                            req.call_ref.clone().unwrap_or_default(),
+                            Some(source_ticket_id.clone()),
+                        )
+                    }),
+                    _ => None,
+                },
+                _ => None,
+            };
+            if let Some((ticket_id, call_ref, source_opt)) = matched {
+                finish_write_ok(&mut self.state.writes, &key);
+                if let Some(source_ticket_id) = source_opt {
+                    let _ = self.events.send(Event::TicketRetried {
+                        source_ticket_id,
+                        new_ticket_id: ticket_id,
+                        call_ref,
+                    });
+                } else {
+                    let _ = self.events.send(Event::TicketCreated {
+                        ticket_id,
+                        call_ref,
+                    });
+                }
+            }
+        }
+    }
+
+    async fn execute_frozen_write(&mut self, client: &Client, frozen: FrozenWrite) -> Result<()> {
+        let key = frozen.payload.write_key();
+        match &frozen.payload {
+            FrozenWritePayload::BotCreate(req) => {
+                let call_ref = req.call_ref.clone();
+                match client.bot_create(req.clone()).await {
+                    Ok(profile) => {
+                        finish_write_ok(&mut self.state.writes, &key);
+                        let bot_id = profile.bot_id.clone();
+                        self.recent_bot_writes
+                            .insert(bot_id.clone(), profile.clone());
+                        merge_bot_profile(&mut self.state.bots, profile);
+                        self.state.selected_bot_id = Some(bot_id.clone());
+                        let _ = self.events.send(Event::BotCreated {
+                            bot_id: bot_id.clone(),
+                            call_ref,
+                        });
+                        let _ = self
+                            .fetch_bot_thread_read_only(
+                                client,
+                                &bot_id,
+                                None,
+                                Some(DEFAULT_THREAD_LIMIT),
+                                OlderRefreshTargets::for_background_poll(),
+                            )
+                            .await;
+                        Ok(())
+                    }
+                    Err(err) => {
+                        let is_refused = err.downcast_ref::<Refused>().is_some();
+                        finish_write_err(
+                            &mut self.state.writes,
+                            key,
+                            frozen,
+                            is_refused,
+                            format!("{err:#}"),
+                        );
+                        Err(err)
+                    }
+                }
+            }
+            FrozenWritePayload::BotUpdate(req) => {
+                let call_ref = req.call_ref.clone();
+                match client.bot_update(req.clone()).await {
+                    Ok(profile) => {
+                        finish_write_ok(&mut self.state.writes, &key);
+                        self.recent_bot_writes
+                            .insert(profile.bot_id.clone(), profile.clone());
+                        merge_bot_profile(&mut self.state.bots, profile.clone());
+                        if let Some(thread) = self.state.bot_threads.get_mut(&profile.bot_id) {
+                            thread.bot = profile.clone();
+                        }
+                        let _ = self.events.send(Event::BotUpdated {
+                            bot_id: profile.bot_id,
+                            call_ref,
+                        });
+                        Ok(())
+                    }
+                    Err(err) => {
+                        let is_refused = err.downcast_ref::<Refused>().is_some();
+                        finish_write_err(
+                            &mut self.state.writes,
+                            key,
+                            frozen,
+                            is_refused,
+                            format!("{err:#}"),
+                        );
+                        Err(err)
+                    }
+                }
+            }
+            FrozenWritePayload::BotSend(req) => {
+                let bot_id = req.bot_id.clone();
+                let call_ref = req.call_ref.clone();
+                match client.bot_send(req.clone()).await {
+                    Ok(thread) => {
+                        finish_write_ok(&mut self.state.writes, &key);
+                        let merged = merge_bot_thread_with_mode(
+                            self.state.bot_threads.get(&bot_id),
+                            thread,
+                            ThreadMergeMode::Latest,
+                        );
+                        self.recent_bot_writes
+                            .insert(merged.bot.bot_id.clone(), merged.bot.clone());
+                        merge_bot_profile(&mut self.state.bots, merged.bot.clone());
+                        self.state.bot_threads.insert(bot_id.clone(), merged);
+                        self.state.bot_thread_error.remove(&bot_id);
+                        self.reconcile_passive_thread(&bot_id);
+                        self.poll_ticks = 0;
+                        let _ = self
+                            .events
+                            .send(Event::BotMessageAccepted { bot_id, call_ref });
+                        Ok(())
+                    }
+                    Err(err) => {
+                        let is_refused = err.downcast_ref::<Refused>().is_some();
+                        let message = format!("{err:#}");
+                        finish_write_err(
+                            &mut self.state.writes,
+                            key,
+                            frozen,
+                            is_refused,
+                            message.clone(),
+                        );
+                        let _ = self.events.send(Event::BotSendFailed {
+                            bot_id,
+                            call_ref,
+                            refused: is_refused,
+                            error: message,
+                        });
+                        Err(err)
+                    }
+                }
+            }
+            FrozenWritePayload::BotDecide(req) => {
+                let bot_id = req.bot_id.clone();
+                let proposal_id = req.proposal_id.clone();
+                let call_ref = req.call_ref.clone();
+                match client.bot_decide(req.clone()).await {
+                    Ok(thread) => {
+                        finish_write_ok(&mut self.state.writes, &key);
+                        let covered = turn_ids_in_thread(&thread);
+                        let proposal_in_latest = thread
+                            .messages
+                            .iter()
+                            .flat_map(|m| m.proposals.iter())
+                            .any(|p| p.proposal_id == proposal_id);
+                        let entry = self.bot_thread_seq.entry(bot_id.clone()).or_insert(0);
+                        *entry = entry.wrapping_add(1);
+                        let seq = *entry;
+
+                        let merged = merge_bot_thread_with_mode(
+                            self.state.bot_threads.get(&bot_id),
+                            thread,
+                            ThreadMergeMode::Latest,
+                        );
+                        merge_bot_profile(&mut self.state.bots, merged.bot.clone());
+                        self.state.bot_threads.insert(bot_id.clone(), merged);
+
+                        if !proposal_in_latest {
+                            self.refresh_older_pages_for_bot(
+                                client,
+                                &bot_id,
+                                seq,
+                                covered,
+                                OlderRefreshTargets::for_proposal(&proposal_id),
+                            )
+                            .await;
+                        }
+                        self.reconcile_passive_thread(&bot_id);
+                        self.poll_ticks = 0;
+                        let _ = self.events.send(Event::BotProposalDecided {
+                            bot_id,
+                            proposal_id,
+                            call_ref,
+                        });
+                        let _ = self.refresh_tickets_read_only(client).await;
+                        Ok(())
+                    }
+                    Err(err) => {
+                        let is_refused = err.downcast_ref::<Refused>().is_some();
+                        finish_write_err(
+                            &mut self.state.writes,
+                            key,
+                            frozen,
+                            is_refused,
+                            format!("{err:#}"),
+                        );
+                        Err(err)
+                    }
+                }
+            }
+            FrozenWritePayload::TicketCreate(req) => {
+                let call_ref = req.call_ref.clone().unwrap_or_default();
+                match client.ticket_create(req.clone()).await {
+                    Ok(detail) => {
+                        finish_write_ok(&mut self.state.writes, &key);
+                        let new_id = detail.ticket_id.clone();
+                        self.state
+                            .ticket_details
+                            .insert(new_id.clone(), detail.clone());
+                        self.state.selected_ticket = Some(detail);
+                        self.state.ticket_logs = None;
+                        let _ = self.refresh_tickets_read_only(client).await;
+                        let _ = self.events.send(Event::TicketCreated {
+                            ticket_id: new_id.clone(),
+                            call_ref,
+                        });
+                        let _ = self.events.send(Event::Notice {
+                            text: format!("已创建工单 {new_id}"),
+                            error: false,
+                        });
+                        Ok(())
+                    }
+                    Err(err) => {
+                        let is_refused = err.downcast_ref::<Refused>().is_some();
+                        finish_write_err(
+                            &mut self.state.writes,
+                            key,
+                            frozen,
+                            is_refused,
+                            format!("{err:#}"),
+                        );
+                        Err(err)
+                    }
+                }
+            }
+            FrozenWritePayload::TicketRetry {
+                source_ticket_id,
+                req,
+            } => {
+                let source_ticket_id = source_ticket_id.clone();
+                let call_ref = req.call_ref.clone().unwrap_or_default();
+                match client.ticket_create(req.clone()).await {
+                    Ok(detail) => {
+                        finish_write_ok(&mut self.state.writes, &key);
+                        let new_id = detail.ticket_id.clone();
+                        self.state
+                            .ticket_details
+                            .insert(new_id.clone(), detail.clone());
+                        self.state.selected_ticket = Some(detail);
+                        self.state.ticket_logs = None;
+                        let _ = self.refresh_tickets_read_only(client).await;
+                        let _ = self.events.send(Event::TicketRetried {
+                            source_ticket_id,
+                            new_ticket_id: new_id.clone(),
+                            call_ref,
+                        });
+                        let _ = self.events.send(Event::Notice {
+                            text: format!("已创建重试工单 {new_id}"),
+                            error: false,
+                        });
+                        Ok(())
+                    }
+                    Err(err) => {
+                        let is_refused = err.downcast_ref::<Refused>().is_some();
+                        finish_write_err(
+                            &mut self.state.writes,
+                            key,
+                            frozen,
+                            is_refused,
+                            format!("{err:#}"),
+                        );
+                        Err(err)
+                    }
+                }
+            }
+            FrozenWritePayload::TicketCancel { ticket_id, reason } => {
+                let ticket_id = ticket_id.clone();
+                match client.ticket_cancel(&ticket_id, reason.as_deref()).await {
+                    Ok(detail) => {
+                        finish_write_ok(&mut self.state.writes, &key);
+                        self.state
+                            .ticket_details
+                            .insert(detail.ticket_id.clone(), detail.clone());
+                        if self
+                            .state
+                            .selected_ticket
+                            .as_ref()
+                            .is_some_and(|t| t.ticket_id == detail.ticket_id)
+                        {
+                            self.state.selected_ticket = Some(detail);
+                        }
+                        let _ = self.refresh_tickets_read_only(client).await;
+                        if let Some(bot_id) = self.state.selected_bot_id.clone() {
+                            let _ = self
+                                .fetch_bot_thread_read_only(
+                                    client,
+                                    &bot_id,
+                                    None,
+                                    Some(DEFAULT_THREAD_LIMIT),
+                                    OlderRefreshTargets::for_ticket(&ticket_id),
+                                )
+                                .await;
+                        }
+                        Ok(())
+                    }
+                    Err(err) => {
+                        let is_refused = err.downcast_ref::<Refused>().is_some();
+                        finish_write_err(
+                            &mut self.state.writes,
+                            key,
+                            frozen,
+                            is_refused,
+                            format!("{err:#}"),
+                        );
+                        Err(err)
+                    }
+                }
+            }
+        }
+    }
+
+    /// Explicit read-only receipt/target/ref query before permitting any manual retry.
+    async fn reconcile_write(&mut self, key: WriteKey) -> Result<()> {
+        let client = self.ensure_client().await?;
+        if !self.state.writes.contains_key(&key) {
+            return Ok(());
+        }
+        let frozen = begin_reconcile(&mut self.state.writes, &key, self.state.network_generation)
+            .map_err(anyhow::Error::msg)?;
+        self.publish();
+
+        let connected_node = self.state.connected_node_id.clone();
+        match &frozen.payload {
+            FrozenWritePayload::BotCreate(req) => {
+                if let Err(err) = self.refresh_bots_read_only(&client).await {
+                    finish_reconcile_failed(&mut self.state.writes, &key, format!("{err:#}"));
+                    return Ok(());
+                }
+                if !self.state.writes.contains_key(&key) {
+                    let _ = self.events.send(Event::Notice {
+                        text: "已核对确认：Bot 已成功创建。".into(),
+                        error: false,
+                    });
+                    return Ok(());
+                }
+                if let Some(matched) = reconcile_bot_create_match(req, &self.state.bots).cloned() {
+                    finish_write_ok(&mut self.state.writes, &key);
+                    self.state.selected_bot_id = Some(matched.bot_id.clone());
+                    let _ = self.events.send(Event::BotCreated {
+                        bot_id: matched.bot_id,
+                        call_ref: req.call_ref.clone(),
+                    });
+                    let _ = self.events.send(Event::Notice {
+                        text: "已核对确认：Bot 已成功创建。".into(),
+                        error: false,
+                    });
+                } else {
+                    finish_reconcile_not_found(
+                        &mut self.state.writes,
+                        &key,
+                        connected_node.as_deref(),
+                        None,
+                    );
+                }
+            }
+            FrozenWritePayload::BotUpdate(req) => {
+                if let Err(err) = self
+                    .fetch_bot_thread_read_only(
+                        &client,
+                        &req.bot_id,
+                        None,
+                        Some(DEFAULT_THREAD_LIMIT),
+                        OlderRefreshTargets::for_background_poll(),
+                    )
+                    .await
+                {
+                    finish_reconcile_failed(&mut self.state.writes, &key, format!("{err:#}"));
+                    return Ok(());
+                }
+                if !self.state.writes.contains_key(&key) {
+                    let _ = self.events.send(Event::Notice {
+                        text: "已核对确认：Bot 设置已保存。".into(),
+                        error: false,
+                    });
+                    return Ok(());
+                }
+                if matches!(
+                    self.state.writes.get(&key),
+                    Some(WriteStatus::Refused { .. })
+                ) {
+                    return Ok(());
+                }
+                let current = self
+                    .state
+                    .bot_threads
+                    .get(&req.bot_id)
+                    .map(|t| &t.bot)
+                    .or_else(|| self.state.bots.iter().find(|b| b.bot_id == req.bot_id));
+                match current.map(|profile| reconcile_bot_update_match(req, profile)) {
+                    Some(BotUpdateReconcile::Applied(profile)) => {
+                        finish_write_ok(&mut self.state.writes, &key);
+                        let _ = self.events.send(Event::BotUpdated {
+                            bot_id: profile.bot_id,
+                            call_ref: req.call_ref.clone(),
+                        });
+                        let _ = self.events.send(Event::Notice {
+                            text: "已核对确认：Bot 设置已保存。".into(),
+                            error: false,
+                        });
+                    }
+                    Some(BotUpdateReconcile::Conflict(_)) => {
+                        self.state.writes.insert(
+                            key,
+                            WriteStatus::Refused {
+                                message: "其他设备已更新此 Bot，请先载入最新版本后再保存。".into(),
+                            },
+                        );
+                    }
+                    Some(BotUpdateReconcile::NotFound) => {
+                        finish_reconcile_not_found(
+                            &mut self.state.writes,
+                            &key,
+                            connected_node.as_deref(),
+                            None,
+                        );
+                    }
+                    None => {
+                        finish_reconcile_failed(
+                            &mut self.state.writes,
+                            &key,
+                            "未查到该 Bot 的当前资料，请稍后再试。".into(),
+                        );
+                    }
+                }
+            }
+            FrozenWritePayload::BotSend(req) => {
+                if let Err(err) = self
+                    .fetch_bot_thread_read_only(
+                        &client,
+                        &req.bot_id,
+                        None,
+                        Some(DEFAULT_THREAD_LIMIT),
+                        OlderRefreshTargets::for_background_poll(),
+                    )
+                    .await
+                {
+                    finish_reconcile_failed(&mut self.state.writes, &key, format!("{err:#}"));
+                    return Ok(());
+                }
+                if !self.state.writes.contains_key(&key) {
+                    let _ = self.events.send(Event::Notice {
+                        text: "已核对确认：消息已送达。".into(),
+                        error: false,
+                    });
+                    return Ok(());
+                }
+                let found = self
+                    .state
+                    .bot_threads
+                    .get(&req.bot_id)
+                    .is_some_and(|t| reconcile_bot_send_match(req, t));
+                if found {
+                    finish_write_ok(&mut self.state.writes, &key);
+                    let _ = self.events.send(Event::BotMessageAccepted {
+                        bot_id: req.bot_id.clone(),
+                        call_ref: req.call_ref.clone(),
+                    });
+                    let _ = self.events.send(Event::Notice {
+                        text: "已核对确认：消息已送达。".into(),
+                        error: false,
+                    });
+                } else {
+                    finish_reconcile_not_found(
+                        &mut self.state.writes,
+                        &key,
+                        connected_node.as_deref(),
+                        None,
+                    );
+                }
+            }
+            FrozenWritePayload::BotDecide(req) => {
+                if let Err(err) = self
+                    .fetch_bot_thread_read_only(
+                        &client,
+                        &req.bot_id,
+                        None,
+                        Some(DEFAULT_THREAD_LIMIT),
+                        OlderRefreshTargets::for_proposal(&req.proposal_id),
+                    )
+                    .await
+                {
+                    finish_reconcile_failed(&mut self.state.writes, &key, format!("{err:#}"));
+                    return Ok(());
+                }
+                if !self.state.writes.contains_key(&key) {
+                    let _ = self.refresh_tickets_read_only(&client).await;
+                    let _ = self.events.send(Event::Notice {
+                        text: "已核对确认：工单提案操作已生效。".into(),
+                        error: false,
+                    });
+                    return Ok(());
+                }
+                let result = self
+                    .state
+                    .bot_threads
+                    .get(&req.bot_id)
+                    .map(|t| reconcile_bot_decide_match(req, t))
+                    .unwrap_or(BotDecideReconcile::ProposalMissing);
+                match result {
+                    BotDecideReconcile::Applied => {
+                        finish_write_ok(&mut self.state.writes, &key);
+                        let _ = self.events.send(Event::BotProposalDecided {
+                            bot_id: req.bot_id.clone(),
+                            proposal_id: req.proposal_id.clone(),
+                            call_ref: req.call_ref.clone(),
+                        });
+                        let _ = self.refresh_tickets_read_only(&client).await;
+                        let _ = self.events.send(Event::Notice {
+                            text: "已核对确认：工单提案操作已生效。".into(),
+                            error: false,
+                        });
+                    }
+                    BotDecideReconcile::StillDispatching => {
+                        finish_reconcile_not_found(
+                            &mut self.state.writes,
+                            &key,
+                            connected_node.as_deref(),
+                            Some(
+                                "提案已记录决定，但工单仍在等待目标节点确认；可在原受理节点使用原参数重试检查并继续派发。"
+                                    .into(),
+                            ),
+                        );
+                    }
+                    BotDecideReconcile::PendingOnNode => {
+                        finish_reconcile_not_found(
+                            &mut self.state.writes,
+                            &key,
+                            connected_node.as_deref(),
+                            None,
+                        );
+                    }
+                    BotDecideReconcile::ProposalMissing => {
+                        finish_reconcile_failed(
+                            &mut self.state.writes,
+                            &key,
+                            "未在已加载的对话页中定位到该提案，无法确认状态。".into(),
+                        );
+                    }
+                }
+            }
+            FrozenWritePayload::TicketCreate(req) | FrozenWritePayload::TicketRetry { req, .. } => {
+                let (Some(target), Some(reference)) = (&req.target_node, &req.call_ref) else {
+                    finish_reconcile_failed(
+                        &mut self.state.writes,
+                        &key,
+                        "缺少原执行设备或请求编号。".into(),
+                    );
+                    return Ok(());
+                };
+                match client.ticket_receipt(target, reference).await {
+                    Ok(Some(ticket)) => {
+                        finish_write_ok(&mut self.state.writes, &key);
+                        if let Ok(detail) = client.ticket_get(&ticket.ticket_id).await {
+                            self.state
+                                .ticket_details
+                                .insert(detail.ticket_id.clone(), detail.clone());
+                            self.state.selected_ticket = Some(detail);
+                        }
+                        let event = if let FrozenWritePayload::TicketRetry {
+                            source_ticket_id,
+                            ..
+                        } = &frozen.payload
+                        {
+                            Event::TicketRetried {
+                                source_ticket_id: source_ticket_id.clone(),
+                                new_ticket_id: ticket.ticket_id.clone(),
+                                call_ref: reference.clone(),
+                            }
+                        } else {
+                            Event::TicketCreated {
+                                ticket_id: ticket.ticket_id.clone(),
+                                call_ref: reference.clone(),
+                            }
+                        };
+                        let _ = self.events.send(event);
+                        let _ = self.events.send(Event::Notice {
+                            text: format!("工单 {} 已创建。", ticket.ticket_id),
+                            error: false,
+                        });
+                        let _ = self.refresh_tickets_read_only(&client).await;
+                    }
+                    Ok(None) => {
+                        finish_reconcile_not_found(
+                            &mut self.state.writes,
+                            &key,
+                            connected_node.as_deref(),
+                            None,
+                        );
+                    }
+                    Err(err) => {
+                        finish_reconcile_failed(&mut self.state.writes, &key, format!("{err:#}"));
+                    }
+                }
+            }
+            FrozenWritePayload::TicketCancel { ticket_id, .. } => {
+                match client.ticket_get(ticket_id).await {
+                    Ok(detail) => {
+                        let terminal = detail.state.is_terminal();
+                        self.state
+                            .ticket_details
+                            .insert(detail.ticket_id.clone(), detail.clone());
+                        if self
+                            .state
+                            .selected_ticket
+                            .as_ref()
+                            .is_some_and(|t| t.ticket_id == detail.ticket_id)
+                        {
+                            self.state.selected_ticket = Some(detail);
+                        }
+                        if terminal {
+                            finish_write_ok(&mut self.state.writes, &key);
+                            let _ = self.refresh_tickets_read_only(&client).await;
+                            let _ = self.events.send(Event::Notice {
+                                text: "已核对确认：工单已结束或取消。".into(),
+                                error: false,
+                            });
+                        } else {
+                            finish_reconcile_not_found(
+                                &mut self.state.writes,
+                                &key,
+                                connected_node.as_deref(),
+                                None,
+                            );
+                        }
+                    }
+                    Err(err) => {
+                        finish_reconcile_failed(&mut self.state.writes, &key, format!("{err:#}"));
+                    }
+                }
+            }
+        }
         Ok(())
     }
 
@@ -476,6 +1318,7 @@ impl Backend {
                                 &bot_id,
                                 None,
                                 Some(DEFAULT_THREAD_LIMIT),
+                                OlderRefreshTargets::for_explicit_refresh(),
                             )
                             .await
                     {
@@ -518,6 +1361,7 @@ impl Backend {
                             &bot_id,
                             None,
                             Some(DEFAULT_THREAD_LIMIT),
+                            OlderRefreshTargets::for_explicit_refresh(),
                         )
                         .await;
                 }
@@ -534,7 +1378,13 @@ impl Backend {
                     }
                 };
                 let res = self
-                    .fetch_bot_thread_read_only(&client, &bot_id, None, Some(DEFAULT_THREAD_LIMIT))
+                    .fetch_bot_thread_read_only(
+                        &client,
+                        &bot_id,
+                        None,
+                        Some(DEFAULT_THREAD_LIMIT),
+                        OlderRefreshTargets::for_explicit_refresh(),
+                    )
                     .await;
                 self.state.bot_thread_loading.remove(&bot_id);
                 if let Err(err) = res {
@@ -564,6 +1414,7 @@ impl Backend {
                         &bot_id,
                         before.as_deref(),
                         limit.or(Some(DEFAULT_THREAD_LIMIT)),
+                        OlderRefreshTargets::for_explicit_refresh(),
                     )
                     .await;
                 self.state.bot_thread_loading.remove(&bot_id);
@@ -574,232 +1425,49 @@ impl Backend {
                     return Err(err);
                 }
             }
-            Command::CreateBot {
-                mut req,
-                is_manual_retry,
+            Command::SubmitWrite {
+                payload,
+                network_generation,
             } => {
-                let key = WriteKey::BotCreate;
-                let call_ref = match begin_write(
+                let client = self.ensure_client().await?;
+                ensure!(
+                    self.state.network_generation == network_generation,
+                    "个人网络已切换，已取消旧网络的写入请求。"
+                );
+                let accepting_node_id = self
+                    .state
+                    .connected_node_id
+                    .clone()
+                    .context("缺少当前连接节点 ID，无法提交写入。")?;
+                let frozen = begin_new_write(
                     &mut self.state.writes,
-                    key.clone(),
-                    req.call_ref.clone(),
-                    is_manual_retry,
-                ) {
-                    Ok(r) => r,
-                    Err(msg) => anyhow::bail!(msg),
-                };
-                req.call_ref = call_ref.clone();
+                    payload,
+                    accepting_node_id,
+                    self.state.network_generation,
+                )
+                .map_err(anyhow::Error::msg)?;
                 self.publish();
-                let result = async {
-                    let client = self.ensure_client().await?;
-                    client.bot_create(req).await
-                }
-                .await;
-                match result {
-                    Ok(profile) => {
-                        finish_write_ok(&mut self.state.writes, &key);
-                        let bot_id = profile.bot_id.clone();
-                        self.recent_bot_writes
-                            .insert(bot_id.clone(), profile.clone());
-                        merge_bot_profile(&mut self.state.bots, profile);
-                        self.state.selected_bot_id = Some(bot_id.clone());
-                        let _ = self.events.send(Event::BotCreated {
-                            bot_id: bot_id.clone(),
-                            call_ref,
-                        });
-                        if let Some(client) = self.client.clone() {
-                            let _ = self
-                                .fetch_bot_thread_read_only(
-                                    &client,
-                                    &bot_id,
-                                    None,
-                                    Some(DEFAULT_THREAD_LIMIT),
-                                )
-                                .await;
-                        }
-                    }
-                    Err(err) => {
-                        let is_refused = err.downcast_ref::<Refused>().is_some();
-                        let message = format!("{err:#}");
-                        finish_write_err(
-                            &mut self.state.writes,
-                            key,
-                            call_ref,
-                            is_refused,
-                            message,
-                        );
-                        return Err(err);
-                    }
-                }
+                self.execute_frozen_write(&client, frozen).await?;
             }
-            Command::UpdateBot {
-                mut req,
-                is_manual_retry,
-            } => {
-                let bot_id = req.bot_id.clone();
-                let key = WriteKey::BotUpdate(bot_id.clone());
-                let call_ref = match begin_write(
+            Command::ReconcileWrite(key) => {
+                self.reconcile_write(key).await?;
+            }
+            Command::RetryWrite(key) => {
+                let client = self.ensure_client().await?;
+                let frozen = begin_manual_retry(
                     &mut self.state.writes,
-                    key.clone(),
-                    req.call_ref.clone(),
-                    is_manual_retry,
-                ) {
-                    Ok(r) => r,
-                    Err(msg) => anyhow::bail!(msg),
-                };
-                req.call_ref = call_ref.clone();
+                    &key,
+                    self.state.connected_node_id.as_deref(),
+                    self.state.network_generation,
+                )
+                .map_err(anyhow::Error::msg)?;
                 self.publish();
-                let result = async {
-                    let client = self.ensure_client().await?;
-                    client.bot_update(req).await
-                }
-                .await;
-                match result {
-                    Ok(profile) => {
-                        finish_write_ok(&mut self.state.writes, &key);
-                        self.recent_bot_writes
-                            .insert(profile.bot_id.clone(), profile.clone());
-                        merge_bot_profile(&mut self.state.bots, profile.clone());
-                        if let Some(thread) = self.state.bot_threads.get_mut(&profile.bot_id) {
-                            thread.bot = profile.clone();
-                        }
-                        let _ = self.events.send(Event::BotUpdated {
-                            bot_id: profile.bot_id,
-                            call_ref,
-                        });
-                    }
-                    Err(err) => {
-                        let is_refused = err.downcast_ref::<Refused>().is_some();
-                        let message = format!("{err:#}");
-                        finish_write_err(
-                            &mut self.state.writes,
-                            key,
-                            call_ref,
-                            is_refused,
-                            message,
-                        );
-                        return Err(err);
-                    }
-                }
+                self.execute_frozen_write(&client, frozen).await?;
             }
-            Command::SendBotMessage {
-                mut req,
-                is_manual_retry,
-            } => {
-                let bot_id = req.bot_id.clone();
-                let key = WriteKey::BotSend(bot_id.clone());
-                let call_ref = match begin_write(
-                    &mut self.state.writes,
-                    key.clone(),
-                    req.call_ref.clone(),
-                    is_manual_retry,
-                ) {
-                    Ok(r) => r,
-                    Err(msg) => anyhow::bail!(msg),
-                };
-                req.call_ref = call_ref.clone();
-                self.publish();
-                let result = async {
-                    let client = self.ensure_client().await?;
-                    client.bot_send(req).await
-                }
-                .await;
-                match result {
-                    Ok(thread) => {
-                        finish_write_ok(&mut self.state.writes, &key);
-                        let merged =
-                            merge_bot_thread(self.state.bot_threads.get(&bot_id), thread, false);
-                        reconcile_proposal_writes(&mut self.state.writes, &bot_id, &merged);
-                        self.recent_bot_writes
-                            .insert(merged.bot.bot_id.clone(), merged.bot.clone());
-                        merge_bot_profile(&mut self.state.bots, merged.bot.clone());
-                        self.state.bot_threads.insert(bot_id.clone(), merged);
-                        self.state.bot_thread_error.remove(&bot_id);
-                        self.poll_ticks = 0;
-                        let _ = self
-                            .events
-                            .send(Event::BotMessageAccepted { bot_id, call_ref });
-                    }
-                    Err(err) => {
-                        let is_refused = err.downcast_ref::<Refused>().is_some();
-                        let message = format!("{err:#}");
-                        finish_write_err(
-                            &mut self.state.writes,
-                            key,
-                            call_ref.clone(),
-                            is_refused,
-                            message.clone(),
-                        );
-                        let _ = self.events.send(Event::BotSendFailed {
-                            bot_id,
-                            call_ref,
-                            refused: is_refused,
-                            error: message,
-                        });
-                        return Err(err);
-                    }
-                }
-            }
-            Command::DecideBotProposal {
-                mut req,
-                is_manual_retry,
-            } => {
-                let bot_id = req.bot_id.clone();
-                let proposal_id = req.proposal_id.clone();
-                let key = WriteKey::BotDecide {
-                    bot_id: bot_id.clone(),
-                    proposal_id: proposal_id.clone(),
-                };
-                let call_ref = match begin_write(
-                    &mut self.state.writes,
-                    key.clone(),
-                    req.call_ref.clone(),
-                    is_manual_retry,
-                ) {
-                    Ok(r) => r,
-                    Err(msg) => anyhow::bail!(msg),
-                };
-                req.call_ref = call_ref.clone();
-                self.publish();
-                let result = async {
-                    let client = self.ensure_client().await?;
-                    client.bot_decide(req).await
-                }
-                .await;
-                match result {
-                    Ok(thread) => {
-                        finish_write_ok(&mut self.state.writes, &key);
-                        let merged =
-                            merge_bot_thread(self.state.bot_threads.get(&bot_id), thread, false);
-                        reconcile_proposal_writes(&mut self.state.writes, &bot_id, &merged);
-                        merge_bot_profile(&mut self.state.bots, merged.bot.clone());
-                        self.state.bot_threads.insert(bot_id.clone(), merged);
-                        self.poll_ticks = 0;
-                        let _ = self.events.send(Event::BotProposalDecided {
-                            bot_id,
-                            proposal_id,
-                            call_ref,
-                        });
-                        if let Some(client) = self.client.clone() {
-                            let _ = self.refresh_tickets_read_only(&client).await;
-                        }
-                    }
-                    Err(err) => {
-                        let is_refused = err.downcast_ref::<Refused>().is_some();
-                        let message = format!("{err:#}");
-                        finish_write_err(
-                            &mut self.state.writes,
-                            key,
-                            call_ref,
-                            is_refused,
-                            message,
-                        );
-                        return Err(err);
-                    }
-                }
-            }
-            Command::ClearWriteState(key) => {
-                self.state.writes.remove(&key);
+            Command::DiscardWrite(key) => {
+                discard_write_if_allowed(&mut self.state.writes, &key)
+                    .map_err(anyhow::Error::msg)?;
+                let _ = self.events.send(Event::WriteDiscarded(key));
             }
             Command::SetTicketFilter(filter) => {
                 self.state.ticket_filter = filter;
@@ -816,142 +1484,6 @@ impl Backend {
                 self.state.selected_ticket = Some(detail);
                 self.state.ticket_logs = None;
                 let _ = self.events.send(Event::TicketDetailLoaded { ticket_id });
-            }
-            Command::CreateTicket {
-                mut req,
-                retry_source_ticket_id,
-                is_manual_retry,
-            } => {
-                let key = retry_source_ticket_id
-                    .clone()
-                    .map(WriteKey::TicketRetry)
-                    .unwrap_or(WriteKey::TicketCreate);
-                let initial_ref = req
-                    .call_ref
-                    .clone()
-                    .filter(|r| !r.trim().is_empty())
-                    .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
-                let call_ref = match begin_write(
-                    &mut self.state.writes,
-                    key.clone(),
-                    initial_ref,
-                    is_manual_retry,
-                ) {
-                    Ok(r) => r,
-                    Err(msg) => anyhow::bail!(msg),
-                };
-                req.call_ref = Some(call_ref.clone());
-                self.publish();
-                let result = async {
-                    let client = self.ensure_client().await?;
-                    client.ticket_create(req).await
-                }
-                .await;
-                match result {
-                    Ok(detail) => {
-                        finish_write_ok(&mut self.state.writes, &key);
-                        let new_id = detail.ticket_id.clone();
-                        self.state
-                            .ticket_details
-                            .insert(new_id.clone(), detail.clone());
-                        self.state.selected_ticket = Some(detail);
-                        self.state.ticket_logs = None;
-                        if let Some(client) = self.client.clone() {
-                            let _ = self.refresh_tickets_read_only(&client).await;
-                        }
-                        if let Some(source_ticket_id) = retry_source_ticket_id {
-                            let _ = self.events.send(Event::TicketRetried {
-                                source_ticket_id,
-                                new_ticket_id: new_id.clone(),
-                                call_ref,
-                            });
-                            let _ = self.events.send(Event::Notice {
-                                text: format!("已创建重试工单 {new_id}"),
-                                error: false,
-                            });
-                        } else {
-                            let _ = self.events.send(Event::TicketCreated {
-                                ticket_id: new_id.clone(),
-                                call_ref,
-                            });
-                            let _ = self.events.send(Event::Notice {
-                                text: format!("已创建工单 {new_id}"),
-                                error: false,
-                            });
-                        }
-                    }
-                    Err(err) => {
-                        let is_refused = err.downcast_ref::<Refused>().is_some();
-                        let message = format!("{err:#}");
-                        finish_write_err(
-                            &mut self.state.writes,
-                            key,
-                            call_ref,
-                            is_refused,
-                            message,
-                        );
-                        return Err(err);
-                    }
-                }
-            }
-            Command::CancelTicket { ticket_id, reason } => {
-                let key = WriteKey::TicketCancel(ticket_id.clone());
-                let call_ref = match begin_write(
-                    &mut self.state.writes,
-                    key.clone(),
-                    uuid::Uuid::new_v4().to_string(),
-                    false,
-                ) {
-                    Ok(r) => r,
-                    Err(msg) => anyhow::bail!(msg),
-                };
-                self.publish();
-                let result = async {
-                    let client = self.ensure_client().await?;
-                    client.ticket_cancel(&ticket_id, reason.as_deref()).await
-                }
-                .await;
-                match result {
-                    Ok(detail) => {
-                        finish_write_ok(&mut self.state.writes, &key);
-                        self.state
-                            .ticket_details
-                            .insert(detail.ticket_id.clone(), detail.clone());
-                        if self
-                            .state
-                            .selected_ticket
-                            .as_ref()
-                            .is_some_and(|t| t.ticket_id == detail.ticket_id)
-                        {
-                            self.state.selected_ticket = Some(detail);
-                        }
-                        if let Some(client) = self.client.clone() {
-                            let _ = self.refresh_tickets_read_only(&client).await;
-                            if let Some(bot_id) = self.state.selected_bot_id.clone() {
-                                let _ = self
-                                    .fetch_bot_thread_read_only(
-                                        &client,
-                                        &bot_id,
-                                        None,
-                                        Some(DEFAULT_THREAD_LIMIT),
-                                    )
-                                    .await;
-                            }
-                        }
-                    }
-                    Err(err) => {
-                        let is_refused = err.downcast_ref::<Refused>().is_some();
-                        let message = format!("{err:#}");
-                        finish_write_err(
-                            &mut self.state.writes,
-                            key,
-                            call_ref,
-                            is_refused,
-                            message,
-                        );
-                        return Err(err);
-                    }
-                }
             }
             Command::LoadTicketLogs { ticket_id, tail } => {
                 self.state.ticket_logs_loading = true;

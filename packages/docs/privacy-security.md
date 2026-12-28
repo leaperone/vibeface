@@ -53,6 +53,8 @@ Bot 设置、长期记忆、对话、草稿、工单内容和结果会同步给�
 
 根目录检查只限制工单的起始目录。执行工单时，Codex 使用 `--dangerously-bypass-approvals-and-sandbox`，Claude Code 和 Antigravity 使用 `--dangerously-skip-permissions`。Agent 能以运行进程的系统用户权限执行命令、读写文件和访问网络。需要隔离时，请使用受限系统用户或独立环境。
 
+当前工单执行器不会创建 Git worktree。显式要求 `isolation=worktree` 的新请求会被拒绝，防止误在原目录运行。需要独立副本时，先在执行设备准备相应目录，再将它设为工单的工作目录。
+
 普通成员也能操作共享 Bot 和工单。设置根目录、开关代理和探测代理需要节点管理权限。邀请设备时请核对身份，只对确实需要管理成员的客户端授权。见[首次配置与加入设备](onboarding.md)和[Bot 对话与工单执行](bot-and-execution.md)。
 
 ## 撤销与恢复

@@ -33,12 +33,12 @@
 | `roots` | 本机 Agent 和工作可选择的绝对项目目录 |
 | `network` | iroh 传输、relay 和全网设置，见下表 |
 | `forwarding` | 浏览器转发：`any` 默认 `false`，只转发给本网络的 Node，`true` 时转发给任何设备（`--forward-any`）；`sessions` 是同时转发的会话数，默认 256（`--forward-sessions`）；`queue` 是排队数，默认 0（`--forward-queue`），两者之和不超过 256；`rate` 是每个会话双向合计每秒的字节数，省略时不限（`--forward-rate`）；`per_ip` 是同一浏览器地址（IPv6 按 /56 计）在 `listen` 上同时保持的 `/api/client` 连接数，含目标为本 Node 的会话，省略时不限（`--forward-per-ip`）；`trusted_proxies` 是自建反代的地址，只有来自它们的连接才按单个 `X-Real-IP` 认定浏览器地址（`--trusted-proxy`），浏览器直连的 Node（如官方公共节点）不设 |
-| `manager` | Bot 配置，`provider` 是运行 Bot 的产品（`codex`、`cursor`、`claude`、`pi` 或 `opencode`），关闭时为 `null` |
-| `providers.execution` | 执行派发工作的产品列表，默认为空，只能列 `supports` 含 `execution` 的产品（`codex`、`cursor`、`claude`、`pi` 或 `opencode`）；为空时不提供派发执行能力。`providers.execution_models` 按 Provider 保存执行任务默认模型，空值跟随 Provider 默认；它与 Bot 的 `manager.model` 分开。`providers.opencode_endpoint` 是 opencode 自定义模型服务 `{protocol, base_url, models}`，未设置时省略；Token 在私有变量 `OPENCODE_ENDPOINT_API_KEY`。`providers.pi_endpoint` 是 Node 内置 Pi Bot 使用的兼容模型服务，Token 在私有变量 `PI_ENDPOINT_API_KEY`，不会进入共享记录。 |
-| `providers.codex_app_server` | 模式和 socket 字段见 [Codex App Server 配置](#codex-app-server-配置) |
-| `bins` | 各产品的程序，键为产品名 `codex`、`cursor`、`claude`、`pi` 或 `opencode`；没写的用同名程序，Cursor 为官方 `agent` CLI。后台运行时用绝对路径 |
-| `timeout_secs` | 单次 SDK 调用超时，默认 600 秒 |
-| `daily_decision_limit` | 本 Node 每个网络的 UTC 每日非本人触发的管理调用次数，默认 20；本人主动聊天不受此额度限制；协调 Agent 的分诊唤醒按同一上限另行计数 |
+| `manager` | 本机管理配置。共享 Bot 使用各自的资料选择回复代理，执行时使用指定电脑的 `providers.execution`。 |
+| `providers.execution` | 已启用代理的列表，默认空。共享 Bot 和工单使用 `codex`、`claude` 或 `antigravity`。`providers.execution_models` 为各代理设置本机默认模型。 |
+| `providers.codex_app_server` | 本机 App Server 连接设置，见 [Codex App Server 配置](#codex-app-server-配置)。 |
+| `bins` | 本机各代理的可执行程序路径。后台服务建议使用绝对路径。 |
+| `timeout_secs` | 调用超时设置，默认 600 秒。 |
+| `daily_decision_limit` | 本机管理决策额度设置，默认 20。 |
 
 `network` 的字段：
 
@@ -58,54 +58,9 @@
 
 iroh 默认开启路由器端口映射；配置了 `network.bind` 时关闭，不发布未配置的路由器地址。`relay_url`、`relay_operator_token`、`relay_open`、`relay_rate`、`relay_max_clients`、`relay_max_clients_per_ip` 和 `relay_blocked` 要求 `relay_listen`；`relay_open` 要求 `relay_rate` 和 `relay_max_clients`，且不能有 `relay_operator_token`；relay 监听通配地址时必须给 `relay_url`。`network.mesh.bootstrap` 最多 16 个，同一设备只列一次；给了 `--bootstrap` 或换了 `--mesh-network` 时不再带官方 bootstrap 节点。
 
-启用管理 Agent 时，`manager` 对象包含以下全部字段。Cursor 模式要求非空 `model`，Codex 模式可用空字符串选择其默认模型。
-
-```json
-{
-	"provider": "cursor",
-	"workspace": "/absolute/manager-workspace",
-	"model": "auto",
-	"reasoning_effort": null,
-	"backup": { "automatic": false, "candidates": [] }
-}
-```
-
-`reasoning_effort` 为可选推理档位。`backup` 保存本机备用策略，默认关闭。候选项为 `{provider, model, reasoning_effort}`，最多 5 个不同的 Provider 与模型组合，自动策略只允许原回合已确认未执行时尝试一次。
-
-`provider` 可为 `codex`、`cursor`、`claude`、`pi` 或 `opencode`。Codex Bot 回合在 Codex App Server 上运行（`turn/start`，`clientUserMessageId` 为 attempt ID）。`manager_capabilities` 声明本机适配器能力，包含流式进度、取消请求、本机原生会话延续和 steer；Codex、Claude Code、pi 与 opencode 支持活动补充，分别使用原生 steer 或持续输入；当前 Cursor ACP 适配器未提供原生 steer，活动补充明确拒绝。接纳与回合归属分别记录，不代表模型已读。`cancel_confirmation=true` 表示取消可被确认，Codex 以 App Server 回合结束为证据，Cursor 必须收到 Provider 终态；本地进程组退出不等于 Provider 确认取消，结果仍须按待核对路径结算。配置存在、进程可达和真实模型可用是不同状态。
-
-Cursor 每轮启动官方 CLI ACP 进程，按个人网络、Bot 会话、任务或设备协调会话隔离 owner 和私有存储。同一个 owner 串行运行，不同 Bot 可同时运行。`CURSOR_CONFIG_DIR` 保存私有 ACP 会话，`CURSOR_DATA_DIR` 保存私有项目数据，真实 HOME 留给 CLI 已有登录。Node 仅新建或加载自己记录归属的会话，忽略加载阶段回放，不扫描或导入个人历史。CLI 仍可能加载用户或项目 MCP、规则与 hooks，这两个私有目录不表示全部个人配置隔离。Bot 和执行回合带 `--approve-mcps`，这些 MCP 会被自动批准；读取模型目录的探测不带放行参数。退出时停止全部受管进程组。
-
-Cursor 执行器先保存 Node 自己的 session 归属和 prompt receipt，再发送提示；终态先写本机 journal，再报告完成。receipt 是 Node 的读回定位，不是 Cursor 原生 Run ID。ACP 没有持久运行查询或幂等 prompt 契约，断流、重启或缺少终态时保持 Unknown，只读回已有 journal，不重发 prompt，也不以历史内容猜测完成。取消只有原 prompt 返回 cancelled 才确认，进程退出不作为取消证据。Bot 的 `run_reconcile=false` 能力声明不变。
-
-pi 的实际会话保存在 `<data-dir>/providers/pi/sessions`，真实启动同时固定 Node-owned 的 `PI_CODING_AGENT_DIR`、`--session-dir` 与 `PI_CODING_AGENT_SESSION_DIR`。Bot 回合完成后，Node 在当前进程仍健康时保留该 Pi RPC 进程，下一回合复用同一长会话；配置、工作目录、模型、环境或 Bot 指令变化时放弃复用并重新启动。Node 重启会清理遗留的常驻进程和临时工具令牌文件，未确认的回合仍按 session 文件对账。配置了 `providers.pi_endpoint` 后，Node 在该私有目录生成 `models.json`，默认新 Bot 使用第一个 `vibeface/<model>` 模型；修改模型列表时当前内置模型会回落到第一个仍可用的模型，删除端点时回到 Pi 自身默认模型。API Key 只写入 Node 私有 Provider 环境，不回显、不进入共享记录。Bot 工具令牌在常驻进程中通过 Node 私有的 `VIBEFACE_TOOL_TOKEN_FILE` 动态读取，普通终端不会继承。没有内置端点时，Pi 仍可作为电脑上的本机 Agent 使用原有登录配置。OpenCode 的数据、配置、状态和缓存分别使用 `<data-dir>/providers/opencode/{data,config,state,cache}`，`OPENCODE_DB` 固定为该 data 根中的 `opencode/opencode.db`。Node 强制私有 `OPENCODE_CONFIG_DIR`，忽略外部 `OPENCODE_CONFIG`、额外 CLI 配置和项目配置覆盖，Shell 工具继承相同私有根。
-
-Opencode Bot 和执行器使用 2.2.0 的 `/api` 接口。每轮发送提示前，Node 用 `PUT /api/session/<id>/environment` 整体替换该 session 的工具进程环境，只含三部分：平台基础变量（`PATH`、`HOME`、临时目录、locale、时区和 Windows 系统变量）、Node 私有的 opencode 目录变量（XDG 目录、`OPENCODE_DB`、`OPENCODE_CONFIG_DIR` 等）和本轮的 Node 工具凭证；Node 自己的其余环境和 Provider 密钥不进入会话。Node 不通过插件修改 Shell 环境；设置失败则不发送提示。读取消息和待处理 inbox 后才判断发送结果，不重发结果未知的请求。取消会删除本轮仍在 inbox 中的输入；只有没有待处理输入时才结清待核对，新的回合也不能唤醒残留队列。外部 CLI 会话的 hook 插件不在此适配范围内。
-
 ### Codex App Server 配置
 
-Node 在启用 Codex Bot 或任务执行时使用 App Server。`providers.codex_app_server` 对象包含 `mode` 和可选的 `socket`。省略对象时默认为 `spawn`。提供对象时必须填写 `mode`。填写 `socket` 时须使用绝对路径。`vibeface init --codex-socket` 同时写入 `system` 模式和该路径。经 `propose_provider_config` 批准的 `app_server_socket` 只更新路径。
-
-| `mode` | Bot 与新工作使用的 App Server | `socket` |
-| --- | --- | --- |
-| `spawn` | Node 启动并管理专用 App Server | 可选。Node 只用这个入口向本人 Codex 已有的线程发送消息和跟踪工作。新线程由 Node 的 App Server 创建 |
-| `system` | Node 连接明确指定的外部 App Server，与原客户端共享其中的会话 | 启用 Codex 时必填。Node 重连同一个入口，App Server 的进程、运行环境与认证由外部服务管理 |
-
-在 `spawn` 模式下，Node 将 `CODEX_HOME` 固定为 `<data-dir>/providers/codex`，覆盖 Provider 环境中的同名值。私有会话保存在该目录的 `sessions/`。Node 不会为选择运行入口自动扫描用户的会话、hooks 或 control socket。认证初始化见[本机 Provider 接入](design/local-provider-onboarding.md)。
-
-Node 执行 `codex app-server --listen unix://<socket>`。在 Unix 上，专用 socket `codex.sock` 位于权限为 `0700` 的 `/tmp/vibeface-<identity>/`。Windows 使用系统临时目录下的私有目录。Node 将进程树的标识写入 `codex-app-server.pid`，下次启动时只清理与专用入口匹配的遗留进程。退出时，Unix 先发 SIGTERM，3 秒后强制结束未退出的进程。异常退出时，Node 从 1 秒起退避重启，上限为 300 秒。
-
-`VIBEFACE_CODEX_SOCKET` 指向协调 Agent 使用的本机入口。Unix 的 `app-server.sock` 是指向当前 Bot App Server socket 的链接，Windows 使用 `app-server.endpoint`。切换模式或修改入口时，Node 更新链接或描述文件，Agent 的环境保持不变。`spawn` 模式下用于本人线程的另外一个 socket 不写入这个环境变量。
-
-向仍未定位的线程发送时，Node 先在 Bot 使用的 App Server 上调用 `thread/read`。只有它明确回答找不到线程、且 `spawn` 模式下填写了 `socket`，Node 才查询本人 Codex。本人 Codex 的 control socket 位于 `$CODEX_HOME/app-server-control/app-server-control.sock`，默认 `CODEX_HOME` 为 `~/.codex`。`wait_work` 用 `thread_at.server` 标记定位结果。`node` 表示 Bot 使用的 App Server，`user` 带找到线程的 `socket`，`missing` 的 `user` 标明是否查过本人 Codex，`unknown` 带 `error`。
-
-对本人 App Server 上已定位的线程，Node 通过找到线程时的 socket 读取、复查、插话或中断。Node 每次单独连接，每个请求最多等 10 秒。聊天插话最多等 5 秒，超时后按结果未知对账。Node 不订阅这个 socket 的事件，工作由复查结清。修改或清空 socket 或切换到 `system` 后，新发送按新配置定位，已有工作仍在原 socket 上复查。Node 切换启动配置时不用等这些工作结束。线程与 socket 的关联只保存在内存中。重启后第一次复查重新确定关联之前，Node 自身的 App Server 断开仍可能将这些工作标为可复查的 `unverified`。
-
-启动新回合（`turn/start`）时，`thread_at.server=user` 沿用原线程的审批、沙箱和默认模型。显式的 `--model` 或 `--effort` 随新回合请求发送。审批由本人在原 Codex 客户端处理。`system` 模式也将本人线程定位为 `node`。该入口的新回合应用 Bot 的审批、沙箱和模型设置。
-
-向正在运行的回合插话时，`turn/steer` 指定原回合并发送新输入。现有回合继续沿用自己的模型、推理力度、审批和沙箱设置。
-
-`test_codex_app_server` 对 Bot 使用的入口发起一次独立握手。结果包含 `state`，其余字段按状态提供 `socket`、`user_agent`、`reason` 或 `candidates`。配置示例见[配置 SDK 与 App Server](deployment.md#配置-sdk-与-app-server)。实现见 [Provider 配置](../../apps/core/src/providers.rs)、[Codex 运行时](../../apps/core/src/runtime/codex_server.rs)和 [本机 IPC](../../crates/bridge/src/platform/ipc.rs)。
+本机配置中保留 `providers.codex_app_server.mode` 和 `socket`。显式选择 `system` 时，启用 Codex 需指定绝对 socket 路径。默认模式不会启动专用 App Server。共享 Bot 和工单通过 [单次执行器](../../apps/core/src/runtime/ticket_runner.rs) 调用 Codex CLI。对话保存在个人网络中，不能靠修改 socket 接管其他终端的线程。
 
 ## 数据目录
 
@@ -116,12 +71,8 @@ Node 执行 `codex app-server --listen unix://<socket>`。在 Unix 上，专用 
 | `data-epoch.json` | `{"data_epoch":1}`，程序拒绝其他 epoch |
 | `node.sqlite3` | 成员目录、签名日志、投影和本机表，`user_version=1` |
 | `bootstrap.json` | 建网前的一次性本机 capability |
-| `blobs/sha256/<前两位>/<hash>` | 附件正文，`blobs/partial/` 为续传暂存 |
 | `local-sessions.json` | 本机会话的 cookie 摘要 |
 | `local-access.json` | 本机 HTTP 所有者凭据 `{origin, node_id, capability}`，0600，Node 每次启动重新生成；`vibeface` 命令和桌面应用读取它证明所属 OS 账户，用于 `/api/local/setup`、`/api/local/launch`、`/api/observations/status`、`/api/triage` 和 `/api/log` |
-| `tool-port` | 上次协调工具回环端口号，明文，不是秘密；端口空闲时复用，换端口意味着 Codex 线程要重开 |
-| `decision-tokens.json` | decision token 的摘要、`token_id`、标签和创建时间，0600，最多 16 个；明文 token 只在创建时显示一次，撤销即从文件删除 |
-| `triage-webhook.key` | webhook 的 HMAC 密钥，0600；清空 webhook 密钥时删除 |
 | `update.json` | 更新策略（渠道、是否自动、安装根目录），0600，不进入共享记录 |
 | `update-pending.json` | 一次更新激活的 journal（前后版本、可选快照路径、阶段与是否强制重置）；确认成功后删除，失败时保留并要求再次 `update apply`，它存在时不清理任何快照 |
 | `delivery-settings.json` | 可选文件交付设置，与 `config.json` 分开 |
@@ -129,20 +80,15 @@ Node 执行 `codex app-server --listen unix://<socket>`。在 Unix 上，专用 
 | `delivery/service.sqlite3` | 订单、接收密钥、证明任务、续传偏移、nonce 和签名交易账本；`user_version=1`，只初始化空库，不进入共享 DAG |
 | `delivery/objects/`、`delivery/private/` | 交付对象与本机私密材料，目录 0700、文件 0600；完整恢复需保留整个 `delivery/` |
 | `join.json` | `vibeface join` 或本机网页进行中的加入请求，重试时沿用同一请求 |
-| `codex-app-server.pid` | 托管 App Server 的进程组号 |
-| `cursor-agent.pid` | 受管 Cursor Agent CLI 的进程组号和程序路径，Node 启动时结束上次遗留且命令相符的进程组 |
-| `cursor/instances/<owner 摘要>/` | 每个 Cursor Bot、coordination Agent 或任务 owner 的私有目录；`config/`、`data/` 是官方 CLI 根，`sessions/` 记录归属，`prompts/` 保存发送前及终态 journal，目录 0700，不进入共享 DAG |
 | `providers/codex/local-login.json` | 首次导入的私有 auth.json 摘要标记，不含认证值；用户独立修改该文件后不再借用本机登录 |
 | `providers/codex/local-login-access.json` | Node 专属 Codex 访问令牌快照，0600，不含源刷新令牌；后续更新不写入 CLI 的 auth.json |
-| `providers/pi/sessions/` | pi 原生会话文件，Node 的 `pi/` 仍保存恢复指针 |
-| `providers/opencode/` | OpenCode 私有 XDG 数据、配置、状态、缓存及数据库，不复制用户认证 |
-| `cursor/work-owners.json` | 本机 Cursor 任务到 ACP 会话、owner 和工作目录的映射，0600；不含模型密钥，不进入共享 DAG |
+| `ticket-logs/<ticket_id>.jsonl` | 执行节点本机的工单日志，按需读取。 |
 | `node.log`、`node.log.1`…`node.log.4` | Node 日志，JSON lines，0600，8 MiB 轮转，共保留 5 个 |
 | `service.*.log`、`update.*.log` | macOS 服务和更新器的标准输出与错误 |
 
 这张表说明各文件的用途和私密程度，不是备份白名单：`node.sqlite3` 以 WAL 模式运行，去重、待补依赖和投影状态都在数据库文件里，备份须在停止 Node 后复制整个目录。
 
-运行中的 Node 用目录锁独占数据目录，并在私有维护 socket 上回答 `vibeface status`。`vibeface join` 遇到运行中的 Node 时，经同一 socket 发 `join { link, name }`，由 Node 自己完成加入，回复 `join` 为 `waiting`、`confirming`（带 `code`）、`joined`、`failed`（带 `reason`）或 `cancelled`。同一链接再发只读取进度，不新建请求；命令每秒发一次，直到结束。失败时 Node 保留 `join.json`，用同一链接和名称重跑会沿用原随机数，入口按原请求回答；本机网页的 `node_join` 同样如此。换一条链接时，旧承诺作废。网页正在加入时，命令被拒绝。
+运行中的 Node 独占数据目录并通过受保护的维护通道提供状态与加入操作。`join --json --no-wait -` 从标准输入接收邀请。保留回执中的 `device_id` 和 `join_id`，通过 `client --json node-join-status` 查询同一申请。使用 `--code-output` 将短码写到新的私有文件。独立客户端的申请保存在自己的客户端目录，用 `client --json enroll --resume --no-wait` 继续。详见[自动安装与组网](agent-setup.md)。
 
 ## HTTP 与客户端通道
 
@@ -222,271 +168,37 @@ Node 执行 `codex app-server --listen unix://<socket>`。在 Unix 上，专用 
 
 加入使用承诺加短码。管理设备生成 ticket（入口 Node 在 `invite` 应答里给出的节点链接和一次性 secret，节点链接含最多 4 个直连地址和 home relay，见[两种链接](design/mesh.md#两种链接)），以 `vibeface://join/vibeface1…` 链接或同一链接的二维码交给新设备；Node 加入时先把票据里的地址和 relay 放进地址簿，入口的 relay 拿到邀请凭证，再查全网和配置的 relay，所以关闭全网或 bootstrap 节点连不上时也能连到入口；Core、网页、桌面端和手机 App 只接受这种链接和单独的 `vibeface1…` 票据。桌面端和手机 App 注册 `vibeface` scheme 打开链接，浏览器由用户粘贴。浏览器经本页的 `/api/client`、手机 App 经官方页面的 `/api/client` 连接，由该 Gateway 按设备编号转发，设备身份仍以 ticket 中的设备公钥核验。新设备提交 `commit = SHA256(public_key ‖ joiner_nonce)`，管理设备随后给出 `admin_nonce`，新设备再揭示 `joiner_nonce`，揭示值与承诺不符时请求作废。两端用双方公钥和随机数各自算出 6 位短码，本人核对一致后管理设备签名 `grant`。加入请求的视图带 `commit`。管理设备在发出 `admin_nonce` 前记下所见请求的设备公钥、`invite_id` 和 `commit`，揭示后自己核对承诺；新设备在揭示前记下 `network_id`、`admin_id` 和 `admin_nonce`。短码只用这些自己固定的值计算，入口之后改动任何一项，管理端不显示短码，新设备停止加入。ticket 默认 10 分钟过期，只能被一个加入请求消耗。
 
-浏览器代本人写入时，`InputPosted`、`BotCreated`、网页删除的 `BotDeleted`、`ConversationOwner`、本人结清的 `WorkFinished`、`NotificationAcked`、`PrimaryBotSet`、`BotProjectSet`、`BotAvatarSet` 和 `ScheduleControlled` 的 body 带 `attestation { device_id, signature }`；回答提问的 `MessagePosted(user, answers)` 签名可选，Grok 经 decision token 的回答由 Node 无签名写入。签名输入为 `vibeface:message:v1:attestation:` 加 `SHA256(canonical_json({network_id, scope_id, body}))` 的十六进制，body 去掉 `attestation`，所以签名绑定网络、会话、事件类型和业务 ID。签名设备必须是未撤销的客户端成员。除回答外，Node 和协调 Agent 不能代写这些事件。
+成员授权由管理客户端签署。已认证的 Bot 和工单业务请求交由相应节点校验，节点签署持久记录。
 
 恢复包外层为 `{ version, network_id, envelope }`，加密正文为 `{ version, network_id, root_secret_key, genesis, checkpoints }`，`root_secret_key` 是当前恢复私钥，使用 Argon2id 与 XChaCha20-Poly1305。口令和明文恢复私钥不发给 Node。根恢复默认保留现有管理设备。根恢复和换恢复密码都先下载新恢复文件再提交，完成后旧文件失效。业务正文和项目文件不在恢复包中。
 
-协调工具入口只接受本机 SDK 调用期间签发的短期 bearer token，权限固定到一个个人网络和业务会话，不能添加或撤销设备或修改后续授权。
+标准输入输出和 HTTP MCP 两个入口共用工具目录。Bot 对话进程不会获得工单执行权限。
 
 ## RPC 方法
 
-`rpc` 的 `params` 是 JSON 对象，`method` 选择业务方法，其余字段与 `method` 同级。已验证的客户端确定 `network_id`。
+当前客户端通过认证的 `rpc` 请求访问个人网络，`method` 和参数字段同级。可通过 `vibeface client --json capabilities` 获取 CLI 对照表。组网与授权另见[自动安装与组网](agent-setup.md)。下表对应 `apps/core/src/command.rs` 的业务方法。
 
-| method | 主要字段 | 结果或行为 |
-|---|---|---|
-| `nodes` | 无 | 成员 Node、角色、在线状态、`max_seq`、`head_hash` 和能力，已撤销的 Node 给出撤销上限；同步正在失败的 Node 直接记为离线，不等待探测。离线 Node 的 `capabilities` 是它最后一次回答的能力，只存在本 Node 自己的存储里，不进共享记录，重启后仍在；从没回答过的为 `null` |
-| `bots` | 无 | 当前网络的机器人定义，名称和说明已合并聊天中的修改；`avatar` 为 `bot_profiles` 里按 rank 合并聊天修改和 `BotAvatarSet` 的结果，`null` 表示没挑过，客户端按 bot ID 派生；`avatar_version` 是最后一次写长相的事件 hash 前 16 位，从没改过时为 `null`；`primary` 为主 Bot 的会话 ID；`successor` 为删掉主 Bot 后接替它的会话 ID，没有其他 Bot 时为 `null` |
-| `set_primary_bot` | `conversation_id`、`attestation` | 本人选定主 Bot，写入 `bots` scope |
-| `set_bot_project` | `conversation_id`、`project`（`{ target_node, cwd }` 或 `null`）、`attestation` | 本人换掉或清空机器人的项目文件夹，在它的会话写 `BotProjectSet`（签名事件体 `{"type":"bot_project_set", project}`），投影进 `bot_profiles` 的 `project` 字段，不建表、不改数据纪元；与当前相同时不写 |
-| `set_bot_avatar` | `conversation_id`、`version`（字符串或 `null`）、`avatar`（`{ outline, eyes, hue }` 或 `null`），两项必填；`attestation` | 本人给机器人挑长相或恢复默认，`version` 是本人看到的 `avatar_version`（`bots` 里的值）。当前已是 `avatar` 时不写并返回当前 bot；否则当前版本不等于 `version` 时拒绝（`the bot's face changed since you saw it; nothing was written`），客户端删掉这条待写、刷新、不重发；相等时在它的会话写 `BotAvatarSet`（签名事件体 `{"type":"bot_avatar_set", version, avatar}`），投影进 `bot_profiles` 的 `avatar` 字段，与聊天修改按 rank 后写者胜。任何修改都换新版本，改回原长相也一样，所以重放不会盖掉之后的修改。比较只在接收写入的 Node 上做，读取与追加在同一把存储锁内。返回 `{ bot }`，含新的 `avatar_version` |
-| `create_bot` | 必需 `bot_id`、`conversation_id`、`name`、`scheduler_node`、`attestation`、`owner_attestation`；可选 `instructions`（默认空字符串）、`project` | 创建机器人和它的会话，完整请求精确去重；与现有 Bot 重名（忽略大小写和首尾空格）时拒绝 |
-| `delete_bot` | `conversation_id`、`attestation` | 本人删除机器人，在它的会话写 `BotDeleted`；已删除时不写。本机停下它正在跑和排队的回合，并中断它派到本机的工作，其他设备收到删除后各自停下自己的。返回 `{ written, primary }`，`primary` 为删除后的主 Bot 会话 ID |
-| `control_schedule` | `conversation_id`、`schedule_id`、`action`（`pause`、`resume` 或 `delete`）、`attestation` | 本人暂停、恢复或删除一个 schedule，写 `ScheduleControlled`；已是该状态时不写，返回 `{ written }` |
-| `control_memory` | `conversation_id`、`memory_id`、`base`、`after`、`attestation`、`operation_id` | 本人新增、接管编辑或删除记忆。签名体为 `{type:"memory_controlled", memory_id, base, after}`。返回 `{state, operation_id, current}`，state 为 applied、already_recorded、superseded 或 conflict。先核验签名和操作身份，再查 receipt，未见才在同一事务比较本机 base 并追加；conflict 不写入 |
-| `memory_state` | `conversation_id`、`memory_id`、可选 `operation_id` | 返回 `{current, receipt}`。current 为含墓碑的 `{memory_id, text, metadata}` 或 null。未指定操作时 receipt=null，否则为 recorded、superseded 或 not_seen_here。not_seen_here 只表示入口未见，不是全网未执行 |
-| `conversations` | 无 | 本地已知会话 |
-| `create_conversation` | `conversation_id`、`title`、首个负责人 `scheduler_node` 及其签名 `owner_attestation` | 以稳定 ID 创建会话 |
-| `conversation` | `conversation_id` | 会话元数据和各历史分区的有界首页，含 `history_authority`、`history`、负责人及 `owner_epoch`、Bot、`local_node` 和 `observation_targets`。列表内容与覆盖状态见下文；不能把这一响应当作完整会话历史。远端负责人状态只作显示，不写入本地调度；`scheduler.remote.reachable=false` 表示负责人暂不可达 |
-| `conversation_history` | `conversation_id`、`section`，可选 `cursor`、`limit` | 读取指定分区的一页完整记录，返回 `{conversation_id, section, history_authority, items, next_cursor, complete}`。默认 50 项，limit 为 1 至 100；游标不可跨网络、会话、分区或负责人复用。详见[会话历史分页](#会话历史分页) |
-| `open_works` | 无 | 全网仍要本人看的工作 `{works}`：没有结果或结果未知的工作；每个会话最新结束的工作失败或被拒、且还没跟进的那一项；以及本机发出、被拒且还没跟进的派发。跟进指之后又有工作结束、本人在它结束后发的消息有了完成的回复、它的汇报回合回复完成，或本人在待处理关掉它。只在 SQL 里选出这些工作，不读整段历史。派发项的 `state` 为 `dispatch_rejected`，没有 `outcome`。只有本人客户端能调用 |
-| `message` | `conversation_id`、`message_id`、`target`、`intent`、`sequence`、`text`、`report_results`、`attestation`，Task 目标还须 `expected_revision`，可选 `attachments`、`quotes` | 保存绑定目标的本人输入并返回调度回执；带附件时 `text` 可以为空。`quotes` 是同一会话里被回复的消息 ID，本机找不到它或等于本条 `message_id` 时拒绝。字段和回执约束见下文可靠调度回执 |
-| `set_owner` | `conversation_id`、`scheduler_node`、`epoch`、`attestation` | 换会话负责人，`epoch` 必须等于当前 `owner_epoch + 1` |
-| `cancel_manager` | `conversation_id`、`trigger` | 请求停止指定管理轮，不停止已派发的工作；排队中的回合记为已停止并写一条 `stopped` 回复。本机不持有该回合时转给会话负责人，超时返回 `{cancel_requested: false, unconfirmed: true, owner}`，不重发，客户端重读会话对账 |
-| `reply_unanswered` | `conversation_id`、`message_ids` | 本机作为负责人，为其中仍未回复的消息排队回复，返回 `{receipts}`；重试不会再排 |
-| `dismiss_unanswered` | `conversation_id`、`message_ids` | 本机作为负责人，把其中仍未回复的消息记为开始前已取消，不再列出也不执行，返回 `{receipts}`；重试不会再记 |
-| `interrupt_work` | `conversation_id`、`work_id` | 中断工作及它委派出的工作；目标在其他 Node 时由入口转发和重试 |
-| `codex_state` | 可选 `node` | App Server 状态摘要 `{connection, threads: [{thread_id, name, status, cwd, plan, reasoning, token_usage}], rate_limits}`；网页不调用 App Server 方法 |
-| `questions` | 无 | 全网未回答的提问：`{questions: [{question_id, severity, text, choices: [{label}], about, conversation_id, bot, author, created_at_ms, answer}]}` |
-| `answer` | `question_id`、`text`、`attestation` | 写该提问唯一的回答消息 `a-<question_id>`，签名作用域是提问所在会话。会话里的回答按 `answer` 触发准入，或转交调度 Node。返回 `{status, question_id, message, receipt}`；已有不同回答时 `status = "already_answered"`，返回已有回答 |
-| `resolve` | `conversation_id`、`check_id`、工作项另带 `outcome` 与可选备注 | 本人一键结清：管理进程确认已停止；工作项写一条带本人签名的 `WorkFinished`。不重做原触发 |
-| `upload_attachment` | `conversation_id`、`hash`、`size`、`offset`、`data` | 按 1 MiB 分块上传附件，返回已落盘的偏移 |
-| `read_artifact` | `conversation_id`、`blob_hash`、可选 `offset`、`limit`、`binary` | 分页读取该会话实际引用的附件 |
-| `notifications` | `client_id`，可选 `notification_id`、`conversation_id` | 默认返回该客户端尚未确认的通知。指定 `notification_id` 时，在当前个人网络重新读取原通知（已读、已答或失效后仍可定位）；返回其原 `target`、`focus`。例行提醒另带当前原问题或消息的 `record`，不会混入 Main 历史。原会话、目标不匹配时拒绝 |
-| `ack` | `notification_id`、`client_id`、`attestation` | 写入 `NotificationAcked` |
-| `dismiss_work` | `conversation_id`、`work_id`、`attestation` | 本人从待处理关掉一个失败、被拒或未接收的工作：在该会话写 `NotificationAcked { notification_id: work_id, client_id: "inbox" }`（签名事件体 `{"type":"notification_acked", notification_id, client_id}`），不建表；已关掉时不写，重试只读回。工作没有失败时拒绝。返回 `{ dismissed: true }` |
+| 方法 | 数据和行为 |
+| --- | --- |
+| `nodes`、`node_settings`、`probe_providers` | 查询节点、工作目录与已启用的本机代理。 |
+| `configure_node`、`configure_provider` | 按权限修改节点或执行代理的设置。 |
+| `bot_list`、`bot_get` | 按活动列出长期 Bot，按 `bot_id` 取得资料、消息、提议与关联工单。使用 `limit` 和 `before` 翻页。 |
+| `bot_create`、`bot_update` | 创建或完整更新资料，包括职责、项目、长期记忆、Agent 及默认派发参数。更新还要求 `revision`。 |
+| `bot_send` | 记录用户消息。`intent=chat` 执行受限的对话推理，`intent=ticket` 只生成待审草稿。 |
+| `bot_decide` | 草稿生成节点只接受一次决定。`dispatch` 必须带已经审阅的完整 `draft` 和明确目标，`dismiss` 不带草稿。 |
+| `ticket_create`、`ticket_list`、`ticket_get`、`ticket_logs`、`ticket_cancel` | 直接派发和管理工单，按需向执行节点请求本机日志。`ticket_list` 同时指定 `target_node` 和 `call_ref` 可核对原请求，不加状态筛选。本机没有记录时向原目标查询，无法确认时返回错误。 |
+| `node_chat` | 临时对话，调用方传入上下文，不创建持久 Bot 消息。 |
+| `pending_joins`、`approve_join` | 按权限处理加入请求。 |
 
-`create_bot` 的两个签名都使用新会话的 `conversation_id` 作为作用域。`attestation` 签署 `{type:"bot_created", bot_id, name, instructions, project?}`；`owner_attestation` 单独签署 `{type:"conversation_owner", scheduler_node, epoch:1}`。`scheduler_node` 是本人选择的首个负责人，不由接收请求的入口代选。
-
-`bot_id`、`message_id`、`conversation_id` 和 `call_ref` 标识业务写入。重试保留原身份和内容，同 ID 换内容会被拒绝。协调 Agent 的 token 只能调用 `nodes`。
-
-`read_artifact` 默认按 UTF-8 文本分页，返回 `{ blob_hash, text, offset, next_offset, size }`，`limit` 为 4 至 65536 字节，偏移必须位于字符边界。`binary: true` 时每页 512 KiB，只读取请求的区间，返回 `{ blob_hash, offset, size, next_offset, data }`，`data` 为 base64。`next_offset` 为 `null` 时结束。浏览器拼好全部字节后用 SHA-256 与 `blob_hash` 比对，一致才保存文件。附件随引用它的消息由同步按哈希拉到其他成员 Node，还没拉到的入口读取失败，稍后再试。
-
-`changes` 按 rank 列出本会话的 bot 修改，每项为 `{ change_id, conversation_id, cause, event_hash, created_at_ms, change }`，`conversation_id` 是被修改的 bot 的会话，`cause` 为 `{ conversation_id, message_id }` 或 `null`（bot 自己定的提醒），`change` 即 `BotChanged.change`。`overwritten` 列出本会话里被另一台设备没看到就覆盖的修改，每项为 `{ change_id, field, provider?, by, value }`：`field` 为 `name`、`instructions`、`model`、`reasoning_effort`、`skills` 或 `avatar`。`model` 和 `reasoning_effort` 均带 `provider`，后者的 `value` 为 `null` 时使用设备默认。`by` 是当前值的写入设备，`value` 是当前值。它由已生效事件按 rank 现算，规则见 design/bot-config.md 第 3 节。`bot_settings` 为 `{ skills: [{ skill_id, name, description }], schedules: [{ schedule_id, name, prompt, first_run_at_ms, every_minutes?, enabled, depth?, next_run_at_ms }], memory: [{ memory_id, text, metadata }], memory_staged_count, memory_conflicts, memory_sync_conflicts }`，skill 是全网共用的库，schedules 只列本会话还会运行或已暂停的 schedule，暂停时 `next_run_at_ms` 为 `null`，没有 `every_minutes` 的是一次性提醒，`depth` 省略即 0。`messages` 中 `role=bot` 的是另一个 bot 发来的消息，带 `sender { conversation_id, name }`。引用了另一条消息的本人消息带 `quotes`（被引用的 `message_id`）；本机有被引用的消息时另带 `quoted { role, text }`，`text` 为它的前 200 个字符。
-
-`works` 的每项包含 `work_id`、`conversation_id`、`target_node`、`trigger`、`dispatcher`、`kind`、`model`、`resolved`、`cwd`、`title`、`prompt`、`call_ref`、`continues`、`parent`、`thread`、`phase`、`summary`、`thread_id`、`turn_id`、`outcome`、`result_text`、`failure_reason`、`failure`，以及每台设备都从 DAG 推出的 `state`（`accepted`、`running`、`interrupting`、`finished` 或 `unverified`）。网页以 `title` 为任务名，`prompt` 作为“交代的事”显示在任务详情主区。
-
-工作接纳先读取已有 `work_id` 并校验完整请求，只有新工作读取可变设置。停用或切换 Bot 后，相同请求仍返回原状态且不重新发送。任务调度在 claim 和会话身份计算之前选择冻结的 Provider 与模型。`resolved.model=null` 固定 Provider 默认语义，不再读取 Node 后来修改的默认值，也不保证 Provider 内部实际型号不变。
-
-Memory 的 metadata 为 `{epoch, revision, control_revision, source_event_hash, origin, user_controlled, essential}`。`base` 为 `{epoch, version}`，version 为 null 或 `{revision, control_revision, source_event_hash}`，删除必须有 version。epoch 必须为当前 1。用户 operation_id 使用 `SHA256(attestation 签名输入 ‖ 签名设备)`，入口重算后核对，签名字节和 Node 外层事件不参与。本人操作计数为 base 计数加一，空 base 为 1。自动计数固定 0，revision 为完整事件 hash；用户 revision 为 operation_id。CAS 比较 epoch/revision/control_revision，source 另验真实等价来源。相同操作的多个封装以最小 hash 作为来源代表，不改变逻辑版本。
-
-`memory_sync_conflicts` 为 `{items, has_more}`，最多 50 项。每项为 `{memory_id, losing_revision, winning_revision, losing_event_hash, winning_event_hash, reason}`，reason 为 user_protected、concurrent_automatic 或 concurrent_user。该页从入口 effective 历史的逻辑 base 链计算，同一本人操作先去重，赢家正常祖先排除，不包含候选正文。它与 owner 的本轮 `memory_conflicts` 独立，owner 不可达不影响入口共享冲突。
+Bot 写请求必须给出稳定的 `call_ref`。每次派发只在选定的设备上接受一个对应工单。遇到通信错误先读原操作，不要换设备或重建请求。Bot 资料、消息、决定和工单记录都进入 `ticket_log`，按作者序号和前条摘要验签。重放只更新查询表，不触发新的模型调用或执行进程。可检验的字段定义见 [Bot 协议](../../crates/protocol/src/bots.rs) 和[工单协议](../../crates/protocol/src/tickets.rs)。
 
 ## 会话历史分页
 
-`conversation` 和 `conversation_history` 共享 [Rust wire 类型](../../crates/protocol/src/history.rs)。首页在每个分区读取有界窗口，`history_authority` 是客户端只比较、不解释的投影依据标识。`history` 为以下 19 个分区分别给出 `{next_cursor, complete}`：
-
-| section | 首页中的列表 |
-| --- | --- |
-| `messages`、`works`、`changes`、`questions`、`sessions`、`checks`、`deliveries`、`overwritten` | 同名顶层列表 |
-| `jobs`、`scope_jobs`、`unanswered` | `scheduler` 下的同名列表 |
-| `owner_jobs`、`owner_scope_jobs`、`owner_memory_conflicts` | `scheduler.remote.jobs`、`scheduler.remote.scope_jobs`、`scheduler.remote.memory_conflicts` |
-| `skills`、`schedules`、`memory`、`memory_conflicts` | `bot_settings` 下的同名列表 |
-| `memory_sync_conflicts` | `bot_settings.memory_sync_conflicts.items` |
-
-`conversation_history` 的 `cursor` 省略或为 `null` 时从该分区的首页开始；后续请求原样传回 `next_cursor`。使用服务端提供的稳定边界向较早记录读取，不发送 offset，不解析或自行拼接游标。不同分区有各自的稳定顺序，客户端按记录的稳定业务身份去重，不能用列表下标识别记录。`works` 历史页返回完整工作投影；协调观察从 `scope_jobs`、`owner_scope_jobs` 或详情接口读取，避免在一条大记录中重复嵌入。
-
-条数上限与字节预算同时生效。默认 limit 为 50，最大 100；单分区选取预算为 512 KiB，完整响应须小于 `3 MiB`，低于 4 MiB 的客户端应用消息上限。Noise 使用二进制分帧，不对整份响应做 Base64 扩展。单条大记录可以独占一页，但仍须满足响应上限，超限返回错误，不截断正文。首页合计过大时，服务端延后整个分区，并给出该分区的起始游标；空列表不表示分区没有记录。经过范围筛选的空页也可能带有继续游标。
-
-`complete=false` 必须有非空 `next_cursor`；`complete=true` 时游标为 `null`。完成只表示在当前读取依据下，该入口对这个分区没有更多可读记录，不表示全网已同步、远端负责人已在线、工作已完成或客户端取得写权限。负责人暂不可达时，其分区保留未完成覆盖状态和可重试的起始游标。
-
-游标绑定个人网络、会话、分区和读取依据，负责人分页还绑定 owner 与 owner_epoch。成员治理、分叉或负责人投影变化可能使依据和游标失效。遇到 `history changed; refresh the conversation` 或 `conversation owner changed; refresh the conversation` 时，重新读取 `conversation`，丢弃旧依据的覆盖状态，不把两套结果合并。页响应中的 `conversation_id`、`section` 和 `history_authority` 必须与当前请求相符；切换网络、身份、会话或连接代数后，晚到响应不能进入新视图。
-
-普通刷新和 `records` 推送不是“删除所有未出现记录”的指令。同一依据下，已加载的旧页应按稳定身份保留；推送没有提供的列表不能被当作空列表。较早页不能覆盖读取期间已经更新的同 ID 记录。完整的权威分区替换、依据失效或明确清空须阻止晚到旧请求把移除的记录重新加回。更早页的合并保持当前阅读位置；搜索当前已读取记录不能表示搜索了尚未读取的历史。
-
-`sent` 不在上述 19 个分页分区内，按时间从旧到新列出本会话主会话最近 50 条发往其他 Bot 的消息：`message_id`、`to`、`text`、`created_at_ms`、可选的 `replied_by`，以及发出它的轮次 `trigger`。`BotMessaged.cause` 记录发出它的轮次 trigger，只有该 trigger 能解析到本会话主会话时才列入；更早的主会话消息，以及其余（任务、例行等其他会话范围发出的，或无 `cause` 的）都计入 `sent_coverage={scope:"main", omitted:<数量>}`，不能据此宣称已读完 Bot 发往其他会话的消息。`workspace_history` 也有自己的范围与覆盖契约，不与会话游标混用。
-
-## 可靠调度回执
-
-客户端在首次 `message` 调用前将入口 Node 的 `entry_device_id` 与 `submitting` 状态一并持久保存。结果未知时，保留原消息 ID、目标、正文和签名，回原入口对账；其他入口查无记录不能授权重发。尚无原入口记录的输入继续保留，不根据当前连接补写发送历史。本人可在输入状态中明确确认显示的当前设备就是原入口，再查询；确认只绑定该设备并读取原签名结果，不发送输入，连接已切换时拒绝绑定。旧版 `saved + input_not_saved` 且未绑定入口的记录也走这个确认流程；确认时先转为 `unknown` 并清除旧拒绝，只有新查询确认未保存才提供重试。绑定后不能改为其他入口。
-
-未知输入的 `input_receipt` 可带 `entry_device_id` 和完整原请求 `original_input`。仅这个入口 Node 能检查负证据；它核验当前通道客户端、网络、会话、目标、消息 ID 与原签名。已有原输入继续返回原逐阶段回执；任意同 ID 的原始事件（包括不生效的历史）、待导入事件、调度或对端投递记录都会阻止“未保存”结论。确无保留证据时返回 `{accepted:false, code:"input_not_saved", stored:false, entry_device_id, network_id, client_id, conversation_id, message_id, target, reason}`。客户端逐项绑定身份后恢复为本机 saved 拒绝状态，提供独立的“重试原输入”与“不再发送”，不自动重发。同目标后项仍为本机 saved 且没有回执时，可先选择“不再发送”；相同正文不会自动去重。重试只经同一入口提交完全相同的 ID 与签名；迟到原请求与重试在入口的 Immediate transaction 及稳定 job trigger 下去重。普通缺失错误和 `signed_receipt` 的 `not_seen_here` 仍不授予重发权限。
-
-同目标的回执查询、发送结果、恢复操作和历史接纳清理共用串行锁，锁内重新读取待发送记录。匹配原输入的回执（包括保留历史时的 `unknown`）清除旧的未保存拒绝，之后的未保存结果不能覆盖这份已有记录；历史已清理的待发送项也不会被迟到结果重新创建。
-
-本人普通输入使用 `InputPosted`。`message` 请求必需携带 `target`、`intent`、目标内 `sequence`，Task 修改还核验 `expected_revision`。实际提交目标为 Bot Main、稳定业务 Task、已登记 Work、Routine 或频道 Task。界面的频道成员目标先由客户端创建并绑定稳定 Task，再以 channel_task 提交；message 不直接接受 channel_member。签名覆盖目标、意图、顺序、revision、正文、完整附件和汇报选项。审批回答仍使用绑定原 `question_id` 的签名 `MessagePosted`，不能由普通输入冒充。
-
-连接身份绑定或会话权限检查失败仍返回 RPC 错误。进入 `message` 处理后的未保存拒绝返回 `{accepted:false, code:"input_not_saved", stored:false, message_id, reason}`。同一消息 ID 已有内容冲突时返回 `code:"input_conflict"` 和 `stored:true`，保留原记录。`accepted:true` 表示输入已保存，执行阶段仍以 `receipt` 为准。
-
-`workspace_history` 接受 `channel_id?`、`task_id?`、`limit?`（1–512，默认 256）和 `cursor?`。响应必需 `history_authority`，复用分页游标的投影授权标识：治理、fork 或投影重建后变化，普通消息追加保持不变。刷新时 authority 不同须替换整个已加载窗口与游标，即使新旧首屏仍有 event_hash 重叠；缓存里的该字段不授予离线授权。UI 历史页中的 InputPosted/MessagePosted 只包含当前消息投影 winner，与 message_search 一致；竞争中落选的事件仍保留在原始 DAG 读取中。每页 `events` 保持 `(lamport, created_at_ms, hash)` 的旧到新顺序；用 `next_cursor` 向前读取更早历史，直到 `complete=true`。`coverage.truncated` 与 `!complete` 相同。游标绑定个人网络、确切频道/任务过滤和投影授权，并校验签名；不能跨范围复用。Node 重启或授权/投影变化使旧游标失效，客户端须重新读取第一页。响应有字节预算，页内记录可以少于 `limit`。
-
-`message_search` 只允许个人网络用户读取，Agent token 和 conversation-scoped 用户不能调用。请求为 `{scope, query, cursor?, limit?}`，其中 scope 是 `{kind:"bot_main", bot_id}`、`{kind:"task", task_id}` 或 `{kind:"channel", channel_id}`；`query` 是 1–1024 字节的非空白文字，`limit` 为 1–100（默认 50）。匹配当前提交消息的可见正文，按 Unicode 小写后做字面子串匹配；JSON 字段、ID、附件名、任务请求和工作提示词不参与匹配。Bot Main 沿用 Main 消息范围，任务消息不会混入。结果回显 `scope/query`，`items` 提供 `event_hash`、`message_id`、`conversation_id`、稳定 `rank`、`created_at_ms`、`text` 和已核验 `speaker`。页内旧到新，用 `next_cursor` 继续读取更早结果直到 `complete=true`；搜索游标额外绑定确切 query。`coverage={source:"committed_server_history",limit}` 表示当前 Node 已持有的已提交历史，不代表其他离线 Node 尚未同步的内容。两种读取都不追加事件、不回放执行或产生副作用。
-
-`workspace_command` 持久化频道、任务、Assignment 和队列控制命令。相同 command ID 回读原结果，改变内容须换 ID。 ControlInput 在追加前明确因 CAS 或资格校验被拒绝时，返回 `{accepted:false, code:"workspace_command_not_saved", stored:false, command_id, reason}`。该证据只表示这次控制命令未保存，不授予重发输入的权限。客户端绑定确切控制 ID 后重新查询原输入；IO、提交或转发结果不明时保留原控制身份继续对账。`workspace_state` 与 `workspace_history` 是有界共享投影，保留截断说明和已核验发言身份。`scope_context` 返回确切目标的本机编译来源与省略数量，`input_receipt` 返回该消息的逐阶段证据。Main 快照只包含 Main 消息和私有 job 投影；`scope_jobs` 另供明确目标选择，不携带原始提示、错误正文或私密会话内容。 `input_receipt.control_event` 是确切输入控制事件的哈希，不可达时为 null。`retry_safe=true` 必须带有效控制引用，未知结果始终为 false。
-
-调度 job 以 `(conversation_id, trigger)` 为键，`trigger` 为 `message:<message_id>`、`work:<work_id>`、`task:<work_id>`、`assignment:<assignment_id>`、`schedule:<schedule_id>:<slot_ms>`、`bot_message:<message_id>` 或 `work_question:<question_id>`，重试和同步都不会产生第二个 job。`message` 返回 `accepted`、`state`、`trigger`、`message_id` 和 `receipt`：
-
-```json
-{
-	"network_id": "NETWORK_ID",
-	"conversation_id": "conversation-id",
-	"trigger": "message:message-id",
-	"state": "queued"
-}
-```
-
-会话负责人由 `ConversationOwner` 决定。入口不是负责人时，消息写入入口自己的日志并留在本机 outbox，回执 `state=pending_delivery`。入口通过持久 PeerEnvelope 短准入投递，远端先保存命令并返回 `saved`，缺失的事件由后台同步补齐，只有 `owner_accepted` 才结清入口 outbox。同一逻辑目标按 sequence 顺序投递，不同目标独立推进，同一远端设备的其他 scope 不等待慢请求。未知且没有保存证据的命令阻止同目标后项越过。首次发送前在 Store 内绑定目标 Node，可能已发送后只查询原身份，不自动转投另一 Node。客户端保存入口回执后继续回读逐条输入状态，历史确认接纳后才清理普通本地 outbox 项，拒绝或未知项继续保留。请求发出前就失败（目标离线或已被移除）的投递仍是未送达；满 7 天仍未送达且目标没有保存证据时，入口把它记为 dead：再保留 7 天备查，不再投递，不占 200 条在途上限，本机把该 trigger 记为已取消，诊断包的 `dead_deliveries` 列出它。请求发出后失败或回执不明的投递为 unknown，之后的失败不会把它改回未送达，也不受这个期限影响，只按原命令身份核对。
-
-远端只将明确的权限、原始意图、owner epoch 或取消等业务拒绝记为 `rejected`。存储、IO、队列及其他结果未明的错误保留原命令的 `saved` 或 `waiting_dependencies`，按同一 command ID 重试；已存在的 owner receipt、Work 或停止事实优先用于对账，回执保存失败也不会重新执行工作。
-
-回合以 `owner_epoch` 为 fence。领取 job 时记下当时的 `owner_epoch`，之后工具调用的权限检查要求本机仍是负责人且 epoch 未变，换走再换回也算失效。旧负责人收到更高 epoch 的 `conversation_owner` 后立即拒绝该回合的后续工具写入，并走停止回复的取消路径结束它：取消得到确认时回复状态为已停止，未确认时记为中断并留待核对，不重做也不交给新负责人重放。Agent 任务在工作所在设备运行，不受负责人 fence。
-
-新负责人从共享记录推导旧负责人留下的未回复消息，列在 `conversation` 调度队列的 `unanswered` 里，按会话顺序给出。未回复指本会话的本人消息没有 `status = completed` 的回复，没有 `message_steered` 记录，本机也没有它的 job 或 outbox 条目。只有本机是负责人且 bot 未删除时才列出。网页显示“N 条消息没等到回复”，本人选择回复后经 `reply_unanswered` 在本机排队，不会自动重放；选择“不回复”则经 `dismiss_unanswered` 在本机把它们记为开始前已取消，不执行任何操作。这条记录和队列一样只在本机：会话再换到第三台设备时，那里会重新列出，仍需本人决定。排队按 trigger 去重，重试不会再排，结果未知时重读会话即可对账。回复 ID 由 `(会话, trigger, owner_epoch)` 派生，所以新负责人的回复不会和旧负责人已写的停止或中断回复冲突。
-
-每个会话的本机管理队列最多 256 个待处理触发，本人消息优先于工作结果、schedule 和 bot 消息。每轮按领取时固定的版本向量 `basis` 准备上下文。排在后面的消息因此能读到前一条的回复。提示总长不超过 50000 字节，bot 指令和 schedule prompt 各以 8 KB 封顶并计入总长。Codex 线程在 `thread/start` 和 `thread/resume` 的 `developerInstructions` 里收到 CLI 说明、初始工具目录和固定规则，回合消息只带本轮角色和数据：续接的线程只收到新消息、变化过的工作（`works_unchanged` 计其余条数）和变化过的 bot（未变时为 `{"unchanged":true}`），`trigger.unavailable_tools` 列出本轮不提供的工具。线程看过的 bot 和工作摘要随 `covers` 存在本机会话里，会话还记录 stable Prompt fingerprint 和 dynamic Context fingerprint。Bot、workspace、skill、工具目录或权限版本变化会使下一轮不能续接旧 native session；会话键含线程指令和 stable fingerprint 的摘要，指令变化就开新线程。模型仍按回合经 `turn/start` 传，但模型变化会改变 stable fingerprint 并开启新 generation。Provider 或这两项指纹变化时，原 native session 连同它的 `covers`、看过的摘要和建立时的 stable、runtime fingerprint 停放在本机，按会话、范围和 Provider 各留一份。之后某一轮的 Provider 与两项指纹都和停放的那份相同时取回续接，只补它 `covers` 之后的内容；指纹不同的那份直接丢弃，Provider 已没有该会话时改发完整提示。自动换用备用模型时同样停放和取回。负责人 epoch 变化，或回合因会话移走被围栏时，该范围停放的 native session 全部删除。新 generation 的首轮在 `handoff` 里给出上一任 Provider、原因、本人最近的回答与确认（`decisions`）和未结束工作的标题与状态（`open_work`），两个列表各不超过 1500 字节并附省略条数。Cursor 每轮提示带 stable profile 和动态上下文，模型变化开新会话。OpenCode 没有单独放指令的位置，固定规则和工具目录随 session 的首条用户消息发送；session 确认看过一轮后只发本轮内容，换新 session 时再发一次。超出时依次收缩工作列表、检查点和较早的消息，不让这一轮失败。工作列表和消息从新到旧取到各自预算为止，再按时间顺序给出；Memory 按 Store 的 changed_at_ms、memory_id 升序选入独立预算，各段均附省略条数。提示只读最新检查点之后（续接的会话则是它看过的 `covers` 之后）的事件；触发事件和它回答的问题按事件的 `kind` 与 `subject` 索引直接取，不随历史变长而多读。每条消息带 `author` 和 `seq`，触发事件只出现在 `trigger.event`，不在 `messages` 里重复；续接的会话不再收到本节点在该会话里正常完成的回复，停止、中断或失败的回复照常给出；取回的会话照常收到停放期间别的会话写下的回复。回合开始前，提示要展示的附件不在本机时，向写这条消息的设备拉取，合计最多等 15 秒；仍没拉到的附件带 `pending_download: true`，触发事件另列 `pending_download` 哈希。之后每轮同步都向对端补拉本机仍缺的附件，缺失清单由已存事件引用的附件减去本机文件得出，不另存记录；对端没有某个附件时跳过它，继续拉其余的，下载按已落盘的偏移续传。
-
-负责人每 30 秒检查本机负责的会话中已启用的 schedule，只取不晚于当前时间的最近一个时刻 `slot_ms`，错过的不补跑。运行前负责人写一条 `schedule_run_claimed` 领取这个时刻；时刻已过去超过 10 分钟（设备关机或休眠）时同样写领取，但不运行，只记一条 `schedule.skipped_late` 日志。本机只按已保存或已同步到的有效领取记录去重，重启、同步和换负责人后也一样，一次性提醒同样如此。schedule 定义、启停和负责人变更使用事件首次在本机落库的 `seen_at_ms`，不再使用写入方设备的墙钟，因此写入方时钟偏快或偏慢不会改变本机的首次运行和接管宽限。旧负责人在尚未收到换负责人记录时不会暂停定时；断网超过宽限期且领取记录尚未同步时，新旧负责人都可能执行同一时刻。同一 schedule 仍在排队时不领取下一个时刻。早于最近一次修改 5 分钟以上的时刻不运行，所以暂停后恢复不会补跑。新负责人不领取、不运行早于或等于换到它的 `conversation_owner` 记录首次在本机落库的 `seen_at_ms` 的时刻：旧负责人可能已在断开期间运行过它，领取还没传过来。换到它之后的 5 分钟宽限期内（`TAKEOVER_GRACE_MS`），新负责人也不领取任何时刻，留给还没看到换负责人的旧负责人把领取传过来；宽限期满时，最近一个没有领取的时刻照常领取并运行，只是晚一些。schedule 轮可以派发工作和设提醒，不提供修改 bot 的工具，回复的 `in_reply_to` 为该 trigger，由它派发的工作结果也回复这个 trigger。领取前 schedule 已暂停或删除，或这个时刻的领取胜者不是本机时，job 取消。换负责人时未开始的 schedule job 直接丢弃，由新负责人按自己的检查运行。
-
-`bot_message:<message_id>` 由写入 `BotMessaged` 的发送方负责人接纳（对方会话也归它调度时），否则进 outbox，经 `deliver` 交给对方负责人。同步只存消息，不排 job。每个轮次有深度：本人消息和回答为 0，schedule 轮取其 `depth`，bot 消息轮取 `hops`，工作结果和 Agent 任务沿派发链继承，其中由工作结果轮派发的工作（含交给其他设备的任务）再加一；提醒和 bot 消息的深度为当前加一，超过 4 时拒绝。工作结果轮的深度已到 4 时，`dispatch_work`（含 `continues` 和 `thread`）同样拒绝，不登记工作，错误要求 bot 向本人汇报；本人消息或回答触发的轮次派发时重新从 0 计。
-
-`work_question:<question_id>` 是运行中的工作用 `ask_dispatcher` 向派发它的 Bot 提的问题，触发类型为 `work_question`，通道为 `main`。运行工作的 Node 在写入带 `question` 的 `work_progress` 的同一事务里接纳：会话归它调度时直接排 job，否则进 outbox，经 `deliver` 交给负责人，因果依赖是那条 `work_progress`，事件未同步到时负责人先不接纳。job 排在该工作的结果会去的 session（Main、Task 或工作区任务），`reply_to` 取派发链起点的消息，不受“不汇报结果”影响；深度沿用该工作的深度，并计入 `daily_decision_limit`。这一轮的 `trigger.event` 是那条 `work_progress`（`body.question.text` 为问题），另附 `work { work_id, title, session, agent, target_node, outcome }`。Bot 能回答时用 `dispatch_work { thread: work.session, call_ref }` 把回答送进该工作的会话，这次发送以 `work_question:<question_id>` 为 trigger 登记成新工作；需要本人决定时在回复里向本人提问，不替本人批准。这一轮不提供修改 bot 的工具。
-
-job 状态为 `queued`、`steering`、`claimed`、`running`、`cancelling`、`reconciling`、`completed`、`failed`、`cancelled`、`interrupted` 或 `steered`，后五种是终态。普通继续输入解析到确切的活动 attempt，附件全部验证后先登记 `steering` 再调用 Provider。显式 Defer 不参与活动补充。同目标的旧输入和未准备附件阻止后续输入越过，不同目标的投递与回读独立运行。Provider 明确拒绝才回到 `queued`，超时或写入结果未知保留核对，不能直接重发。
-
-逐条 receipt 分开保存 Provider 接受与实际原生回合归属。Codex 以稳定 `clientUserMessageId` 回读，Claude 以已登记 UUID 和持续输入组恢复，pi 与 OpenCode 读取各自原生记录。输入可能属于实际后续回合，必须记录其真实 turn。工具调用中的中间 assistant 消息不证明整个回答完成。只有原生证据证明输入及其终态才能结算为 `answered` 或 `unfinished`；仅有提交或接收不能显示模型已读。不可读与宿主结束后持续 Pending 分别计时，不能解释成一个固定的总等待期限。确认未到达才允许后续调度，持续无法核定则保留 `unknown`。
-
-steer 状态只在本机调度日志保存，同步和恢复不重放输入。结算为 `answered` 时同事务写入 `message_steered`，避免新 owner 把它当未回复。当前 Cursor ACP 适配器没有提供原生文本 steer，不能声称活动补充已支持。
-
-跨重启的 `running` 与 `cancelling` 进入 `reconciling` 并登记待核对，只查询原回合。Bot 回答与 job 终态在同一事务提交，`status` 为 `completed`、`failed`、`stopped` 或 `interrupted`，停止或中断保留已输出部分。`failed` 与 `interrupted` 带失败类别，原始错误留在本机 job 与 `node.log`，客户端按类别说明。
-
-失败类别 `failure` 取 `missing_key`、`auth_failed`、`quota`、`missing_binary`、`execution_disabled`、`no_model`、`no_bot`、`writer_busy`、`rejected`、`transport`、`timed_out`、`restarted`、`lost` 或 `unknown`。本仓库自己的错误在产生处直接给出类别；Cursor ACP 与 Codex App Server 的上游错误只在 `crates/bridge/src/failure.rs` 一处识别，Codex 回合错误先看 `codexErrorInfo`。回复、工作结果（`WorkFinished.failure`）、本机 job（`failure {kind, detail}`）和被拒的派发（含 `deliveries`）都带同一类别。目标设备没有 Bot 接任务时拒绝派发并给出 `no_bot`；客户端按类别判断能否到那台设备的设置里修复，不匹配原因文字。
-
-```text
-queued → claimed → running ─→ completed | failed
-             │        └─ cancelling ─→ cancelled（Provider 确认终态）
-             │                     └─→ reconciling（退出未确认，登记待核对）
-             └ 重启时 running / cancelling ─→ reconciling（登记待核对）
-reconciling ─ 查询原回合或本人确认后 → 终态
-```
-
-Node 按记下的 Provider、会话和回合标识读取原结果。只有 Provider 返回明确终态时才自动结清并保存对应结果；读不到或仍在进行时继续待核对，不能仅凭进程退出就认定已停止。`conversation.checks` 列出本会话尚未结清的管理轮，不按进程组是否存活过滤，也可由本人确认结清。结果未知的工作由 `works[].state == "unverified"` 表示，卡片 ID 为 `work:<work_id>`。同一工作只显示一条：`kind=task` 的工作结果未知时，目标上那一轮管理进程的待核对不再单独显示，结清工作项时一并结清。模型不能结清待核对。
-
-Cursor 已发送的回合遇到 bridge 崩溃、断流或超时后记为 `reconciling` 并登记待核对，只退休该 Bot 的进程组。下轮等待旧进程组结束后才能启动新进程，其他 Bot 的回合继续。Node 不重发未知结果的提示，也不因本地进程结束把它改成成功或 Provider 已确认取消。
-
-负责人每轮结束后，最新检查点之后的消息超过 20000 字节或事件超过 400 条时写一条 `ContextCheckpoint`，事件以归属和进度为主的会话也会写。检查点不覆盖的部分既不超过最新约 10000 字节的消息，也不超过最新 200 条事件。写检查点时只读取最新检查点之后、它的 `covers` 没有覆盖的事件，结果与读取整个会话相同。检查点是确定性摘录，不是模型写的总结。`decisions` 是不截断区，记本人对提问的回答和本人确认的工作结果，后续检查点原样继承，只在超过 200 条时为限制事件大小丢最早的；`summary` 是滚动区，只保留最新的 6000 字节。`recent_user_requests` 是被覆盖的最近 20 条本人消息摘录，只是历史，不代表需要长期遵守的指令。提示放不下时检查点依次让出滚动摘要、较早的本人消息摘录和未完成工作，`decisions` 最后才省略，并给出 `decisions_omitted`。
-
-本机调度 job、outbox、工作状态日志和原生 SDK 会话不进入事件日志。
-
-## 动态工具目录与上下文观测
-
-Provider 初始只收到 `tool_search`、`tool_describe`、`tool_call`、`context`、`read_skill`、`call_lookup` 和 `dispatch_work`（Cursor 的 MCP `tools/list` 相同）。`dispatch_work` 直接列出是为了派工不必先经一轮发现；只回复任务的轮次不列出它，健康提醒开启的轮次里 router 照常拒绝，线程模式下 `trigger.unavailable_tools` 会点名它。`tool_search { query?, offset?, limit? }` 返回本轮有权发现的领域工具及 `more/next`；`tool_describe { tool }` 返回原始 schema 和 effect；`tool_call { tool, arguments, call_ref? }` 进入同一领域 router，先解析实际目标再执行权限检查。目录不授予权限，也不能包装私有内部工具或再次嵌套发现工具。稳定指纹覆盖完整目录，未初始展示的 schema 变化同样会失效会话。
-
-`conversation.scheduler.context` 是本机或可达 owner 报告的限长观测，只包含 stable/dynamic 指纹、session generation、各分段 coverage、字节数、Provider 和真实阶段。`compiled` 仅表示已编译，不表示已发送；实际 Provider 回合回调和终态才推进 `started/completed/failed/cancelled/interrupted/unknown`。owner 不可达时不以入口的 Provider 状态代替。
-
-`records` 推送只包含 `type`、`conversation_id`、`messages`、`works`、`history_authority` 和 `refresh_metadata:true`。其中消息和工作是精确补丁，空数组不删除已加载历史。它不携带 jobs、context 或 Memory 冲突列表。客户端收到刷新标记后读取有界 `conversation`，需要完整分区时按 `history` 的游标继续读取，合并规则见[会话历史分页](#会话历史分页)。
-
-`scheduler.jobs`、`scheduler.scope_jobs`、`bot_settings.memory_staged_count` 和 `bot_settings.memory_conflicts` 属于入口本机。远端负责人的观察分别位于 `scheduler.remote.jobs`、`scheduler.remote.scope_jobs`、`scheduler.remote.memory_staged_count` 和 `scheduler.remote.memory_conflicts`，不能写进入口的本机列表。两类 Memory 冲突只公开身份、epoch/revision 和原因，不含候选文本。负责人不可达时保留空的远端观察及未完成覆盖状态，不用本机状态冒充负责人状态。
-
-队列的 `lane` 按触发来源区分 `main/task/schedule_routine/bot_message`；main 和 bot_message 共用主会话，task 按 work_id、routine 按 trigger 隔离 session 和 worker。`hold_reason` 来自实际 claim gate，可为 `active_turn`、`steering_settlement`、`provider_serial`、`task_limit`、`machine_slot`、`pending_check`、`backend_config_pending`、`attachment_preparation`、`earlier_input`、`resource_conflict`、`start_retry` 或 `budget_exhausted`（每日非本人触发回合的额度用完，UTC 次日恢复）。`start_retry` 表示该会话领取前的准备失败，正在退避，到时自动重试，期间不挡住其他会话。Node 的 Codex App Server 或 `opencode serve` 的启动配置有改动、而它们还在被回合或工作占用时，改动推迟到空闲再应用；用到它们的回合准备先尝试应用，仍被推迟时以 `start_retry` 每 10 秒重试，接纳后 30 分钟内不计入失败次数上限，超过后按普通准备失败计数。应用完成后仍启动不了的按普通准备失败计数。Claude Code 和 Cursor 每轮新起进程；Pi Bot 会话复用健康常驻进程，Pi 工作仍每轮启动独立进程，常驻进程最多保留 32 个且空闲超过 15 分钟会回收。pending check 只阻止与该未知结果共享执行边界的回合；不会自动重放写操作。`context.session_status` 为可选的 `{resumable,pending_generation}`，无可验证配置观察时省略，配置从下一回合生效。
-
-## 工作
-
-工作登记时会把发起方的模型覆盖和目标 Node 解析出的 Provider 与模型分别冻结到工作事件和投影。重试不会重新读取变化中的设置。远端任务必须省略显式模型，由目标 Bot 选择并冻结自己的模型；发送方带非空模型时在建立待投递记录前拒绝。
-
-每台设备只有一个协调角色：协调 Agent 加 Node 运行时。协调 Agent 的 Shell 完全访问本机，用 `vibeface codex call|send|watch` 直接经 `VIBEFACE_CODEX_SOCKET` 调用本机 App Server。发送到已有线程的入口由[线程定位](#codex-app-server-配置)决定。需要 Node 记录和观察的工作用协调工具 `dispatch_work { title, prompt, cwd, call_ref, agent?, target_node?, parent?, continues?, thread?, isolation?, model?, effort?, images? }` 派发。`title` 是给本人看的几个字，最长 120 字符。`agent` 是本机 `providers.execution` 里的产品，可省略：给了 `thread` 时沿用本机工作在该会话里用过的产品，没有工作在其中跑过的会话按 Codex 线程处理；给了 `continues` 时沿用原工作的产品；都没有时用本机 Bot 自己的产品（它在其中时），否则用其中第一个；不在其中时以 `execution_disabled` 拒绝；`agent` 与会话或原工作的产品不符时，错误点名 `agent` 和原产品。`effort` 只有 Codex、Claude Code 和 pi 接收，`images` 只有 Codex、pi 和 opencode 接收；产品不接收时在登记前拒绝，什么都不留。`isolation: "worktree"` 让工作在 Node 为它新建的 git worktree 里运行，不与其他写入方共用目录：`cwd` 必须在本机某个 git 仓库内，且整个仓库都在可用文件夹内（worktree 检出整个仓库），Node 在数据目录的 `works/<work_id>/` 下从该仓库当前 HEAD 建新分支 `vibeface/<work_id>` 和对应 worktree（不含未提交的改动），工作在其中与 `cwd` 对应的子目录运行。这个 worktree 的目录授权跟随 `cwd`：`cwd` 所在的可用文件夹被移除后，它也不再可用。`WorkDispatched.cwd` 记实际运行目录，`isolation { kind: "worktree", source, worktree, branch }` 记原目录、worktree 路径和分支，`dispatch_work` 的结果、`work_status`、Bot 上下文里的工作行和 `work_result` 轮次的触发事件都带它。Node 不合并分支，也不删除 worktree，由派工的 Bot 审阅后处理。只能用于本机的新工作：`cwd` 不在 git 仓库内、worktree 建不出来，或同时给了 `thread`、`continues`、其他设备的 `target_node` 时拒绝；其他登记检查先在原目录上通过后才建 worktree，被拒的派发不在仓库里留下分支。同一 `call_ref` 重试沿用已建的 worktree，不再新建。没有 `thread` 的工作首次启动时目录正被其他写入方使用（另一项未结束的工作、任务 Assignment，或项目目录重叠的 Bot 正在进行的回合）时不拒绝：工作保持 `accepted`，进度记为 `phase: "waiting"`，`dispatch_work` 返回 `waiting: "resource_conflict"` 和 `may_send: false`；占用方结束后由 Node 按等待先后启动它，Codex 工作此时由 Node 发送回合。等待期间不计发送时限，不占用目录，重启后继续等待；`interrupt_work` 会立即以 `rejected` 结束它。带 `thread` 的发送仍以 `writer_busy` 拒绝。登记后启动被拒时，`dispatch_work` 直接报错并带上原因，工作记为 `rejected`，要换新的 `call_ref` 重派。派发到其他设备时必须省略 `model`，由目标设备的 Bot 在接纳时冻结自己的模型；远端显式模型会在发送前拒绝。`work_id` 由 `(会话, trigger, call_ref)` 派生，同一轮重试同一 `call_ref` 先回读原工作，省略 `agent` 的重试沿用原工作的产品，不随执行开关变化；同一 `call_ref` 换了内容时拒绝，错误列出不同的字段；结果不明时用 `call_lookup` 查询。`hand_over_session { node, session_id, version, to? | stop_following? }` 把本 Bot 名下的外来会话转给 `to`（另一个 Bot 的会话 ID 或名称，给自己即重新关注），或 `stop_following: true` 不再关注；`version` 取自 `bot.sessions` 或 `list_sessions`，是最后改动该会话归属的事件 hash 前 16 位。只有会话当前所属的 Bot 能操作，运行该会话的设备写入；状态已成立时不写、重试只读回；版本已变时不写，错误里给出当前版本。返回 `{node, session_id, conversation_id, muted, version, changed}`。`propose_provider_config { execution?, app_server_socket?, codex_sessions?, bins? }` 提议本设备的路径，`execution` 列出要开启执行工作的产品：给出的必须是存在的绝对路径，其余由 Node 补齐，只留与现有设置不同的项；都相同时返回 `{status: "unchanged"}`。否则在本聊天写一张「允许 / 不允许」提问卡片，卡片里的路径缩写成 `~/…`，返回 `{status: "asked", question_id, proposed}`，此时什么都不写。本人回答后的那一轮，Bot 用 `apply_provider_config { question_id }`：回答为「允许」时经 `configure_provider` 的同一写入路径写入，返回 `{status: "applied", applied, also_filled}`；其他回答返回 `{status: "declined"}`，不写。同一提问重复调用只读回第一次的结果。提议只存在内存，Node 重启后要重新提议。密钥和其他变量不经这两个工具。`context { at? | before? | after?: {author, seq}, types?, author?, keyword?, limit?, blob_hash?, offset? }` 按本轮领取时的 `basis` 读历史，位置不随新事件移动：不给位置读最新的，`before` 或 `after` 读某条事件之前或之后的，`types` 按事件类型过滤，`author` 按作者筛选，`keyword` 按可见事件文本做字面子串搜索；筛选先于分页并受本轮 basis 限制。`more` 表示该方向还有匹配事件，`next` 给出下一页使用的 `before` 或 `after` 位置；一页最多 32000 字节，单个事件最多 8000 字节；`at` 只读该事件，把事件体的 JSON 文本从 `offset` 字节起放进 `body_json`，整个结果不超过 32000 字节，`next_offset` 指向下一页，各页拼接即完整事件体；位置超出本轮 `basis` 时报错。带 `blob_hash` 时读附件，`limit` 以 KiB 计、最多 32，UTF-8 文本以 `text` 返回并在字符边界分页，其他内容为 `data_base64`，附件还没到本机时返回 `pending_download: true`。`work_status { work_id? | before?, limit? }` 给出单个工作的完整记录（结果超过 32000 字节时截断并标 `result_truncated`），或从新到旧分页列出本会话的工作，`before` 接上一页最后一个 `work_id`。其他协调工具为 `nodes`、`context`、`work_status`、`interrupt_work`、`read_skill { skill_id }`、`recall { query? }`、`fetch_url { url }`、`list_bots {}`、`read_bot { bot }`、`list_sessions { before?, limit? }`（从新到旧分页列出本 Bot 名下的会话，带 `version`；还有更早的时返回 `next`，作为下一页的 `before`），`read_logs { node?, since_ms?, until_ms?, level?, source?, event?, conversation_id?, grep?, cursor?, limit? }`（读执行该工具的设备的 `node.log`，给了 `node`（成员 Node 的设备 ID）时经节点间 RPC 读那台设备的，已脱敏，按 `ts_ms` 从新到旧取，读取窗口内按 `ts_ms` 排序（时钟回拨后写入的记录多于窗口时，回拨前时间更晚的记录可能读不到），返回 `{records}`，`limit` 默认 50、最多 200；一页最多 32000 字节，`message` 截到前 2000 个字符，超过 2000 字节的 `fields` 换成 `{truncated: true, prefix}`，单条仍放不下一页时去掉 `fields`、继续截短 `message`；匹配的记录多于 `limit` 或更早的记录放不下时返回 `{records, truncated: true, cursor}`，`cursor` 是不透明字符串，带同样的筛选条件传回即续读，同一毫秒的记录也不重不漏），`read_health { node? }`（读执行该工具的设备，给了 `node` 时读那台成员 Node，返回 `{health, peers, triage}`：`vibeface health --json` 的内容、每台对端的 `{device_id, name, reachable, synced_ms}` 和分诊摘要；与 `nodes` 一样不给 Agent 路径、往返时间和断线统计。这两个工具只提供给主 Bot，且只在管理设备上本人消息开启的轮次或本机健康提醒开启的轮次可用，见[看健康检查](troubleshooting.md#看健康检查)；健康提醒开启的轮次只提供只读工具和 `propose_provider_config`，不含 `fetch_url`，`tool_search` 和 `tool_describe` 也只列出这些工具；Codex Bot 的这一轮用只读沙箱（`read-only`，Shell 保留网络以调用 Node 工具，仍能读文件并经本机 socket 间接写入，不构成安全边界；线程已被其他订阅者加载时 `web_search` 和 Shell 环境可能沿用原设置）、关闭 `web_search`，Shell 环境不带 `VIBEFACE_CODEX_SOCKET`；Claude Code Bot 的这一轮不用 `bypassPermissions`，以 `dontAsk` 在本人 Claude 设置已允许的之外只允许 `Read`、`Grep`、`Glob` 和指引里的 Node 工具 CLI 命令，指引也说明这一轮只读；opencode、pi 和 Cursor 没有按轮切换的权限，这一轮不启动产品，直接以 `rejected` 失败结束并说明原因），以及 `dispatch_work` 内部使用的 `track_work`、`bind_work` 和 `wait_work`。`list_bots`、`read_bot`、`create_bot`、`call_lookup` 查到的新建 bot 和轮次里的 `bot.configured_bot` 给出 bot 实际显示的长相 `avatar { outline, eyes, hue, picked }`：没挑过时由 bot ID 按 `packages/client/src/avatar/face.ts` 的 `faceOf` 派生，`picked` 为 `false`；工具结果不带长相版本 `avatar_version`；两端的派生由 `packages/client/src/avatar/derived-faces.json` 的共用向量核对。`fetch_url` 只读 http 和 https，解析出的每个地址都必须是公网地址，连接固定到核对过的地址，不走代理，最多 5 次跳转并逐跳核对，15 秒超时，正文最多 2 MiB，返回 `{ status, final_url, content_type, title, text, truncated }`，文字最多 20000 字符。
-
-唤醒工具 `remind { call_ref, note, in_minutes? | at_ms? }` 和 `message_bot { call_ref, bot, text, reply_to? }` 提供给除 Agent 任务和路由外的所有轮次。`remind` 写一个一次性 schedule（深度为当前加一，1 分钟至 366 天后）；`message_bot` 在对方会话写 `BotMessaged`，`message_id` 由 `(会话, trigger, call_ref)` 派生，每个 bot 每小时最多 10 条，正文最多 4000 字节。`reply_to` 是对方发给本 bot 的一条 bot 消息的 `message_id`，表示这条消息回答它；不是这样的消息时拒绝。对方被唤醒的轮次在 `trigger.question` 里带上原消息的 `message_id` 和 `text`（最多 2000 字节），它的 `bot.sent` 中已收到回答的条目带 `replied_by`。
-
-被派发的工作有自己的作用域：Node 启动工作时登记一个只属于这次工作的令牌，绑定网络、会话和 `work_id`，只授权 `work_note { text }` 和 `ask_dispatcher { question }`，其他工具一律返回 `tool_not_authorized`；Bot 轮次的令牌也调用不了这两个工具，`tool_search` 和 `tool_describe` 不列出它们。每次调用都核对该工作仍由本机为该会话运行，工作结束（完成、失败、中断、结果待确认）后令牌失效；令牌只存在内存，Node 重启后失效。`work_note` 把最多 500 字符的说明写成该工作的 `work_progress`，同一工作每 5 秒最多一条，不受执行器自身进度的间隔限制，返回 `{work_id, recorded}`。`ask_dispatcher` 的问题最多 2000 字节，`question_id` 由 `(work_id, 问题文本)` 派生，同一问题重试只读回原回执；一次工作最多问 5 个不同的问题，间隔至少 30 秒。它在同一事务里写带 `question` 的 `work_progress` 并接纳 `work_question:<question_id>`，立即返回 `{work_id, question_id, asked, delivery, next}`，工作不挂起，回答以后作为新消息进入该工作的会话。令牌和说明的下发方式按产品而定：Codex 在新线程的 `thread/start` 里以 Shell 环境和 `developerInstructions` 下发，之后在同一线程里运行的工作沿用该线程的令牌，由 Node 改绑到当前工作；Claude Code 和 pi 写进该工作进程的环境，opencode 写进会话环境，三者的说明附在工作提示词之后；Cursor 的 Shell 环境属于多个工作共用的进程，不下发；本人自己 Codex 上的线程和不是由工作新开的线程也不下发；由 Agent 任务轮次（trigger 为 `task:`）或工作区任务（trigger 为 `assignment:`）派发的工作同样不下发，它们的结果回到各自的 session，提问还到不了那里。
-
-修改 bot 的工具为 `update_profile { call_ref, name?, instructions?, avatar?, default_avatar? }`、`save_skill { call_ref, skill_id?, name, description, body }`、`remove_skill { call_ref, skill_id }`、`save_schedule { call_ref, schedule_id?, name, prompt, first_run_at_ms, every_minutes?, enabled? }`、`remove_schedule { call_ref, schedule_id }`、`remember { call_ref, memory_id?, text }`、`forget { call_ref, memory_id }`、`create_bot { call_ref, name, instructions?, project_node?, project_cwd? }`、`configure_bot { call_ref, bot, name?, instructions?, model?, skills?, all_skills?, avatar?, default_avatar? }` 和 `delete_bot { bot }`，只提供给本人消息触发的轮次。Node 再核对 trigger 是 `message:<id>` 且该消息是本会话的本人消息，`cause` 取自 trigger，`change_id` 由 `(会话, trigger, call_ref)` 派生，同一 `call_ref` 同内容返回原记录，换内容拒绝，`call_lookup` 也能查到修改。改前值取自投影，没有变化的修改被拒绝。参数不接受其他字段，AI 服务和文件夹只能在设置里改。`model` 为空表示跟随设备默认；`skills` 是启用的 skill ID 集合，必须都在库里，删除的 skill 从各 bot 的集合里去掉，`all_skills: true` 恢复全部，两者不能同时给。`avatar` 为 `{ outline?, eyes?, hue? }`，至少给一项，没给的项取这个 bot 当前显示的长相补全；`hue` 只能取 20、45、100、130、155、180、205、230、255、285、315、345；补全后与当前显示的长相相同时被拒绝。`default_avatar: true` 恢复由 bot ID 派生的长相（写 `null`），与 `avatar` 不能同时给。同一 `call_ref` 重试时，给出的长相各项与原记录的 `after` 相同即视为同内容。修改名称和说明需要会话有机器人；`create_bot` 和改名都不能与现有 Bot 重名（忽略大小写和首尾空格）；schedule 只能由创建它的会话修改。每个 bot 最多 20 个活动 schedule；本机新增或恢复记忆时以 50 条有效记忆为接纳上限，回合完成事务逐条重检容量。不同离线 Node 的合法新增合并后可能超过该数量，不为容量删除已签名事实。笔记每条最多 500 字符，像密钥的内容被拒绝。一条本人消息最多建 3 个 bot。`create_bot` 的 `bot_id` 和会话 ID 由 `(会话, trigger, call_ref)` 派生，Agent 只给名字。各协调工具的 `call_ref` 只作本次调用的重试键，须为 1-128 个 ASCII 字母、数字、`-`、`.` 或 `_`，不合规时错误点名 `call_ref`。`delete_bot` 在被删 bot 的会话写 `BotDeleted { cause }`，不能删除发起轮次的 bot 自己，重复删除不写新事件；网页由本人签名写 `BotDeleted { attestation }`，RPC 为 `delete_bot { conversation_id, attestation }`，返回 `{ written, primary }`。
-
-Node 接纳工作时核对派发方是成员 Node 且处于进行中的调度轮次，并核对 `cwd` 位于自己的 `roots` 内。本机工作的 `kind` 是执行它的产品，由该产品的执行器开始、复查和中断。Codex 工作（`kind=codex`）：`track_work` 写 `WorkDispatched` 并返回 `{work_id, call_ref, state, may_send, send_by_ms, cwd, thread_id?}`，只有第一次登记且由 CLI 发送时 `may_send=true`；CLI 用 `thread/start`（`approvalPolicy=never`、`danger-full-access`）开线程，`bind_work {work_id, report: {status: "thread", thread_id}}` 绑定后才发 `turn/start`，`clientUserMessageId` 为 `work_id`，再 `bind_work {work_id, report}` 回报 `{status: "turn", turn_id}`、`{status: "rejected", kind, detail}` 或 `{status: "unknown", reason}`；`unknown` 时 Node 先对账，不重发。`send_by_ms` 为登记后 60 秒，之后不再发送；再过 30 秒仍没有回合时，还没绑定线程的记为 `rejected`；已绑定线程的由 Node 按 `clientId` 复查，找不到就记为 `unverified`，之后回合出现仍照常跟进。`target_node` 是其他设备时，任务（`kind=task`）作为那台设备协调 Agent 的一轮执行，由它在本机直连派发。`continues` 在原工作的 thread 上开新 turn，原目标不可达时报错，不改派。`thread` 是本机已有的 App Server 线程（`vibeface codex send`）。CLI 用 `wait_work` 定位线程，在线程所在的 App Server 用 `thread/read` 取 `cwd` 并发送。入口和覆盖策略见 [Codex App Server 配置](#codex-app-server-配置)。读不到本人的 Codex 时在登记前报错（`cannot tell which Codex App Server has thread …`），什么都不写；Codex 报 `already has an active writer` 时，CLI 按未发出处理，登记后回报 `rejected`，不重发。Node 通过读取 turn 跟进，避免反复 `thread/resume`。线程是 Codex 子 Agent（`source.subAgent`）时 Codex 不接受直接输入，CLI 在登记前拒绝并给出 `parentThreadId`，什么都不写；两边的 App Server 都没有这个线程（`thread/read` 回答 `thread not loaded` 或 `thread not found`）时同样在登记前拒绝，什么都不写。未配置本人 Codex 的 socket 时，错误提示用 `propose_provider_config app_server_socket` 提议。错误说明 `thread/resume` 和重试都加载不了它，也不能把它的文件复制、链接或 resume 进 Node 的 App Server；Bot 告诉本人没有送达，并给出在原会话里发送的原文，本人要求时才不带 `thread` 另开工作；Node 登记时即为 `starting`，与 `continues` 互斥。发送前 Node 读取并规范化线程的真实目录，核对它位于本机 `roots` 内，并与显式 `cwd` 一致；回合进行中则 `turn/steer`，否则 `turn/start`。几项工作可共用一个回合，各自结束并各自回报。
-
-Codex 默认 bypass。Node 订阅的线程上的服务端请求和不属于线程的请求由 Node 挂起并交给协调 Agent：Agent 用 `vibeface requests` 查看、`vibeface respond <request_id> '<result-json>'` 回答，需要本人时用 `vibeface triage raise --request-id … --question … --choice <标签>` 在负责该会话的 Bot 聊天里提问，提问挂住请求直到有回答。本人答案先持久化，再经私有 `HeldAnswerControl` 绑定原问题、请求、session、turn、transport generation 和响应 schema，回到原执行设备递交。基础审批按原请求动作递交，文字题由捕获配置的新协调会话整理。普通 Bot 在提问后不能代答。不属于任何 Bot 的会话先归给主 Bot 再按归属处理；没有 Bot、不属于线程或后台线程（`codex exec`、子代理）上的请求立即兜底。没有协调 Agent 或 120 秒内无人处理时按方法拒绝并记录（见 `packages/docs/codex-app-server.md`）。其他客户端的请求留给原客户端。Node 不自动重试写请求。请求 ID 由方法、线程、回合、`itemId` 或 `callId` 及 `approvalId` 的哈希确定，缺少这些字段时随机生成。重连后同一请求再次到达时沿用原有提问或 Agent 事件，只改用新连接的 JSON-RPC ID，不会再提问一次。连接后 App Server 读完 Node 订阅的线程，本设备提过问、仍未回答但请求未再到达的提问由本设备写 `question_closed` 关闭；之后同一请求再到达时按方法兜底。
-
-工作状态为 `accepted`、`starting`、`running`、`interrupting`、`finished` 和 `unverified`。每次转换在同一事务更新本机日志并追加对应事件。`WorkFinished.outcome` 为 `completed`、`failed`、`interrupted`、`rejected`（从未启动）或 `unverified`；只有 `unverified` 可以被本人签名的 `WorkFinished` 取代。`unverified` 由目标自己写，或由会话当时的负责人为已被移除的目标写入；入库时按因果上的负责人校验非目标作者，目标自己的结果和本人签名的结清都优先于它。工作结束时若原消息的 `report_results` 不为 `false`，负责人把 `work:<work_id>` 入队，下一轮向本人汇报。`unverified` 不入队；保持 5 分钟仍未结清时，负责人给派工 Bot 写一条一次性提醒（与 Bot 自己的 `remind` 相同的 `BotChanged` schedule，`depth` 为 1），说明这项工作在等本人确认，工作状态和之后的 `work:<work_id>` 汇报不变。派给另一台设备的任务在 `dispatch_waiting` 停留 30 分钟时，派发方同样只提醒一次，不重发，也不改变派发状态。
-
-Bot 使用的 App Server 每次重连时连接 epoch 加一。Node 对未结束的工作调用 `thread/read` 只读复查，读不到原 turn 时进入 `unverified`。Node 每分钟复查运行中的工作和可复查的 `unverified` 工作，补上漏掉的结束事件。复查不重发工作。
-
-## 事件 DAG
-
-`SignedEvent` 包含三个字段：
-
-- `hash` 为 `canonical_body` UTF-8 字节的 SHA256。
-- `canonical_body` 为原始规范 JSON 字符串，校验时保留并核对这些字节。
-- `signature` 为作者 Ed25519 签名，签名输入是 `vibeface:event:v1:` 加十六进制 hash 的 ASCII 字节。
-
-```text
-Event {
-  version, network_id, author, seq, prev, deps,
-  scope_id, created_at_ms, body, blobs
-}
-```
-
-每台 Node 在网络中只有一条日志：`seq` 从 1 连续递增，`prev` 为同一作者 `seq - 1` 的 hash。`deps` 引用写入时依据的其他作者事件。`created_at_ms` 用于展示，排序时只在 `lamport` 相同时作为第二键。SQLite 的 `events` 行另存本机首次落库时间 `seen_at_ms`；它不进入签名 envelope、不随事件同步，投影重放时复用原值。收到的事件 `created_at_ms` 与 `seen_at_ms` 相差超过 5 分钟时，Node 记一条 `event.clock_skew` 警告日志，只用于排查写入方时钟，不影响入库。浏览器不写日志，它发起的写入由所连 Node 作为作者写入并附 `attestation`。
-
-| 类型 | 主要字段 | 作者 |
-|---|---|---|
-| `conversation_created` | `title` | 入口 Node |
-| `conversation_owner` | `scheduler_node`、`epoch`、`attestation?`、`cause?` | 入口 Node；bot 建 bot 时由负责人写，带 `cause` 不带签名 |
-| `bot_created` | `bot_id`、`name`、`instructions`、`project?`、`attestation?`、`cause?` | 同上 |
-| `bot_messaged` | `message_id`、`from { conversation_id, name }`、`text`、`hops`、`reply_to?` | 发送方会话的负责人，写在对方会话 |
-| `schedule_controlled` | `schedule_id`、`action`、`attestation` | 入口 Node |
-| `bot_project_set` | `project`、`attestation` | 入口 Node，写在该 bot 的会话 |
-| `bot_avatar_set` | `version`、`avatar`、`attestation` | 入口 Node，写在该 bot 的会话；`version` 为 `null` 或 16 位十六进制，签名覆盖 `version`，投影只用 `avatar` |
-| `message_steered` | `message_id`、`reply` | steer 这条本人消息的 Node，在宿主回复 `reply` 完成且消息并入其中时写 |
-| `input_posted` | `message_id`、`target`、`intent`、`sequence`、`expected_revision?`、`text`、`attachments`（空时省略）、`report_results`、`quotes?`、`attestation?` | 入口 Node 封装本人签名的普通输入 |
-| `workspace_commanded` | `command_id`、`command`、`acting_assignment?`、`attestation?`、`cause?` | 命令写入 Node；按具体命令核验本人签名、Bot 因果来源或执行 Node 身份 |
-| `message_posted` | `message_id`、`role`、`text`、`attachments`、`report_results?`、`in_reply_to?`、`status?`、`failure?`、`answers?`、`attestation?` | 本人对原问题的答案（含普通问题与审批）由接收答案的 Node 写，`answers` 绑定原问题，`message_id` 为 `a-<question_id>`；assistant 回复由负责人写 |
-| `work_dispatched` | `work_id`、`trigger`、`dispatcher`、`call_ref`、`kind`（执行它的产品名，或 `task`）、`model?`、`resolved {provider, model}`、`cwd`、`title`、`prompt`、`continues?`、`parent?`、`thread?` | 目标 Node；`resolved` 必填，其 `model` 为 `null` 时跟随 Provider 默认 |
-| `work_progress` | `work_id`、`phase`、`summary`、`thread_id?`、`turn_id?`、`subagent?`、`question? { question_id, text }` | 目标 Node；带 `question` 的一条是工作向派发它的 Bot 提的问题，`question_id` 须等于由 `(work_id, text)` 派生的值，`text` 最多 2000 字节 |
-| `work_finished` | `work_id`、`outcome`、`result_text`、`failure_reason?`、`failure?`、`attestation?` | 目标 Node，本人结清时由入口写 |
-| `notification_acked` | `notification_id`、`client_id`、`attestation` | 入口 Node |
-| `question_asked` | `question_id`、`target?`、`severity`、`text`、`choices: [{label, action?}]`、`about {node, agent, session_id, cwd, summary, request_id?}`、`attention {kind, device_id}`（必填） | 提问的 Node；写在拥有该会话的 Bot 会话；原生审批动作仅为 `allow_once` 或 `deny` |
-| `question_closed` | `question_id`、`reason`（`request_lost`） | 提问且挂着该请求的 Node，写在提问所在会话；其他作者的关闭不计入。已有回答时回答为准，与到达顺序无关；关闭后回答被拒绝 |
-| `session_attributed` | `node`、`agent`、`session_id`、`cwd`、`summary` | 运行该会话的 Node，写在接手 Bot 的会话；rank 最大者为准 |
-| `session_muted` | `node`、`session_id` | 运行该会话的 Node，写在当前接手 Bot 的会话：不再关注，新的 `session_attributed` 撤销 |
-| `bot_changed` | `change_id`、`cause`、`change` | 负责人 |
-| `memory_controlled` | `memory_id`、`base`、`after`、`attestation` | 本人客户端签名，入口 Node 封装；不运行模型 |
-| `context_checkpoint` | `covers`、`summary`、`recent_user_requests`、`open_work`、`decisions` | 负责人 |
-| `schedule_run_claimed` | `schedule_id`、`slot_ms`、`owner_epoch` | 负责人，写在 schedule 所在会话 |
-
-`question_asked.attention` 必填。`kind` 为 `question`、`approval` 或 `browser_takeover`。`device_id` 可为 `null`，非空时必须等于 `about.node`；`browser_takeover` 必须提供该运行设备。卡片类型不授予额外权限。
-
-`question_asked.target` 记录问题的输入目标。外部 Agent 会话没有执行绑定时，只有运行设备签名的 `session_attributed` 能证明该会话归属当前 Bot，问题及其答案才属于该 Bot 的主会话；无法证明归属时保留未知目标，不作为主会话输入。
-
-`bot_changed.change` 按 `kind` 区分：`profile { name?, instructions?, model?, reasoning_effort?, skills?, avatar? }` 的每项为 `{ before, after }`，`avatar` 的两端为 `{ outline, eyes, hue }` 或 `null`（由 bot ID 派生）；`skill { skill_id, before, after }`、`schedule { schedule_id, before, after }` 与 `memory { memory_id, before, after, base, origin, essential }` 的 `after` 为 `null` 表示删除。skill 为 `{ name, description, body }`，名称最多 64 字符，说明最多 512 字节，正文最多 16 KiB；schedule 为 `{ name, prompt, first_run_at_ms, every_minutes?, enabled, depth? }`，名称最多 120 字符，说明最多 8 KiB，`every_minutes` 为 5 至 40320，省略时只运行一次。说明（instructions）最多 8192 字节。这个事件不带 `attestation`。`cause` 为 `{ conversation_id, message_id }`，入库时要求 `prev` 或 `deps` 中有该会话、该 `message_id` 且带 `attestation` 的本人消息，否则拒绝；带 `cause` 的 `conversation_owner` 与 `bot_created` 按同一规则核对，`conversation_owner` 还必须是 epoch 1 且 `prev` 是同一会话的 `conversation_created`。没有 `cause` 的只能是新建的一次性 schedule，且 `depth` 至少为 1。其他配置投影比较 rank：名称、说明、模型、推理强度、skill 和长相逐项后写者胜并合并进机器人定义，长相与 `bot_avatar_set` 共用一项，skill 全网按 `skill_id`、schedule 按 `schedule_id`；Memory 按 network/conversation/memory_id 隔离，用户永久优先，用户间比较 control_revision 再比较 operation_id，自动间按 rank 后写者胜，删除保留墓碑，`schedule_controlled` 按 rank 改 `enabled` 或删除，修改记录按 `change_id` 取 rank 最小者。
-
-自动 Memory origin 只接受 agent/review，不接受 user、import 或 user_controlled。所有非空 Memory base 必须指向 prev/deps 中已存、已验证的真实父事件，目标网络、会话、ID、epoch、revision 和 counter 一致，自动 before 还要等于该来源的值。入口把 source hash 加入直接依赖。导入不比较当前赢家，空 base 表示签名者未见版本，不检查封装事件全部祖先是否无此 ID。用户接管后永久保护，包含删除墓碑；未保护 Agent 并发仍 LWW，并发用户删除没有额外优先级。未知写先按 operation_id 读回，客户端保留原请求且不自动换 base 重签。
-
-`context_checkpoint`、没有 `cause` 的 `bot_changed`（bot 自设提醒）、`schedule_run_claimed` 和 `bot_messaged` 只能由对应会话的负责人写：前三者看写入的会话，`bot_messaged` 看发送方会话 `from.conversation_id`，写 `bot_messaged` 时 `deps` 也包含发送方会话里各作者的最新事件。入库和本机写入都按作者写入时的认知核对：只看作者自己此前的事件和每个 `deps` 所在日志到该依赖为止的 `conversation_owner`，其中 epoch 最大的若有一条指名作者即通过，否则拒绝并记 `sync.event_rejected` 日志。`schedule_run_claimed` 的 `owner_epoch` 还必须等于这个最大 epoch。作者还没看到的换负责人不算违规；乱序到达的事件先等依赖入库再核对，所以各副本结论一致。换负责人后旧负责人结束回合时只写回复，不再写检查点。同一 `(会话, schedule_id, slot_ms)` 的领取投影为 `schedule_claims`，`owner_epoch` 大者胜，相同时作者较小者胜，与到达顺序无关。
-
-通知由五类事件派生，通知 ID 即该事件 hash：Bot 回答 `message_posted(assistant)`（`status` 为 `completed` 时类型为 `manager_response`，其余为 `manager_attention`）、其他 Bot 发来的 `bot_messaged`（类型 `bot_message`，记在收件会话）、`work_finished`（类型 `work_finished`）、会话里的 `question_asked`（类型 `question`）和新的会话归属 `session_attributed`（类型 `session_attributed`）。会话归属投影 `session_owners` 来自 `work_progress.thread_id`（作者即设备）和 `session_attributed`：工作记录 rank 最小者胜，`session_attributed` rank 最大者胜并覆盖工作记录，`session_muted` 置 `muted`；所属 Bot 已删除的行读取时视为无主。Codex 回合内部的命令、diff、推理和工具输出不进入 DAG。
-
-入库逐个检查，顺序为 hash、网络、事件形状与 `attestation`，重复，作者是当前成员或带上限的已撤销设备，作者签名，然后才看 `seq` 与 `prev` 的连续性和 `deps` 是否已入库。签名只在入库时验证一次，未通过验证的事件不会入库，也不会触发 `forked`。重复事件忽略；序号跳过的事件丢弃并从缺口重新拉取；`prev` 或 `deps` 还没入库的事件进入 `pending_events`，等它们入库后在同一事务内自动入库。`pending_events` 最多 10000 条，满了之后到达的事件这次丢弃，之后的同步轮次再拉。入库后才向本机客户端推送该事件的 `changed` 并执行它的后续动作，例如 `bot_deleted` 停止该 bot 的回合；还在等待的事件不推送。所有事件存在同一张 `events` 表：`prev` 是本机主分支头的为 `main=1`，同作者同序号的另一支为 `main=0`，作为分叉证据，不锁住会话。每行另存事件类型 `kind` 和它所指的消息、工作或提问 `subject`，按类型的读取（检查点、负责人记录、触发事件、`context` 的类型过滤）走索引。`log_heads` 保存每个作者主分支的 `max_seq` 和 `head_hash`，即本机版本向量。
-
-`effective` 标记事件是否计入投影，只由签名证据决定：作者从分叉序号起两支都不计入；当前成员 Node 计入此前的主分支事件；被撤销设备计入不超过上限的事件，分叉后沿 `cutoff_hash` 往回的那一支也计入。依赖只决定顺序，不传递是否计入。成员目录变化或分叉证据到达时，同一事务内重新计算 `effective`，有变化时清空并按顺序重放 reducer 写的投影表，本机账本不变，不重放副作用，然后推送一条不带会话的 `changed`。
-
-入库时计算 `lamport = 1 + max(prev, deps 的 lamport)`，读取顺序为 `(lamport, created_at_ms, hash)`。投影由 reducer 对每个事件增量执行一次：同一 `message_id` 取因果最早者；`ConversationOwner` 取 `epoch` 最大者；工作状态只前进。负责人同级再相同时取请求身份较小者，请求身份为 `SHA256(attestation 签名输入 ‖ 签名设备)`。同一份已签名请求经不同入口重试时请求身份相同，外层事件 hash 不参与仲裁，重试不会改变结果。
-
-事件上限为 1 MiB。事件的 `blobs` 使用 `BlobRef { hash, size }`；本人消息的 `attachments` 为 `{ hash, size, name }`，按哈希升序、每个文件一次，与事件 `blobs` 一一对应，`name` 为 1 至 255 字节、不含路径分隔符和控制字符的文件名。附件单件上限 64 MiB，正文是 `blobs/sha256/<前两位>/<hash>` 文件，按网络和会话引用授权读取。
+`bot_get` 按一次提问及对应答复分组，依次返回较早至较新的内容。默认取最近 32 轮，最多 64 轮，并受响应字节预算限制。将 `next_before` 作为下一次请求的 `before` 读取更早内容。刷新旧页时按 `message_id` 合并消息、按 `proposal_id` 更新草稿和已关联结果。
 
 ## 写入保护
 
-Node 的写入状态为 `aligning`、`read_only`、`writable` 或 `forked`。只有 `writable` 时 Node 追加自己的事件，其他状态下所有本地写入在追加时被拒绝，调度和执行在进入 `writable` 前不启动，进入 `forked` 后不再开始新的回合和定时时刻。读取、同步和入库其他设备的事件不受影响。
-
-每次进入 `writable`，Node 在本机 `identity_meta.write-file` 记下数据库文件的 inode 和创建时间。启动时文件仍是这一个，说明它就是上次写入用的数据，直接可写，不等其他 Node。复制数据目录或从备份恢复都会产生新文件，对不上，才走下表的对齐。
-
-| 状态 | 进入条件 | 离开条件 |
-|---|---|---|
-| `aligning` | 启动时数据库文件不是上次写入用的那个，且成员目录中还有其他 Node | 本次启动以来每台其他当前成员 Node 都确认过：一次同步结束时它记录的本机 `max_seq` 不大于本机，本机在该序号上的事件就是它的头，本机日志也没有分叉；对端更多时先拉回本机自己的日志。成员目录变化时重新判断，被撤销的 Node 不再需要确认 |
-| `read_only` | 对齐中且还没确认的 Node 都同步失败 | 这些 Node 恢复后补齐确认，或本人调用 `confirm_writable` |
-| `writable` | 启动时文件对得上、没有其他 Node、对齐完成或本人确认 | 发现分叉 |
-| `forked` | 本机存有自己日志的另一支 | 不离开；撤销这台设备后用新数据目录重新加入 |
-
-拒绝写入时的错误为 `this Node is aligning with other Nodes; try again shortly`、`this Node is read-only until you confirm it was not restored from a backup` 和 `this Node's log has forked and it no longer writes`，网页翻译成中文。`confirm_writable` 只记录在本机，不进入 DAG，对 `forked` 无效。
-
-分叉的两支经同步传给每台成员 Node，从分叉序号起两支都不计入，其他作者和其他会话照常写入。同一设备的两份副本都会存有对方那一支，都进入 `forked` 并停止写入。`write_state` 返回 `{ state, conflicts }`，每条冲突含作者、序号、本机主分支的版本（`kept`）和另一支的版本（`other`）。状态变化时向已订阅的浏览器推送 `{"type":"changed","payload":{"type":"write_state","state":...}}`。
+每个作者只签署自己的线性记录。其他节点按个人网络、有效成员及记录种类检查作者权限。对话中的执行报告依据已签名的决定和目标节点签名的工单结果生成。两者可能以不同顺序到达。只有决定、尚未见到工单时，状态为 `dispatching`，不能视为成功或失败。显式继续时沿用已批准的请求和目标，先确认实际收件状态。
 
 ## Node 之间的传输
 
@@ -516,14 +228,7 @@ Node 的写入状态为 `aligning`、`read_only`、`writable` 或 `forked`。只
 
 ### 同步
 
-1. 双方交换 `{"type":"hello", network_id, vector: {author: [max_seq, head_hash]}, boot, membership_epoch, membership, forks}`。成员目录摘要不同时交换 `membership`，双方都合并为并集。
-2. 对每个对方领先的作者发 `{"type":"pull", author, from_seq, limit}`，对方按 `seq` 升序返回主分支事件，每批最多 1024 条、合计 8 MiB。
-3. 对方的头本机没有时，从两边较小的序号起每次加倍退后、每次拉一条，直到拉到本机已有的事件，再向后拉回对方那一支。
-4. `forks` 是本机所有分叉作者从分叉序号起两支事件 hash 的摘要，没有分叉时为空字符串。摘要不同时发 `{"type":"forks", after}`，`after` 为上一页最后一条的 `[author, seq, hash]` 或 `null`，对方返回其后的分叉证据，每页限额同 `pull`，每轮最多 4 页。本机按对端记住读到的位置，下一轮接着读，读完后清空。
-5. 本机日志头一变就向已连接的成员发 `{"type":"have", author, seq, hash}`，不论事件经哪条路径写入，对方落后时立即同步。`have` 只播报本机自己的日志头，其他作者的事件靠 Hello 转达。收到的 Hello 带本机没有的头、不同的成员目录摘要或新的一对不同分叉摘要时，也立即同步。空闲连接每 60 秒重新 Hello。一轮有进展但仍有作者落后（例如待补依赖的事件超过暂存上限），或分叉证据还没读完时，立即再同步一轮。对方主动关闭它连来的连接时立即重新同步。与某个成员的同步由成功变为失败或由失败恢复时，向已订阅的客户端推送一条不带会话的 `changed`，客户端据此重读 `nodes`。
-6. `boot` 是对端本次启动的编号。编号变化说明对端重启，本机立即关闭到它的旧连接并重新同步，不等 QUIC 空闲超时。
-
-同步只写入历史和投影，不重新执行历史中的操作。同步失败按退避重试，最长间隔 30 秒。Hello 只读，10 秒没有回答就算这一轮失败；其他请求仍按 30 秒超时。
+节点按作者交换日志头，收到 `have` 后可请求缺少的连续区间。成员变化和地址更新单独处理。接收记录时验证网络、作者、签名、序号和前条摘要，拒绝同一位置的冲突记录。具体可见范围见[换设备时哪些历史会同步](history-sync.md)。
 
 ### 网络变化
 
@@ -539,33 +244,9 @@ iroh 1.3 不能在运行中补绑定 socket：未配置 `bind` 时 IPv6 通配�
 
 每台 Node 为自己签一条地址记录 `{ version, network_id, device_id, seq, endpoint, gateway_url, relay? }`，以 `address` 域签名，`seq` 严格递增。`gateway_url` 在启用网页时取 `public_url`。`relay` 只在本 Node 运行 relay 时出现，取 `relay_url`。成员把记录里的 `relay` 加入自己的 relay 候选；`endpoint` 里的 relay 只用于拨号，不加入候选，因为对方的 home relay 未必接纳本 Node。同步循环每 5 秒检查本机地址，变化后重签并唤醒同步；成员之间经 `rpc` 的 `addresses` 交换记录，最多保留 256 条。浏览器经 `entrances` 读取，用 WASM 验签，丢弃非成员、已撤销、其他网络和带路径或凭证的 `gateway_url`。浏览器为每台 Node 保存已接受记录的 `seq` 高水位，撤回地址的记录也保存，刷新后不接受更旧的记录。HTTPS 且主机不是回环、私网或单段名称的入口算公网，二维码只用公网入口。
 
-### 附件
-
-接收方在 `vibeface/blob/1` 上发送 `{ network_id, hash, size, offset }`。来源核对请求方是成员 Node、该哈希被本机某个事件引用且大小一致，然后从 `offset` 起按 64 KiB 发送。接收方写入 `blobs/partial/<hash>.part`，每 1 MiB `fsync` 并在 SQLite 中提交偏移，断线或重启后从已提交位置继续。收齐后核对大小和 SHA256 再原子改名。一次只下载一个附件，暂存最多 256 MiB、64 个对象。
-
 ### 节点间 RPC
 
-`vibeface/rpc/1` 的请求为 `{ type, network_id, ... }`：
-
-| type | 用途 |
-|---|---|
-| `capabilities` | 项目目录、是否运行 relay、管理 Agent 类型与能力，以及 Codex 状态 |
-| `addresses` | 交换签名地址记录 |
-| `deliver` | 入口 outbox 向负责人投递消息或 job |
-| `scheduler_jobs` | 读取负责人上该会话最近的调度回合，`replied` 表示回复已写入 |
-| `progress_read` | 读取管理轮和原生工作的临时进度 |
-| `dispatch_work` | 派发方请求目标接纳工作 |
-| `interrupt_work` | 停止目标上的工作 |
-| `codex_state` | 转发本人读状态，要求 `human: true` |
-| `respond` | 另一台设备的 Bot 应答本设备挂起的请求（App Server 请求或等待中的 hook），同一请求只应答一次 |
-| `hand_over_session` | 另一台设备上的 Bot 转交或不再关注本设备运行的会话，带发起 Bot 的会话 `from` 和它看到的 `version`；本设备核对归属与版本后写入，状态已成立时不写 |
-| `cancel_manager`、`resolve` | 转发本人的管理控制，要求 `human: true` |
-| `pending_joins`、`approve_join` | 汇总其他入口上的加入请求，把批准转发到保存请求的 Node |
-| `health_problems` | 读取本设备已成立的健康问题，最多 32 条，`detail` 截到 500 字符；调度主 Bot 的 Node 每轮健康检查向已连接的成员读取，交给主 Bot |
-| `read_logs`、`read_health` | 另一台设备的主 Bot 用 `read_logs`、`read_health` 的 `node` 读本设备的日志和健康状态，`args` 与本机工具相同；访问限制在发起设备上核对。`health_problems`、`read_logs`、`read_health` 只接受本机记录里调度主 Bot 的那台 Node，主 Bot 刚换设备、本机还没同步到时会拒绝 |
-| `join_changed` | 保存请求的 Node 告知本机持有的加入请求有变化，不带请求内容；收到的 Node 向本机客户端推送不带会话的 `changed`，不回传、不转发。同步正常但 3 秒内没有送达的 Node 在 3 秒后补发一次 |
-
-`addresses` 请求为 `{ type: "addresses", network_id, records }`，回复为 `{ records }`；两者的 `records` 都是必填的签名地址记录数组，显式 `[]` 表示只拉取。外层额外字段不改变现有路由行为。缺失、null、错误类型或任意元素结构错误会在合并前整批拒绝，返回固定的脱敏协议错误，不写入合法前缀。结构合法的记录仍逐条验签并核对个人网络和当前 Node 成员资格；无效记录被跳过，其余有效记录正常接受，保留现有 256 条上限与 seq 高水位规则。地址交换失败不阻断后续历史同步。
+已授权节点间优先使用直连，必要时经网关转发。发送写操作后丢失回执时，不能自动切换传输再次发送。`bot_decide` 转发给生成该提议的节点。目标设备上的 `check_draft_target` 和 `ticket_received` 只检查能否派发或是否收到原工单。只有 `ticket_dispatch` 会创建执行任务。执行输出日志留在执行设备，按需读取。
 
 ### Relay 与公共节点
 
@@ -633,12 +314,4 @@ P 的 `ready_windows` 表示已耐久收到 Hold 请求，不表示已经揭钥�
 
 ## 通知和自动后续
 
-加密通道推送 `{ "type": "changed", "payload": ... }`。由某条事件引起的会话推送带该事件的 `author` 和 `seq`，客户端据此推进自己的版本向量，断线重订阅时带上，由 `subscribe` 补发错过的事件。不由事件引起的推送（工作和任务进展引起的会话失效、重读提醒、目录和加入请求变化、写入状态变化）无法补发，带 `notices: {boot, n}`：`boot` 是本进程启动时的随机值，`n` 是本网络这类推送的计数，每发一条加一，`resync` 推送带当前值。客户端在会话里记住收到的最新值，重订阅时带上，不一致就全量重读。客户端在追平期间每 2 秒重新订阅一次检查入口是否追上，这种检查只带 `vector`，不带也不记 `notices`，在途的推送不会引起全量重读。payload 区分历史变更、`manager_progress`、`native_progress`、`write_state` 与失效提醒。本机签名成员目录有变化时（加入、撤销、自行离开、权限变化或同步合并来的新事件），Node 推送一条不带会话的 `changed`，客户端据此重读 `directory`。本机持有的加入请求被提交、揭示随机数、批准、拒绝或撤回时，Node 推送同样不带内容的 `changed`，不含 `join_id` 或状态；管理设备重读 `join_status`，其他成员只重读 `directory`。保存请求的 Node 同时向同步未失败的其他成员 Node 发 `join_changed`，它们各自向本机客户端推送同样的 `changed`，所以连在任何一台 Node 上的管理设备都能立即重读到另一台 Node 持有的请求（`join_status` 不带 `join_id` 时经 `pending_joins` 汇总）。通知只发一次，不重试；当时连不上的 Node 在同步恢复时会推送 `changed`，客户端届时重读。加入请求按 Node 时钟过期，不推送；列表里每条请求都带保存它的 Node 给出的 `expires_at_ms`，客户端在最早的到期时间之后重读，仍未过期就每 5 秒再读，直到它消失。客户端读取 `notifications`，用稳定 `client_id` 确认 `notification_id`，不同浏览器各自确认。会话的历史变更带 `open_works`：Node 现算的该会话仍要本人看的工作，客户端用它整体替换这个会话在任务和待处理里的部分，不自己按到达顺序推断；跨设备同步晚到的旧工作因此不会让后来的失败消失。
-
-管理进度包含 `conversation_id`、`trigger`、`invocation_id`、`source_node`、递增 `sequence` 和 `progress`，`progress.type` 为 `text_delta`、`text_snapshot`、`status` 或 `tool`。原生进度包含 `conversation_id`、`work_id`、`target_node`、`sequence` 和 `progress`。临时进度不写入事件日志。客户端读取 `conversation` 时，入口为该会话建立有界的只读观察，经 `progress_read` 从负责人和执行节点读取进度。回合状态变化时，该设备在进度环里放一条只在环内的 `job_changed` 提示，观察方收到后让客户端重读会话；它不进事件日志，也不推给本机客户端。
-
-客户端界面默认选择 `report_results=true`。签名输入和 `message` RPC 必须显式携带布尔值 `report_results`，该值保存在用户输入中；缺失、null 或非布尔值会被拒绝。为 `false` 时，该消息引出的工作结束后不再入队汇报。
-
-协调 Agent 总是完全权限，没有自主度设置和只读汇报轮。
-
-`daily_decision_limit` 只限制每个 Node、每个个人网络的 UTC 每日结果汇报轮和其他非本人触发的轮次；协调 Agent 的分诊唤醒按同一上限另行计数。本人显式回答原请求的私有回答控制不受预算暂停影响，仍计入分诊次数。额度用完时保留未审阅事件，尚未得到本人答案的挂起请求仍按原期限兜底；额度恢复后只重新审阅事件，不重放原工具或已执行的工作。分诊调用先预留额度，只有当前进程确认模型未启动时才退还原日额度；启动后失败、结果未知或 Node 重启时不退款，也不自动重跑该批事件。Bot 的自动轮次额度用完时，结果汇报轮和其他非本人触发的轮次保持排队（`hold_reason` 为 `budget_exhausted`），不记失败；UTC 次日、额度被退还或 Node 重启后重新判断。预算不是 token 或账单上限。
+节点通过 `changed` 通知客户端重新读取。同步的数据可供其他已授权设备继续对话。已结束的关联工单会在原对话显示结果摘要。读取报告不会额外调用模型，后续追问由用户或其授权的客户端主动发起。

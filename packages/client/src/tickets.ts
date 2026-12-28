@@ -75,6 +75,27 @@ export async function listTickets(
   return Array.isArray(res?.tickets) ? res.tickets : []
 }
 
+/** Only an explicit empty result from the original target permits a manual resubmission. */
+export async function ticketReceipt(
+  rpc: RpcCaller,
+  targetNode: string,
+  callRef: string,
+): Promise<TicketSummary | null> {
+  const response = (await rpc('ticket_list', {
+    target_node: targetNode,
+    call_ref: callRef,
+  })) as { tickets?: TicketSummary[] }
+  const tickets = response?.tickets
+  if (!Array.isArray(tickets) || tickets.length > 1) throw new Error('工单回执不完整。')
+  if (!tickets.length) return null
+  const ticket = tickets[0]
+  if (!ticket || !validateTicketId(ticket.ticket_id) ||
+      ticket.call_ref !== callRef || ticket.target_node !== targetNode) {
+    throw new Error('工单回执与原请求不符。')
+  }
+  return ticket
+}
+
 export async function getTicket(rpc: RpcCaller, ticketId: string): Promise<TicketDetail> {
   if (!validateTicketId(ticketId)) {
     throw new Error("ticket_id must be 'tkt-' followed by 64 lowercase hex characters")

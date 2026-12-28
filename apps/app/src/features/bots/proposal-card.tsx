@@ -4,26 +4,32 @@ import {
   BOT_AGENT_LABELS,
   botErrorMessage,
   buildRetryTicketInput,
-  createCallRef,
   isBotAgent,
   isTicketTerminal,
-  isUncertainWriteError,
   proposalAwaitingSync,
-  reconcileTicketWrite,
   resolveTargetNode,
   ticketStatusBadge,
   validateDispatchDraft,
   validateTargetNode,
   type BotAgent,
   type BotProposal,
-  type PendingTicketWrite,
   type TicketDraft,
 } from '@vibeface/client/bots.ts'
 import type { ProposalDecisionState } from '@vibeface/client/bots-store.ts'
+import { useDevice } from '@vibeface/client/identity/context.tsx'
 import type { NodeInfo } from '@vibeface/client/nodes.ts'
 import {
+  IDLE_TICKET_SUBMISSION,
+  canExplicitReconcile,
+  canManualResubmit,
+  isTicketSubmissionBusy,
+  isTicketSubmissionGuarded,
+  proposalRetryScope,
+  ticketSubmissionStore,
+  toTicketSubmissionConnection,
+} from '@vibeface/client/ticket-submission.ts'
+import {
   cancelTicket,
-  createTicket,
   getTicket,
   type RpcCaller,
   type TicketSummary,
@@ -35,7 +41,7 @@ import { Input } from '@vibeface/uiarc/input/input.tsx'
 import { Select } from '@vibeface/uiarc/select/select.tsx'
 import { Textarea } from '@vibeface/uiarc/textarea/textarea.tsx'
 import { ArrowUpRight, Check, RefreshCw, RotateCcw, Square, X } from 'lucide-react'
-import { useMemo, useRef, useState } from 'react'
+import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
 
 const UNSET_NODE = '__unset__'
 const UNSET_AGENT = '__invalid_agent__'
@@ -71,6 +77,11 @@ export function ProposalCard({
   onRefreshNodes,
   onClearError,
 }: ProposalCardProps) {
+  const { ready, displayScope } = useDevice()
+  const networkId = ready?.principal.network_id ?? null
+  const activeNetworkId = networkId ?? displayScope?.network_id ?? null
+  const linkedTicketId = proposal.state === 'linked' && proposal.ticket ? proposal.ticket.ticket_id : null
+
   // Local draft edits live independently of server refreshes so background updates never overwrite edits.
   // Do not silently fall back an empty/unauthorized agent to codex.
   const [draft, setDraft] = useState<TicketDraft>(() => ({
@@ -83,19 +94,54 @@ export function ProposalCard({
   }))
   const [validationError, setValidationError] = useState<string | null>(null)
   const [ticketActionBusy, setTicketActionBusy] = useState(false)
+  const [preparingRetry, setPreparingRetry] = useState(false)
   const [ticketActionError, setTicketActionError] = useState<string | null>(null)
 
   // Manual retry state (strictly gated to known terminal tickets with explicit confirmation & reconciliation).
   const [retryConfirmOpen, setRetryConfirmOpen] = useState(false)
-  const [pendingRetry, setPendingRetry] = useState<PendingTicketWrite | null>(null)
   const [retryError, setRetryError] = useState<string | null>(null)
   const [retriedTicket, setRetriedTicket] = useState<TicketSummary | null>(null)
 
   // Synchronous single-flight guards against rapid double-click / re-entrant submits.
   const decisionInFlightRef = useRef(false)
-  const cancelInFlightRef = useRef(false)
-  const retryInFlightRef = useRef(false)
-  const retryReconcileInFlightRef = useRef(false)
+  const cancelSeqRef = useRef(0)
+  const prepareSeqRef = useRef(0)
+  const activeNetworkRef = useRef<string | null>(activeNetworkId)
+  activeNetworkRef.current = activeNetworkId
+  const activeTicketRef = useRef<string | null>(linkedTicketId)
+  activeTicketRef.current = linkedTicketId
+
+  const submissionScope = useMemo(
+    () =>
+      activeNetworkId && linkedTicketId
+        ? proposalRetryScope(activeNetworkId, proposal.proposal_id, linkedTicketId)
+        : null,
+    [activeNetworkId, proposal.proposal_id, linkedTicketId],
+  )
+  const submissionConnection = useMemo(
+    () => toTicketSubmissionConnection(ready, rpc),
+    [ready, rpc],
+  )
+  const submission = useSyncExternalStore(
+    ticketSubmissionStore.subscribe,
+    () => ticketSubmissionStore.getEntry(submissionScope),
+    () => IDLE_TICKET_SUBMISSION,
+  )
+
+  useEffect(() => {
+    ticketSubmissionStore.syncConnection(submissionConnection)
+  }, [submissionConnection])
+
+  useEffect(() => {
+    cancelSeqRef.current += 1
+    prepareSeqRef.current += 1
+    setTicketActionBusy(false)
+    setPreparingRetry(false)
+    setTicketActionError(null)
+    setRetryError(null)
+    setRetriedTicket(null)
+    setRetryConfirmOpen(false)
+  }, [activeNetworkId, proposal.proposal_id, linkedTicketId])
 
   const resolvedTarget = useMemo(
     () => resolveTargetNode(draft.target_node, nodes),
@@ -190,130 +236,192 @@ export function ProposalCard({
     const ticketTargetCheck = validateTargetNode(ticket.target_node, nodes)
     const terminal = isTicketTerminal(ticket)
 
+    const guarded = isTicketSubmissionGuarded(submission)
+    const retrying = submission.kind === 'submitting'
+    const reconciling = submission.kind === 'uncertain' && submission.phase === 'reconciling'
+    const submissionBusy = isTicketSubmissionBusy(submission)
+    const retryBusy = preparingRetry || submissionBusy
+    const canReconcile = canExplicitReconcile(submission, submissionConnection)
+    const canResubmit = canManualResubmit(submission, submissionConnection)
+    const frozenRequest = submission.kind !== 'idle' ? submission.request : null
+    const retryTargetNode = resolveTargetNode(
+      frozenRequest ? frozenRequest.target_node : ticket.target_node,
+      nodes,
+    )
+    const retryAgentLabel = frozenRequest ? frozenRequest.agent : ticket.agent
+    const retryCwdLabel = frozenRequest ? frozenRequest.cwd : ticket.cwd
+
     async function handleCancelTicket() {
-      if (!rpc || cancelInFlightRef.current || ticketActionBusy || ticket.state !== 'open') return
-      cancelInFlightRef.current = true
+      if (!rpc || !ready || !ready.isCurrent() || ticketActionBusy || ticket.state !== 'open') return
+      const startNetwork = ready.principal.network_id
+      const startTicket = ticket.ticket_id
+      const seq = ++cancelSeqRef.current
       setTicketActionBusy(true)
       setTicketActionError(null)
       try {
         await cancelTicket(rpc, ticket.ticket_id, 'cancelled from bot chat')
+        if (
+          seq !== cancelSeqRef.current ||
+          activeNetworkRef.current !== startNetwork ||
+          activeTicketRef.current !== startTicket ||
+          !ready.isCurrent()
+        ) {
+          return
+        }
         onRefresh()
       } catch (error) {
+        if (
+          seq !== cancelSeqRef.current ||
+          activeNetworkRef.current !== startNetwork ||
+          activeTicketRef.current !== startTicket ||
+          !ready.isCurrent()
+        ) {
+          return
+        }
         setTicketActionError(botErrorMessage(error, '取消工单'))
       } finally {
-        cancelInFlightRef.current = false
-        setTicketActionBusy(false)
+        if (seq === cancelSeqRef.current) setTicketActionBusy(false)
       }
     }
 
     async function handleReconcileRetry() {
-      if (!rpc || !pendingRetry?.uncertain || retryReconcileInFlightRef.current || retryInFlightRef.current) return
-      retryReconcileInFlightRef.current = true
-      setPendingRetry((prev) => (prev ? { ...prev, reconciling: true } : prev))
+      if (!ready || !submissionScope || !submissionConnection || !canReconcile || retryBusy || ticketActionBusy) return
+      const startNetwork = ready.principal.network_id
+      const startTicket = ticket.ticket_id
       setRetryError(null)
-      try {
-        const result = await reconcileTicketWrite(rpc, pendingRetry.callRef)
-        if (result.status === 'found') {
-          setPendingRetry(null)
-          setRetryConfirmOpen(false)
-          setRetriedTicket(result.ticket)
-          onRefresh()
-        } else {
-          setPendingRetry((prev) =>
-            prev
-              ? {
-                  ...prev,
-                  reconciling: false,
-                  reconciled: true,
-                  error: '暂时没看到新工单。重试会沿用原来的工单编号。',
-                }
-              : prev,
-          )
-        }
-      } catch (error) {
-        setPendingRetry((prev) =>
-          prev
-            ? {
-                ...prev,
-                reconciling: false,
-                reconciled: false,
-                error: `${botErrorMessage(error, '刷新状态')}暂时查不到结果，请稍后刷新。`,
-              }
-            : prev,
-        )
-      } finally {
-        retryReconcileInFlightRef.current = false
+      const result = await ticketSubmissionStore.reconcile(submissionScope, submissionConnection)
+      if (
+        activeNetworkRef.current !== startNetwork ||
+        activeTicketRef.current !== startTicket ||
+        !ready.isCurrent()
+      ) {
+        return
+      }
+      if (result.outcome === 'found') {
+        setRetryError(null)
+        setRetryConfirmOpen(false)
+        setRetriedTicket(result.ticket)
+        onRefresh()
+      } else if (result.outcome === 'not_found') {
+        onRefresh()
       }
     }
 
     async function handleConfirmRetry() {
-      if (!rpc || retryInFlightRef.current || retryReconcileInFlightRef.current || ticketActionBusy || !terminal) return
-      if (pendingRetry?.uncertain && !pendingRetry.reconciled) {
-        setRetryError('请先刷新，查看工单是否已创建。')
+      if (!ready || !rpc || !submissionScope || !submissionConnection) {
+        setRetryError('当前离线，连上设备后再派发。')
+        return
+      }
+      if (retryBusy || ticketActionBusy) return
+
+      const startNetwork = ready.principal.network_id
+      const startTicket = ticket.ticket_id
+
+      if (submission.kind === 'uncertain') {
+        if (!canResubmit) {
+          setRetryError('请先刷新状态，查看工单是否已创建。')
+          return
+        }
+        setRetryError(null)
+        const result = await ticketSubmissionStore.submit(
+          submissionScope,
+          submissionConnection,
+          null,
+          { actionLabel: '重新派发工单' },
+        )
+        if (
+          activeNetworkRef.current !== startNetwork ||
+          activeTicketRef.current !== startTicket ||
+          !ready.isCurrent()
+        ) {
+          return
+        }
+        if (result.outcome === 'created') {
+          setRetryError(null)
+          setRetryConfirmOpen(false)
+          setRetriedTicket(result.ticket)
+          onRefresh()
+        } else if (result.outcome === 'rejected' || result.outcome === 'blocked') {
+          setRetryError(result.error)
+        } else if (result.outcome === 'uncertain') {
+          setRetryError(null)
+        }
         return
       }
 
-      retryInFlightRef.current = true
-      setTicketActionBusy(true)
+      if (!terminal) return
+      const seq = ++prepareSeqRef.current
+      setPreparingRetry(true)
       setRetryError(null)
-      let preparedPayload: PendingTicketWrite | null = pendingRetry?.uncertain ? pendingRetry : null
+      let initialInput = null
       try {
-        if (!preparedPayload) {
-          const full = await getTicket(rpc, ticket.ticket_id)
-          if (!isTicketTerminal(full)) {
-            setRetryError('该工单最新状态并非已结束，未创建新工单。')
-            onRefresh()
-            return
-          }
-          const validation = validateDispatchDraft(
-            {
-              title: full.title,
-              prompt: full.prompt,
-              cwd: full.cwd,
-              target_node: full.target_node,
-              agent: full.agent,
-              model: full.model ?? null,
-            },
-            nodes,
-          )
-          if (validation) {
-            setRetryError(`${validation} 可打开原工单详情修改后再派发。`)
-            return
-          }
-          const callRef = createCallRef()
-          const payload = buildRetryTicketInput(full, {}, callRef)
-          preparedPayload = {
-            payload,
-            callRef,
-            uncertain: false,
-            reconciled: false,
-            reconciling: false,
-            error: null,
-          }
+        const full = await getTicket(submissionConnection.rpc, ticket.ticket_id)
+        if (
+          seq !== prepareSeqRef.current ||
+          activeNetworkRef.current !== startNetwork ||
+          activeTicketRef.current !== startTicket ||
+          !ready.isCurrent()
+        ) {
+          return
         }
-        const created = await createTicket(rpc, preparedPayload.payload)
-        setPendingRetry(null)
-        setRetryConfirmOpen(false)
-        setRetriedTicket(created)
-        onRefresh()
+        if (!isTicketTerminal(full)) {
+          setRetryError('该工单最新状态并非已结束，未创建新工单。')
+          onRefresh()
+          return
+        }
+        const validation = validateDispatchDraft(
+          {
+            title: full.title,
+            prompt: full.prompt,
+            cwd: full.cwd,
+            target_node: full.target_node,
+            agent: full.agent,
+            model: full.model ?? null,
+          },
+          nodes,
+        )
+        if (validation) {
+          setRetryError(`${validation} 可打开原工单详情修改后再派发。`)
+          return
+        }
+        initialInput = buildRetryTicketInput(full, {})
       } catch (error) {
-        const uncertain = isUncertainWriteError(error)
-        if (uncertain && preparedPayload) {
-          setPendingRetry({
-            ...preparedPayload,
-            uncertain: true,
-            reconciled: false,
-            reconciling: false,
-            error: `${botErrorMessage(error, '重新派发工单')}请先刷新，查看工单是否已创建。`,
-          })
-          setRetryError(null)
-        } else {
-          setPendingRetry(null)
-          setRetryError(botErrorMessage(error, '重新派发工单'))
+        if (
+          seq !== prepareSeqRef.current ||
+          activeNetworkRef.current !== startNetwork ||
+          activeTicketRef.current !== startTicket ||
+          !ready.isCurrent()
+        ) {
+          return
         }
+        setRetryError(botErrorMessage(error, '读取原工单详情'))
+        return
       } finally {
-        retryInFlightRef.current = false
-        setTicketActionBusy(false)
+        if (seq === prepareSeqRef.current) setPreparingRetry(false)
+      }
+
+      const result = await ticketSubmissionStore.submit(
+        submissionScope,
+        submissionConnection,
+        initialInput,
+        { actionLabel: '重新派发工单' },
+      )
+      if (
+        activeNetworkRef.current !== startNetwork ||
+        activeTicketRef.current !== startTicket ||
+        !ready.isCurrent()
+      ) {
+        return
+      }
+      if (result.outcome === 'created') {
+        setRetryError(null)
+        setRetryConfirmOpen(false)
+        setRetriedTicket(result.ticket)
+        onRefresh()
+      } else if (result.outcome === 'rejected' || result.outcome === 'blocked') {
+        setRetryError(result.error)
+      } else if (result.outcome === 'uncertain') {
+        setRetryError(null)
       }
     }
 
@@ -386,38 +494,40 @@ export function ProposalCard({
               variant="danger"
               size="sm"
               onClick={() => void handleCancelTicket()}
-              disabled={ticketActionBusy || !rpc}
+              disabled={ticketActionBusy || retryBusy || !rpc}
             >
               <Square className="h-3.5 w-3.5" />
               {ticketActionBusy ? '取消中…' : '取消工单'}
             </Button>
           ) : null}
-          {terminal ? (
+          {terminal || guarded ? (
             <Button
               type="button"
               variant="ghost"
               size="sm"
               onClick={() => {
-                setRetryConfirmOpen((v) => (pendingRetry?.uncertain ? true : !v))
-                if (!pendingRetry?.uncertain) setRetryError(null)
+                setRetryConfirmOpen((v) => (guarded ? true : !v))
+                if (!guarded) setRetryError(null)
               }}
-              disabled={ticketActionBusy || !rpc}
+              disabled={ticketActionBusy || retryBusy || !rpc}
             >
               <RotateCcw className="h-3.5 w-3.5" />
-              {pendingRetry?.uncertain ? '查看重试进度' : '重新派发'}
+              {guarded ? '查看重试进度' : '重新派发'}
             </Button>
           ) : null}
         </div>
 
-        {terminal && (retryConfirmOpen || pendingRetry?.uncertain) ? (
+        {(terminal && retryConfirmOpen) || guarded ? (
           <div className="flex flex-col gap-2 rounded-control border border-border bg-surface-muted p-3 text-sm">
             <p className="font-medium text-foreground">确认创建一张新工单？</p>
             <p className="text-xs text-secondary">
               将使用原工单的任务内容在「
-              {ticketNode.kind === 'matched' ? ticketNode.label : ticket.target_node.slice(0, 12)} · {ticket.agent} ·{' '}
-              {ticket.cwd}」重新派发，不会修改旧工单记录，也不会离开当前对话。
+              {retryTargetNode.kind === 'matched'
+                ? retryTargetNode.label
+                : (frozenRequest ? frozenRequest.target_node : ticket.target_node).slice(0, 12)}{' '}
+              · {retryAgentLabel} · {retryCwdLabel}」重新派发，不会修改旧工单记录，也不会离开当前对话。
             </p>
-            {ticketTargetCheck.needsNodeRefresh && onRefreshNodes ? (
+            {!guarded && ticketTargetCheck.needsNodeRefresh && onRefreshNodes ? (
               <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-warning">
                 <span>{ticketTargetCheck.error}</span>
                 <Button
@@ -432,20 +542,20 @@ export function ProposalCard({
                 </Button>
               </div>
             ) : null}
-            {pendingRetry?.uncertain && pendingRetry.error ? (
+            {submission.kind === 'uncertain' ? (
               <Alert tone="danger" title="派发结果尚未确认">
                 <div className="flex flex-col gap-2">
-                  <span>{pendingRetry.error}</span>
+                  <span>{submission.message}</span>
                   <div className="flex flex-wrap gap-2">
                     <Button
                       type="button"
                       variant="secondary"
                       size="sm"
                       onClick={() => void handleReconcileRetry()}
-                      disabled={pendingRetry.reconciling || ticketActionBusy}
+                      disabled={!canReconcile || retryBusy || ticketActionBusy}
                     >
-                      <RefreshCw className={`h-3.5 w-3.5 ${pendingRetry.reconciling ? 'animate-spin' : ''}`} />
-                      {pendingRetry.reconciling ? '正在检查…' : '刷新状态'}
+                      <RefreshCw className={`h-3.5 w-3.5 ${reconciling ? 'animate-spin' : ''}`} />
+                      {reconciling ? '正在检查…' : '刷新状态'}
                     </Button>
                   </div>
                 </div>
@@ -454,37 +564,50 @@ export function ProposalCard({
             {retryError ? (
               <Alert tone="danger" title={retryError} onDismiss={() => setRetryError(null)} />
             ) : null}
-            <div className="flex flex-wrap justify-end gap-2">
-              {!pendingRetry?.uncertain ? (
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <span className="text-xs text-secondary">
+                {retrying || preparingRetry
+                  ? '正在向目标节点派发新工单，内容和目标节点已锁定。'
+                  : submission.kind === 'uncertain'
+                    ? submission.phase === 'ready_to_resubmit'
+                      ? '暂时没看到这张工单，重试时会沿用原来的内容、目标节点和编号。'
+                      : '内容和目标节点已锁定，请先刷新状态。'
+                    : ''}
+              </span>
+              <div className="flex flex-wrap justify-end gap-2">
+                {!guarded ? (
+                  <Button
+                    type="button"
+                    variant="secondary"
+                    size="sm"
+                    onClick={() => {
+                      setRetryConfirmOpen(false)
+                      setRetryError(null)
+                    }}
+                    disabled={ticketActionBusy || retryBusy}
+                  >
+                    取消
+                  </Button>
+                ) : null}
                 <Button
                   type="button"
-                  variant="secondary"
                   size="sm"
-                  onClick={() => {
-                    setRetryConfirmOpen(false)
-                    setRetryError(null)
-                  }}
-                  disabled={ticketActionBusy}
+                  onClick={() => void handleConfirmRetry()}
+                  disabled={
+                    !ready ||
+                    !rpc ||
+                    ticketActionBusy ||
+                    retryBusy ||
+                    (submission.kind === 'uncertain' && !canResubmit)
+                  }
                 >
-                  取消
+                  {retrying || preparingRetry
+                    ? '派发中…'
+                    : submission.kind === 'uncertain'
+                      ? '重试派发'
+                      : '确认派发新工单'}
                 </Button>
-              ) : null}
-              <Button
-                type="button"
-                size="sm"
-                onClick={() => void handleConfirmRetry()}
-                disabled={
-                  ticketActionBusy ||
-                  Boolean(pendingRetry?.reconciling) ||
-                  Boolean(pendingRetry?.uncertain && !pendingRetry.reconciled)
-                }
-              >
-                {ticketActionBusy
-                  ? '派发中…'
-                  : pendingRetry?.uncertain
-                    ? '重试派发'
-                    : '确认派发新工单'}
-              </Button>
+              </div>
             </div>
           </div>
         ) : null}

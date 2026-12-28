@@ -213,6 +213,36 @@ impl Client {
         serde_json::from_value(items).context("invalid ticket_list response")
     }
 
+    /// Reconcile a write against the original target, including tickets outside the latest page.
+    pub async fn ticket_receipt(
+        &self,
+        target_node: &str,
+        call_ref: &str,
+    ) -> Result<Option<TicketSummary>> {
+        vibeface_protocol::validate_id(call_ref).map_err(anyhow::Error::msg)?;
+        ensure!(!target_node.is_empty(), "ticket receipt needs a target");
+        let response = self
+            .rpc(
+                "ticket_list",
+                json!({"target_node":target_node, "call_ref":call_ref}),
+            )
+            .await?;
+        let items: Vec<TicketSummary> = serde_json::from_value(
+            response
+                .get("tickets")
+                .cloned()
+                .context("missing tickets")?,
+        )?;
+        ensure!(
+            items.len() <= 1
+                && items
+                    .iter()
+                    .all(|t| t.call_ref == call_ref && t.target_node == target_node),
+            "unexpected ticket receipt"
+        );
+        Ok(items.into_iter().next())
+    }
+
     pub async fn ticket_get(&self, ticket_id: &str) -> Result<TicketDetail> {
         vibeface_protocol::tickets::validate_ticket_id(ticket_id).map_err(anyhow::Error::msg)?;
         let value = self

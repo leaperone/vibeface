@@ -3,8 +3,9 @@ use crate::host::HostSnapshot;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use vibeface_client::{
-    BotProfile, BotThread, ChatMessage, NodeInfo, TicketDetail, TicketLogsResponse, TicketState,
-    TicketSummary,
+    BotCreateRequest, BotDecideRequest, BotDecision, BotIntent, BotProfile, BotSendRequest,
+    BotThread, BotUpdateRequest, ChatMessage, NodeInfo, TicketCreateRequest, TicketDetail,
+    TicketLogsResponse, TicketState, TicketSummary,
 };
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -84,11 +85,248 @@ pub enum WriteKey {
     TicketRetry(String),
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
+pub enum FrozenWritePayload {
+    BotCreate(BotCreateRequest),
+    BotUpdate(BotUpdateRequest),
+    BotSend(BotSendRequest),
+    BotDecide(BotDecideRequest),
+    TicketCreate(TicketCreateRequest),
+    TicketRetry {
+        source_ticket_id: String,
+        req: TicketCreateRequest,
+    },
+    TicketCancel {
+        ticket_id: String,
+        reason: Option<String>,
+    },
+}
+
+fn preview_text(text: &str, max_chars: usize) -> String {
+    let trimmed = text.trim();
+    let mut out: String = trimmed.chars().take(max_chars).collect();
+    if trimmed.chars().count() > max_chars {
+        out.push('…');
+    }
+    out
+}
+
+fn short_node_or_ref(value: &str) -> &str {
+    let mut end = 0;
+    for (idx, _) in value.char_indices().take(12) {
+        end = idx;
+    }
+    if value.chars().count() <= 12 {
+        value
+    } else {
+        let next = value[end..].chars().next().map(char::len_utf8).unwrap_or(0);
+        &value[..end + next]
+    }
+}
+
+impl FrozenWritePayload {
+    pub fn write_key(&self) -> WriteKey {
+        match self {
+            Self::BotCreate(_) => WriteKey::BotCreate,
+            Self::BotUpdate(req) => WriteKey::BotUpdate(req.bot_id.clone()),
+            Self::BotSend(req) => WriteKey::BotSend(req.bot_id.clone()),
+            Self::BotDecide(req) => WriteKey::BotDecide {
+                bot_id: req.bot_id.clone(),
+                proposal_id: req.proposal_id.clone(),
+            },
+            Self::TicketCreate(_) => WriteKey::TicketCreate,
+            Self::TicketRetry {
+                source_ticket_id, ..
+            } => WriteKey::TicketRetry(source_ticket_id.clone()),
+            Self::TicketCancel { ticket_id, .. } => WriteKey::TicketCancel(ticket_id.clone()),
+        }
+    }
+
+    pub fn call_ref(&self) -> Option<&str> {
+        match self {
+            Self::BotCreate(req) => Some(req.call_ref.as_str()),
+            Self::BotUpdate(req) => Some(req.call_ref.as_str()),
+            Self::BotSend(req) => Some(req.call_ref.as_str()),
+            Self::BotDecide(req) => Some(req.call_ref.as_str()),
+            Self::TicketCreate(req) | Self::TicketRetry { req, .. } => req.call_ref.as_deref(),
+            Self::TicketCancel { .. } => None,
+        }
+    }
+
+    pub fn target_node_id(&self) -> Option<&str> {
+        match self {
+            Self::BotCreate(req) => req.target_node.as_deref(),
+            Self::BotUpdate(req) => req.target_node.as_deref(),
+            Self::BotSend(_) => None,
+            Self::BotDecide(req) => req.draft.as_ref().and_then(|d| d.target_node.as_deref()),
+            Self::TicketCreate(req) | Self::TicketRetry { req, .. } => req.target_node.as_deref(),
+            Self::TicketCancel { .. } => None,
+        }
+    }
+
+    pub fn summary_lines(&self, accepting_node_id: &str) -> Vec<String> {
+        let accepting = short_node_or_ref(accepting_node_id);
+        match self {
+            Self::BotCreate(req) => {
+                let target = req
+                    .target_node
+                    .as_deref()
+                    .map(short_node_or_ref)
+                    .unwrap_or("默认节点");
+                vec![
+                    format!(
+                        "冻结请求：新建 Bot「{}」 · 代理 {} · 默认节点 {}",
+                        preview_text(&req.name, 40),
+                        req.agent,
+                        target
+                    ),
+                    format!(
+                        "原受理节点：{} · call_ref：{}",
+                        accepting,
+                        short_node_or_ref(&req.call_ref)
+                    ),
+                ]
+            }
+            Self::BotUpdate(req) => {
+                let target = req
+                    .target_node
+                    .as_deref()
+                    .map(short_node_or_ref)
+                    .unwrap_or("默认节点");
+                vec![
+                    format!(
+                        "冻结请求：更新 Bot「{}」 · 代理 {} · 默认节点 {} · 基线版本 {}",
+                        preview_text(&req.name, 40),
+                        req.agent,
+                        target,
+                        short_node_or_ref(&req.revision)
+                    ),
+                    format!(
+                        "原受理节点：{} · call_ref：{}",
+                        accepting,
+                        short_node_or_ref(&req.call_ref)
+                    ),
+                ]
+            }
+            Self::BotSend(req) => {
+                let intent_label = match req.intent {
+                    BotIntent::Chat => "普通对话（chat）",
+                    BotIntent::Ticket => "生成工单草稿（ticket，不调用模型）",
+                };
+                vec![
+                    format!(
+                        "冻结请求：意图 {} · 内容「{}」",
+                        intent_label,
+                        preview_text(&req.content, 48)
+                    ),
+                    format!(
+                        "原受理节点：{} · call_ref：{}",
+                        accepting,
+                        short_node_or_ref(&req.call_ref)
+                    ),
+                ]
+            }
+            Self::BotDecide(req) => {
+                let first = match (req.decision, &req.draft) {
+                    (BotDecision::Dispatch, Some(draft)) => format!(
+                        "冻结请求：确认并派发「{}」 · 目标节点 {} · 代理 {} · 目录 {}",
+                        preview_text(&draft.title, 36),
+                        draft
+                            .target_node
+                            .as_deref()
+                            .map(short_node_or_ref)
+                            .unwrap_or("未知"),
+                        draft.agent,
+                        preview_text(&draft.cwd, 36)
+                    ),
+                    (BotDecision::Dispatch, None) => "冻结请求：确认并派发工单提案".into(),
+                    (BotDecision::Dismiss, _) => {
+                        format!("冻结请求：忽略提案 {}", short_node_or_ref(&req.proposal_id))
+                    }
+                };
+                vec![
+                    first,
+                    format!(
+                        "原受理节点：{} · call_ref：{}",
+                        accepting,
+                        short_node_or_ref(&req.call_ref)
+                    ),
+                ]
+            }
+            Self::TicketCreate(req) => vec![
+                format!(
+                    "冻结请求：新建工单「{}」 · 目标节点 {} · 代理 {} · 目录 {}",
+                    preview_text(&req.title, 36),
+                    req.target_node
+                        .as_deref()
+                        .map(short_node_or_ref)
+                        .unwrap_or("未知"),
+                    req.agent.as_deref().unwrap_or("默认"),
+                    preview_text(&req.cwd, 36)
+                ),
+                format!(
+                    "原受理节点：{} · call_ref：{}",
+                    accepting,
+                    req.call_ref
+                        .as_deref()
+                        .map(short_node_or_ref)
+                        .unwrap_or("无")
+                ),
+            ],
+            Self::TicketRetry {
+                source_ticket_id,
+                req,
+            } => vec![
+                format!(
+                    "冻结请求：基于 {} 重试「{}」 · 目标节点 {} · 代理 {} · 目录 {}",
+                    short_node_or_ref(source_ticket_id),
+                    preview_text(&req.title, 32),
+                    req.target_node
+                        .as_deref()
+                        .map(short_node_or_ref)
+                        .unwrap_or("未知"),
+                    req.agent.as_deref().unwrap_or("默认"),
+                    preview_text(&req.cwd, 32)
+                ),
+                format!(
+                    "原受理节点：{} · call_ref：{}",
+                    accepting,
+                    req.call_ref
+                        .as_deref()
+                        .map(short_node_or_ref)
+                        .unwrap_or("无")
+                ),
+            ],
+            Self::TicketCancel { ticket_id, .. } => vec![
+                format!("冻结请求：取消工单 {}", short_node_or_ref(ticket_id)),
+                format!("原受理节点：{accepting}"),
+            ],
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct FrozenWrite {
+    pub payload: FrozenWritePayload,
+    pub accepting_node_id: String,
+    pub network_generation: u64,
+}
+
+#[derive(Clone, Debug)]
 pub enum WriteStatus {
-    InFlight { call_ref: String },
-    Uncertain { call_ref: String, message: String },
-    Refused { message: String },
+    InFlight {
+        frozen: FrozenWrite,
+    },
+    Uncertain {
+        frozen: FrozenWrite,
+        message: String,
+        reconciled: bool,
+        reconciling: bool,
+        reconcile_note: Option<String>,
+    },
+    Refused {
+        message: String,
+    },
 }
 
 impl WriteStatus {
@@ -100,10 +338,105 @@ impl WriteStatus {
         matches!(self, Self::Uncertain { .. })
     }
 
-    pub fn call_ref(&self) -> Option<&str> {
+    pub fn is_locked(&self) -> bool {
+        self.is_in_flight() || self.is_uncertain()
+    }
+
+    pub fn is_reconciling(&self) -> bool {
+        matches!(
+            self,
+            Self::Uncertain {
+                reconciling: true,
+                ..
+            }
+        )
+    }
+
+    pub fn is_reconciled(&self) -> bool {
+        matches!(
+            self,
+            Self::Uncertain {
+                reconciled: true,
+                ..
+            }
+        )
+    }
+
+    pub fn frozen(&self) -> Option<&FrozenWrite> {
         match self {
-            Self::InFlight { call_ref } | Self::Uncertain { call_ref, .. } => Some(call_ref),
+            Self::InFlight { frozen } | Self::Uncertain { frozen, .. } => Some(frozen),
             Self::Refused { .. } => None,
+        }
+    }
+
+    pub fn call_ref(&self) -> Option<&str> {
+        self.frozen().and_then(|f| f.payload.call_ref())
+    }
+
+    pub fn accepting_node_id(&self) -> Option<&str> {
+        self.frozen().map(|f| f.accepting_node_id.as_str())
+    }
+
+    pub fn can_manual_retry(
+        &self,
+        connected: bool,
+        connected_node_id: Option<&str>,
+        current_generation: u64,
+    ) -> bool {
+        self.retry_block_reason(connected, connected_node_id, current_generation)
+            .is_none()
+    }
+
+    pub fn can_discard(&self) -> bool {
+        matches!(
+            self,
+            Self::Refused { .. }
+                | Self::Uncertain {
+                    reconciled: true,
+                    reconciling: false,
+                    ..
+                }
+        )
+    }
+
+    pub fn retry_block_reason(
+        &self,
+        connected: bool,
+        connected_node_id: Option<&str>,
+        current_generation: u64,
+    ) -> Option<String> {
+        match self {
+            Self::InFlight { .. } => Some("该操作正在提交中，请等待结果。".into()),
+            Self::Refused { .. } => Some("该请求已被节点明确拒绝，请修改后重新提交。".into()),
+            Self::Uncertain {
+                frozen,
+                reconciled,
+                reconciling,
+                ..
+            } => {
+                if *reconciling {
+                    return Some("正在向节点对账查询，请稍候…".into());
+                }
+                if !connected {
+                    return Some("当前未连接到个人网络，暂无法重试。".into());
+                }
+                if frozen.network_generation != current_generation {
+                    return Some("个人网络已切换，原冻结请求已失效。".into());
+                }
+                if connected_node_id != Some(frozen.accepting_node_id.as_str()) {
+                    return Some(format!(
+                        "仅允许向原受理节点 {} 重试，当前连接节点不同；请先连回原受理节点。",
+                        short_node_or_ref(&frozen.accepting_node_id)
+                    ));
+                }
+                if !*reconciled {
+                    return Some(
+                        "请先点击「刷新对账」在原受理节点核对是否已生效，确认未生效后才允许重试。"
+                            .into(),
+                    );
+                }
+                None
+            }
         }
     }
 }

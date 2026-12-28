@@ -263,12 +263,13 @@ impl Runtime {
                 "agents":n["capabilities"]["execution"]})
             })
             .collect();
-        let results: Vec<_> = thread
-            .messages
-            .iter()
-            .rev()
-            .filter(|m| m.message_id.starts_with("report-"))
-            .take(12)
+        let net = network.to_owned();
+        let bot = thread.bot.bot_id.clone();
+        let results: Vec<_> = self
+            .store
+            .read("bot.results", move |s| s.bot_results(&net, &bot))
+            .await?
+            .into_iter()
             .map(|m| json!({"ticket":m.message_id,"result":m.content}))
             .collect();
         let (system, messages) = prompt::context(thread, &nodes, &results);
@@ -353,27 +354,10 @@ impl Runtime {
             if seen {
                 // Only an explicit replay of the same confirmed request can complete an
                 // interrupted handoff. A lagging local projection is not proof of absence.
-                let tid = ticket_id_for(target, &reference);
-                let net = network.to_owned();
-                let received = self
-                    .store
-                    .read("bot.reconcile_dispatch", move |s| {
-                        Ok(s.ticket_get(&net, &tid)?.is_some())
-                    })
-                    .await?;
-                deliver = !received;
-                if !received && target != local {
-                    let mut payload = json!({"type":"ticket_received", "call_ref":reference});
-                    let reply = self
-                        .peer_rpc_readonly(network, target, &mut payload)
-                        .await?;
-                    deliver = !reply["received"]
-                        .as_bool()
-                        .context("invalid ticket receipt")?;
-                    if !deliver {
-                        self.wake_sync(target);
-                    }
-                }
+                deliver = self
+                    .ticket_receipt(network, target, &reference)
+                    .await?
+                    .is_none();
             } else if target == local {
                 self.check_draft_target(&draft.cwd, &draft.agent)?;
             } else {
