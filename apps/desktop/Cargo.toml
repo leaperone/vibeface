@@ -1,6 +1,6 @@
 [package]
 name = "vibeface-desktop"
-version = "0.0.1-hourly.20261113000000"
+version = "0.0.1-hourly.20261228035246"
 edition.workspace = true
 rust-version = "1.98.1"
 
