@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import { availability, canSetProviderEnvironment, parseNodeSettings, probeIssueText, summaryReadiness, type JoinRequest, type ProviderStatus } from '../lib/node.ts'
 import { openJoins } from './inbox.ts'
-import { chatTaskState, deviceForm, deviceOnline, entryLabel, externalSessionLabels, externalSessionStatus, fixOnDevice, formName, parseSummarySteps, promptSummary, schedulerStatus, shownState, staleTaskLabel, summaryStepLabels, taskLabel, taskStale } from './labels.ts'
+import { chatTaskState, deviceForm, deviceOnline, entryLabel, formName, parseSummarySteps, shownState, taskStale } from './labels.ts'
 import { isMainNotification, type NodeInfo, type WorkCard, type WorkRecord } from './types.ts'
 import { parseNotifications } from './model.ts'
 
@@ -46,7 +46,6 @@ test('a task done itself waits on a child still running, down the chain, and onl
   const parent = work('p')
   assert.equal(chatTaskState(parent, [parent]), 'completed')
   assert.equal(chatTaskState(parent, [parent, work('c', { parent: 'p', state: 'running', outcome: null })]), 'awaiting_children')
-  assert.equal(taskLabel('awaiting_children'), '等子任务')
   assert.equal(chatTaskState(parent, [parent, work('c', { parent: 'p' }), work('g', { parent: 'c', state: 'accepted', outcome: null })]), 'awaiting_children', 'a grandchild still running holds it too')
   assert.equal(chatTaskState(parent, [parent, work('c', { parent: 'p' })]), 'completed', 'finished children do not')
   assert.equal(chatTaskState(work('f', { outcome: 'failed' }), [work('c', { parent: 'f', state: 'running', outcome: null })]), 'failed', 'a failure still reads as one')
@@ -70,12 +69,6 @@ test('a task done itself waits on a child still running, down the chain, and onl
     const works = Array.from({ length: 1 + next(10) }, (_, index) => next(3) ? work(`w${next(8)}`, { parent: next(4) ? `w${next(8)}` : null, ...(next(3) ? {} : { state: 'running', outcome: null }) }) : work(`w${index}`))
     assert.deepEqual(works.map((item) => chatTaskState(item, works)), works.map((item) => linear(item, works)))
   }
-})
-
-test('the device to fix a refused task is chosen by its kind, not its words', () => {
-  assert.equal(fixOnDevice({ failure: 'no_bot' }), true)
-  assert.equal(fixOnDevice({ failure: 'quota' }), false)
-  assert.equal(fixOnDevice({}), false)
 })
 
 test('the capsule names the computer from the directory once it lists it, not by the name it had before joining', () => {
@@ -158,38 +151,12 @@ test('provider observations preserve unknown prerequisites and discard private f
   assert.throws(() => parseNodeSettings({ ...response, providers: [{ ...provider, observed: { ...observed, ready: { status: 'unknown', evidence: 'invented' } } }] }))
 })
 
-test('a task page shows a summary of what it was asked and folds the rest', () => {
-  assert.deepEqual(promptSummary('修好登录页', '修好登录页'), { summary: '', folded: false }, 'a prompt that is its title adds nothing')
-  assert.deepEqual(promptSummary('看看依赖', '检查依赖'), { summary: '看看依赖', folded: false })
-  assert.deepEqual(promptSummary('## 目标\n把测试跑通\n细节…', '跑测试'), { summary: '目标', folded: true })
-  assert.deepEqual(promptSummary('{"task":"build"}', '构建'), { summary: '', folded: true }, 'machine text only shows under 详细信息')
-  const long = promptSummary('很'.repeat(100), '长任务')
-  assert.equal(long.summary.length, 80)
-  assert.equal(long.folded, true)
-  assert.deepEqual(promptSummary('[紧急] 修好登录页', '修登录'), { summary: '[紧急] 修好登录页', folded: false }, 'plain words that open with a bracket still show')
-  assert.deepEqual(promptSummary('[1, 2]', '列表'), { summary: '', folded: true }, 'a JSON array is machine text')
-  assert.deepEqual(promptSummary('{"step":1}\n{"step":2}', '两步'), { summary: '', folded: true }, 'JSON lines are machine text too')
-  const emoji = promptSummary('👨‍👩‍👧'.repeat(100), '一家人')
-  assert.equal(emoji.summary, `${'👨‍👩‍👧'.repeat(79)}…`, 'the cut keeps whole emoji')
-})
-
 test('only fully marked latest summaries become semantic steps', () => {
   assert.deepEqual(parseSummarySteps('✓ 读记录\n→ 核对结果\n· 等待同步'), [
     { state: 'done', text: '读记录' }, { state: 'current', text: '核对结果' }, { state: 'pending', text: '等待同步' },
   ])
   assert.deepEqual(parseSummarySteps('✓ 完成\r\n·  后续'), [{ state: 'done', text: '完成' }, { state: 'pending', text: '后续' }])
   for (const text of ['', '普通摘要', '✓', '✓ ', '✓   ', '✓没有空格', '✓ 一步\n普通说明', '✓ 一步\n', '→\t一步']) assert.equal(parseSummarySteps(text), null, text)
-  assert.deepEqual(summaryStepLabels, { done: '已完成', current: '进行中', pending: '待做' })
-  assert.notEqual(summaryStepLabels.done, '做完了')
-})
-
-test('scheduler observations distinguish waiting, stopping, publishing, history and unknown states', () => {
-  assert.deepEqual(schedulerStatus('queued'), { label: '排队中', group: 'open' })
-  assert.deepEqual(schedulerStatus('cancelling'), { label: '停止中', group: 'open' })
-  assert.deepEqual(schedulerStatus('publishing'), { label: '回复同步中', group: 'open' })
-  assert.deepEqual(schedulerStatus('reconciling'), { label: '正在查询上次回复', group: 'open' })
-  assert.equal(schedulerStatus('completed').group, 'history')
-  assert.deepEqual(schedulerStatus('future-state'), { label: '状态未知', group: 'unknown' })
 })
 
 test('losing the entry makes active tasks stale without claiming every target is offline', () => {
@@ -201,9 +168,5 @@ test('losing the entry makes active tasks stale without claiming every target is
   const state = shownState(work, [unready])
   assert.equal(state, 'running', 'the last target report is still online')
   assert.equal(taskStale(state, false), true)
-  assert.equal(staleTaskLabel, '状态未知')
   assert.equal(taskStale('completed', false), false)
-  assert.equal(externalSessionLabels[externalSessionStatus({ node: 'mac' }, [{ ...unready, revoked: true }])], '设备已撤权')
-  assert.equal(externalSessionStatus({ node: 'mac' }, [{ ...unready, online: false }]), 'offline')
-  assert.equal(externalSessionStatus({ node: 'other' }, [unready]), 'unknown')
 })

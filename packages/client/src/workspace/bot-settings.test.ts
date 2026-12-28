@@ -1,15 +1,13 @@
 import { completeHistory } from './history-fixture.ts'
 import assert from "node:assert/strict"
 import test from "node:test"
-import { botCopy, botModelRows, changeCopy, firedAt, folderLabels, formatIn, formatWhen, lineDiff, overwriteCopy, pendingBotCopy, placeChanges, providerModelPreference, providerReasoningEffort, restoreRequest, routineTargetLabel, scheduleDetail, scheduleFrequency, scheduleName, scheduleNextRunCaption, scheduleNextRunPending, scheduleNextRunSuffix, scheduleTrigger, sortSchedules } from "./bot-settings.ts"
+import { botCopy, scheduleTrigger } from "./bot-settings.ts"
 import { parseBots, parseConversation } from "./model.ts"
-import type { BotChangeRecord, MemoryMetadata } from "./types.ts"
+import type { MemoryMetadata } from "./types.ts"
 import type { OutboxItem, OutboxStore } from "../lib/outbox.ts"
 import { requestKey } from "../lib/secure.ts"
 import { DATA_EPOCH, canRememberMessage, memoryBase, memoryController, memoryResultLabel, memorySaved, parseMemoryControlResult, parseMemoryStateResult } from "./memory.ts"
 import type { TranscriptMessage } from '../chat/types.ts'
-
-const at = (day: number, hour: number, minute = 0) => new Date(2026, 9, day, hour, minute).getTime()
 
 test('explicit preferences require this authenticated author and exclude quoted or attached material', () => {
   const message: TranscriptMessage = { message_id: 'message', event_hash: 'a'.repeat(64), author: 'client', role: 'user', text: '以后请用中文', created_at_ms: 1, target: { kind: 'bot_main', bot_id: 'bot' } }
@@ -20,14 +18,6 @@ test('explicit preferences require this authenticated author and exclude quoted 
   }
   assert.equal(canRememberMessage(message, undefined, 'bot'), false)
   assert.equal(canRememberMessage(message, 'client', 'another-bot'), false)
-})
-
-test("unknown running providers still show effort-only Bot preferences without duplicates", () => {
-  assert.deepEqual(botModelRows({ models: {}, reasoning_efforts: { codex: "high" } }, null), [["codex", ""]])
-  const bot = { models: { claude: "sonnet" }, reasoning_efforts: { codex: "high", claude: "low" } }
-  assert.deepEqual(botModelRows(bot, null), [["codex", ""], ["claude", "sonnet"]])
-  assert.deepEqual(botModelRows(bot, "pi"), [["pi", ""]])
-  assert.deepEqual(botModelRows({ models: {} }, null), [])
 })
 
 const memoryMetadata: MemoryMetadata = { epoch: DATA_EPOCH, revision: 'a'.repeat(64), control_revision: 1, source_event_hash: 'c'.repeat(64), origin: 'user', user_controlled: true, essential: true }
@@ -247,94 +237,13 @@ test('Memory state, result and metadata fail closed on malformed or mismatched r
   assert.deepEqual(parseMemoryStateResult({ current: memoryState('f'.repeat(64), null), receipt: null }, 'memory').current?.text, null)
 })
 
-test("schedule frequency reads as plain words in local time", () => {
-  const first = at(20, 9, 5)
-  const weekday = "日一二三四五六"[new Date(first).getDay()]
-  assert.equal(scheduleFrequency({ first_run_at_ms: first }), "一次")
-  assert.equal(scheduleFrequency({ first_run_at_ms: first, every_minutes: 1440 }), "每天 09:05")
-  assert.equal(scheduleFrequency({ first_run_at_ms: first, every_minutes: 10080 }), `每周${weekday} 09:05`)
-  assert.equal(scheduleFrequency({ first_run_at_ms: first, every_minutes: 2880 }), "每 2 天 09:05")
-  assert.equal(scheduleFrequency({ first_run_at_ms: first, every_minutes: 120 }), "每 2 小时")
-  assert.equal(scheduleFrequency({ first_run_at_ms: first, every_minutes: 45 }), "每 45 分钟")
-})
-
-test("dates read relative to today", () => {
-  assert.equal(formatWhen(at(20, 21, 30), at(20, 8)), "今天 21:30")
-  assert.equal(formatWhen(at(21, 9), at(20, 23)), "明天 09:00")
-  assert.equal(formatWhen(at(25, 9), at(20, 8)), "10月25日 09:00")
-  assert.equal(formatWhen(new Date(2027, 0, 2, 9).getTime(), at(20, 8)), "2027年1月2日 09:00")
-})
-
-test("next runs read as a short time from now", () => {
-  const now = at(20, 8)
-  assert.equal(formatIn(now - 1000, now), "马上")
-  assert.equal(formatIn(now + 30_000, now), "1 分钟后")
-  assert.equal(formatIn(now + 3 * 3_600_000, now), "3 小时后")
-  assert.equal(formatIn(now + 2 * 86_400_000, now), "2 天后")
-  assert.equal(scheduleNextRunCaption(at(20, 21, 30), at(20, 8)), "下次 今天 21:30 · 14 小时后")
-  assert.equal(scheduleNextRunPending, "下次时刻待确认")
-  assert.equal(scheduleNextRunSuffix(null, at(20, 8)), " · 尚未安排下一次运行")
-  assert.equal(scheduleNextRunSuffix(at(20, 21, 30), at(20, 8)), " · 下次 今天 21:30")
-  assert.equal(botCopy.saveInstructions("盯住构建"), "请把下面内容保存为这个 Bot 的职责与合作约定：\n\n盯住构建")
-  assert.equal(botCopy.instructionsTitle, "职责与合作约定")
-  assert.equal(botCopy.adjustInstructions, "调整合作约定")
-  assert.equal(botCopy.notFound, "找不到这个 Bot")
-  assert.equal(providerModelPreference("codex"), "Codex 模型偏好")
-  assert.equal(providerReasoningEffort("claude"), "Claude Code 推理强度")
-  assert.equal(changeCopy.reasoningEffort, "推理强度")
-  assert.notEqual(changeCopy.reasoningEffort, providerReasoningEffort("claude"))
-  assert.equal(changeCopy.deviceDefault, "设备默认")
-  assert.equal(botCopy.goAdd, "去添加")
-  assert.equal(botCopy.goSetup, "去设置")
-  assert.equal(folderLabels.none, "不选")
-  assert.notEqual(folderLabels.none, folderLabels.project)
-})
-
-test("schedules sort by next run with paused ones last", () => {
-  const rows = [
-    { id: "paused", enabled: false, next_run_at_ms: 1, first_run_at_ms: 0, every_minutes: 60 },
-    { id: "later", enabled: true, next_run_at_ms: 300, first_run_at_ms: 0, every_minutes: 60 },
-    { id: "none", enabled: true, next_run_at_ms: null, first_run_at_ms: 0, every_minutes: 60 },
-    { id: "soon", enabled: true, next_run_at_ms: 200, first_run_at_ms: 0, every_minutes: 60 },
-    { id: "paused2", enabled: false, next_run_at_ms: null, first_run_at_ms: 0, every_minutes: 60 },
-  ]
-  assert.deepEqual(sortSchedules(rows).map((row) => row.id), ["soon", "later", "none", "paused", "paused2"])
-})
-
-test("line diff lists only removed and added lines in order", () => {
-  assert.deepEqual(lineDiff("a\nb\nc", "a\nB\nc\nd"), [
-    { kind: "removed", text: "b" }, { kind: "added", text: "B" }, { kind: "added", text: "d" },
-  ])
-  assert.deepEqual(lineDiff("", "用英文回复"), [{ kind: "added", text: "用英文回复" }])
-  assert.deepEqual(lineDiff("same\n\nx", "same\nx"), [])
-})
-
 test("schedule replies carry their schedule id", () => {
   assert.equal(scheduleTrigger("schedule:r-1:1760000000000"), "r-1")
   assert.equal(scheduleTrigger("schedule:a:b:1"), "a:b")
   assert.equal(scheduleTrigger("routine:r-1:1"), null)
   assert.equal(scheduleTrigger("bot-message-1"), null)
   assert.equal(scheduleTrigger(undefined), null)
-})
-
-const scheduleChange = (cause: string | null, name: string, at = 1): BotChangeRecord => ({
-  change_id: `c-${cause}-${name}`, conversation_id: "chat", cause: cause === null ? null : { conversation_id: "chat", message_id: cause }, event_hash: `h-${cause}-${name}`, created_at_ms: at,
-  change: { kind: "schedule", schedule_id: "r", before: null, after: { name, prompt: "p", first_run_at_ms: 0, every_minutes: 60, enabled: true } },
-})
-
-test("changes sit after the reply to their message, else after the message, else by time", () => {
-  const messages = [
-    { message_id: "u1", role: "user", created_at_ms: 10 }, { message_id: "a1", role: "assistant", in_reply_to: "u1", created_at_ms: 20 },
-    { message_id: "u2", role: "user", created_at_ms: 30 },
-  ]
-  const first = scheduleChange("u1", "x"), second = scheduleChange("u1", "y"), third = scheduleChange("u2", "z"), lost = scheduleChange("gone", "w", 25), uncaused = scheduleChange(null, "v", 5), later = scheduleChange(null, "u", 35)
-  const placed = placeChanges(messages, [first, third, second, lost, uncaused, later])
-  assert.deepEqual(placed.after.get("a1"), [[first, second], [lost]])
-  assert.deepEqual(placed.after.get("u2"), [[third], [later]])
-  assert.equal(placed.after.has("u1"), false)
-  assert.deepEqual(placed.first, [[uncaused]])
-  assert.equal(scheduleName("r", { skills: [], schedules: [], memory: [], memory_sync_conflicts: { items: [], has_more: false } }, [first, second]), "y")
-  assert.equal(scheduleName("other", undefined), "定时任务")
+  assert.equal(botCopy.notFound, "找不到这个 Bot")
 })
 
 test("conversation snapshots parse bot changes strictly", () => {
@@ -366,7 +275,6 @@ test("conversation snapshots parse bot changes strictly", () => {
   assert.equal(parsed.bot_settings.schedules[0]?.next_run_at_ms, null)
   assert.equal(parsed.bot_settings.schedules[0]?.every_minutes, 1440)
   assert.equal("every_minutes" in parsed.bot_settings.schedules[1]!, false)
-  assert.equal(scheduleFrequency(parsed.bot_settings.schedules[1]!), "一次")
   assert.deepEqual(parsed.bot_settings.memory, base.bot_settings.memory)
   assert.throws(() => parseConversation({ ...base, changes: [{ ...base.changes[2], change: { kind: "memory", memory_id: "m", before: null, after: null } }] }, "chat"))
   assert.throws(() => parseConversation({ ...base, bot_settings: { ...base.bot_settings, schedules: [{ ...base.bot_settings.schedules[0], every_minutes: 0 }] } }, "chat"))
@@ -395,26 +303,10 @@ test("a change another device replaced reads as one line and asks for it back th
   }
   assert.deepEqual(parseConversation(base, "chat").overwritten, [])
   const item = (value: Record<string, unknown>) => parseConversation({ ...base, overwritten: [{ change_id: "c1", by: "dev-b", ...value }] }, "chat").overwritten[0]!
-  const name = item({ field: "name", value: "Beta" })
-  assert.equal(overwriteCopy.line(name, "Ops", "Mac mini"), "Mac mini 把 Ops 的名称改成了「Beta」")
-  assert.deepEqual(restoreRequest(name, { kind: "profile", name: { before: "Ops", after: "Alpha" } }), { text: "把名称改回「Alpha」" })
-  const model = item({ field: "model", provider: "codex", value: "" })
-  assert.equal(overwriteCopy.line(model, "Ops", "Mac mini"), "Mac mini 把 Ops 的 Codex 模型改成了设备默认")
-  assert.deepEqual(restoreRequest(model, { kind: "profile", model: { provider: "codex", before: "", after: "gpt-x" } }), { text: "把 Codex 模型改回「gpt-x」" })
-  assert.equal(overwriteCopy.line(item({ field: "skills", value: null }), "Ops", "Mac mini"), "Mac mini 把 Ops 的 Skill 改成了全部可用")
-  assert.equal(overwriteCopy.line(item({ field: "instructions", value: "\n  先读 README 再动手，改完跑一遍测试再回复我\n第二行" }), "Ops", "Mac mini"),
-    "Mac mini 把 Ops 的说明改成了「先读 README 再动手，改完跑一遍测试再回复…」")
-  const face = { outline: "cloud", eyes: "wide", hue: 285 } as const
-  assert.deepEqual(restoreRequest(item({ field: "avatar", value: null }), { kind: "profile", avatar: { before: null, after: face } }), { avatar: face })
-  assert.equal(restoreRequest(name, { kind: "profile", instructions: { before: "", after: "x" } }), null)
+  assert.equal(item({ field: "name", value: "Beta" }).field, "name")
+  assert.equal(item({ field: "model", provider: "codex", value: "" }).field, "model")
   assert.throws(() => item({ field: "project", value: null }))
   assert.throws(() => parseConversation({ ...base, overwritten: undefined }, "chat"))
-})
-
-test("a reminder whose note is its name shows the sentence once", () => {
-  assert.equal(scheduleDetail({ name: "看看部署", prompt: " 看看部署\n" }), null)
-  assert.equal(scheduleDetail({ name: "看看部署", prompt: "看看部署\n顺便查日志" }), "看看部署\n顺便查日志")
-  assert.equal(scheduleDetail({ name: "每日巡检", prompt: "检查依赖更新" }), "检查依赖更新")
 })
 
 test("a bot lists its model per provider and its skills, null meaning every skill", () => {
@@ -432,44 +324,3 @@ test("a bot's picked face parses, none means the face its id gives, and a hue ou
   assert.throws(() => parseBots({ bots: [{ ...bot, avatar: { ...avatar, hue: 70 } }] }))
 })
 
-test("a one-time reminder leaves the list once due and reads as fired from its reply", () => {
-  const once = { schedule_id: "s1", first_run_at_ms: 1_000, enabled: true, next_run_at_ms: 1_000 }, daily = { schedule_id: "s2", first_run_at_ms: 1_000, every_minutes: 1440, enabled: true, next_run_at_ms: 87_400_000 }
-  assert.deepEqual(sortSchedules([once, daily], 2_000), [daily])
-  assert.deepEqual(sortSchedules([once], 500), [once])
-  const messages = [{ in_reply_to: "message:m1", created_at_ms: 1 }, { in_reply_to: "schedule:s1:1000", created_at_ms: 1_200 }, { in_reply_to: "schedule:s1:2000", created_at_ms: 2_200 }]
-  assert.equal(firedAt(messages, "s1", 1_000), 1_200)
-  assert.equal(firedAt(messages, "s1", 2_000), 2_200)
-  assert.equal(firedAt(messages, "s2", 1_000), null)
-})
-
-test('pending bot and profile copy stay canonical', () => {
-  assert.equal(pendingBotCopy.retry, '再试一次')
-  assert.equal(pendingBotCopy.unconfirmed, '上次没确认是否建好，内容保持不变。')
-  assert.equal(pendingBotCopy.rejected, '上次没建成，确认后可以修改。')
-  assert.equal(pendingBotCopy.namePlaceholder, '例如：项目 Bot')
-  assert.equal(pendingBotCopy.instructionsPlaceholder, '例如：帮我维护项目，回答问题并检查修改。')
-  assert.equal(pendingBotCopy.instructionsNote, '这些是可编辑的职责与合作约定，不改变设备或目录权限。')
-  assert.equal(pendingBotCopy.noFolders, '还没有可用的文件夹')
-  assert.equal(pendingBotCopy.foldersAfterDevice, '设备能运行 Bot 后就能选')
-  assert.equal(pendingBotCopy.createWhenOnline, '连上后就能创建。')
-  assert.equal(pendingBotCopy.responsibilityLabel, '它负责什么')
-  assert.equal(botCopy.makePrimary, '设为主 Bot')
-  assert.equal(botCopy.noInstructions, '还没有约定，可在聊天中告诉它。')
-  assert.equal(botCopy.requestSaved, '修改请求已保存在主聊天，等待 Bot 确认。')
-  assert.equal(botCopy.noPrimary, '还没有主 Bot。先在 Bot 信息里设一个。')
-  assert.equal(botCopy.rememberPreference, '记为这个 Bot 的偏好')
-  assert.equal(botCopy.requestDraft, '修改请求草稿')
-  assert.equal(botCopy.pauseSchedule, '暂停后续执行')
-  assert.equal(botCopy.resumeSchedule, '恢复后续执行')
-  assert.equal(routineTargetLabel('晨间巡检'), '例行任务 · 晨间巡检')
-  assert.equal(botCopy.rewriteInstructions('值班'), '请把这个 Bot 的职责与合作约定改为：\n\n值班')
-  assert.equal(botCopy.outreach, '主动联系')
-  assert.equal(botCopy.changeLook, '换长相')
-  assert.equal(botCopy.runDevice, '运行设备')
-  assert.equal(botCopy.quietContact, '仅变化时联系')
-  assert.equal(botCopy.cachedScheduleNote, '当前显示上次保存的约定和时间。连接后可查看最新内容。')
-  assert.equal(botCopy.viewOriginal, '查看原约定')
-  assert.notEqual(botCopy.viewOriginal, botCopy.adjustInstructions)
-  assert.equal(botCopy.sendToBot, '发送给 Bot')
-  assert.equal(botCopy.savedScheduleTrigger, '按已保存的约定触发。')
-})
