@@ -7055,7 +7055,6 @@ def isolate_delivery_node(node):
     config = json.loads((node.directory / "config.json").read_text())
     config["manager"] = None
     config["providers"]["execution"] = []
-    config["triage"]["scan_codex_sessions"] = False
     private_json(node.directory / "config.json", config)
 
 
@@ -7831,14 +7830,14 @@ if __name__ == "__main__":
         modes.add_argument("--conversation-history", action="store_true", help="check bounded conversation history through a real isolated Core process")
         modes.add_argument("--npm-service", action="store_true", help="check real npm user services only on a fresh GitHub-hosted POSIX runner")
         modes.add_argument("--npm-baseline-pin", action="store_true", help="pin one public same-epoch npm baseline and its complete product provenance")
-        modes.add_argument("--phase1", action="store_true", help="run focused durable Manager queue/follow-up process checks with controlled fixtures")
-        modes.add_argument("--chat-agent", action="store_true", help="run direct App Server work, triage, decisions, cancellation and native observation process checks")
+        modes.add_argument("--phase1", action="store_true", help="check local ticket execution, signed history, redaction and MCP")
+        modes.add_argument("--chat-agent", action="store_true", help="check stateless chat and cancellation with a controlled Agent process")
         modes.add_argument("--memory-sync", action="store_true", help="check cross-Node Bot memory, ticket review and return, restart and replay safety")
-        modes.add_argument("--auto-route", action="store_true", help="check entry joins, origins, forwarding, recovery and uncertain writes")
-        modes.add_argument("--phase4", action="store_true", help="check cross-entrance coordination, agent tasks, owner moves, revocation, checks and attachments")
-        modes.add_argument("--mesh", action="store_true", help="check joining the mesh through a bootstrap node, rejoining from the old table, volunteer relay adoption, and headless Nodes")
-        modes.add_argument("--public-node", action="store_true", help="check a public node that is a mesh bootstrap node, an open relay and queued browser forwarding to a member Node, and a private relay's token")
-        modes.add_argument("--phase5", action="store_true", help="check write protection after a restore, alone and as a copied data directory, status, logs and diagnostics")
+        modes.add_argument("--auto-route", action="store_true", help="run the shared local ticket and MCP checks")
+        modes.add_argument("--phase4", action="store_true", help="run the shared ticket, settings and log checks")
+        modes.add_argument("--mesh", action="store_true", help="check headless discovery, persistent bootstrap edits and explicit personal network admission")
+        modes.add_argument("--public-node", action="store_true", help="check public gateway boundaries and separate private relay admission before and after restart")
+        modes.add_argument("--phase5", action="store_true", help="check local ticket execution, status and signed history after restart")
         modes.add_argument("--e2e-fixture", action="store_true", help=argparse.SUPPRESS)
         modes.add_argument("--native-provider-selfcheck", action="store_true", help=argparse.SUPPRESS)
         modes.add_argument("--native-clipboard-selfcheck", action="store_true", help=argparse.SUPPRESS)

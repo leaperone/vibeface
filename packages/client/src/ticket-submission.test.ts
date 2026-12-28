@@ -646,3 +646,59 @@ test('disconnect revokes busy state while offline and consecutive resubmit inter
   assert.equal(finalReconcile.outcome, 'found')
   assert.equal(store.getEntry(scope).kind, 'idle')
 })
+
+test('a slow retry detail read reserves the source ticket before either screen can dispatch', async () => {
+  const store = createTicketSubmissionStore({ callRefFactory: () => 'single-retry' })
+  const id = 'tkt-' + 'a'.repeat(64)
+  const fromChat = ticketRetryScope('network', id)
+  const fromDetail = ticketRetryScope('network', id)
+  const input = { title: 'Build', prompt: 'compile', cwd: '/repo', target_node: 'node-b', agent: 'codex' }
+  const loading = deferred<typeof input>()
+  let writes = 0
+  const { connection } = makeConnection('network', 7, async (method, params) => {
+    assert.equal(method, 'ticket_create')
+    writes++
+    return makeTicket({ call_ref: String(params.call_ref) })
+  })
+  const first = store.submit(fromChat, connection, () => loading.promise)
+  assert.equal(store.getEntry(fromDetail).kind, 'preparing')
+  assert.equal((await store.submit(fromDetail, connection, input)).outcome, 'busy')
+  assert.equal(writes, 0)
+  loading.resolve(input)
+  assert.equal((await first).outcome, 'created')
+  assert.equal(writes, 1)
+  assert.equal(store.getEntry(fromDetail).kind, 'idle')
+})
+
+test('an interrupted detail read cannot dispatch after another connection completes the retry', async () => {
+  const store = createTicketSubmissionStore({ callRefFactory: () => 'new' })
+  const scope = ticketRetryScope('network', 'tkt-' + 'b'.repeat(64))
+  const input = { title: 'Build', prompt: 'compile', cwd: '/repo', target_node: 'node-b', agent: 'codex' }
+  const loading = deferred<typeof input>()
+  let writes = 0
+  const send = async () => { ++writes; return makeTicket({ call_ref: 'new' }) }
+  const first = makeConnection('network', 1, send)
+  const old = store.submit(scope, first.connection, () => loading.promise)
+  first.invalidate()
+  const next = makeConnection('network', 2, send)
+  store.syncConnection(next.connection)
+  assert.equal(store.getEntry(scope).kind, 'idle')
+  assert.equal((await store.submit(scope, next.connection, input)).outcome, 'created')
+  loading.resolve(input)
+  assert.equal((await old).outcome, 'interrupted')
+  assert.equal(writes, 1)
+})
+
+test('explicit remote rejection releases the prior request for correction', async () => {
+  const error = Object.assign(new Error('outside allowed network root'), { responded: true })
+  const store = createTicketSubmissionStore({ callRefFactory: () => 'correctable' })
+  const scope = createTicketScope('network')
+  const input = { title: 'Build', prompt: 'compile', cwd: '/other', target_node: 'node-b', agent: 'codex' }
+  const { connection } = makeConnection('network', 1, async (_, params) => {
+    if (params.cwd === '/other') throw error
+    return makeTicket({ call_ref: 'correctable' })
+  })
+  assert.equal((await store.submit(scope, connection, input)).outcome, 'rejected')
+  assert.equal(store.getEntry(scope).kind, 'idle')
+  assert.equal((await store.submit(scope, connection, { ...input, cwd: '/repo' })).outcome, 'created')
+})

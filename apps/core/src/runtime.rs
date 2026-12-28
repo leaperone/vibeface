@@ -530,10 +530,18 @@ impl Runtime {
                 .await?;
         }
         self.start_network().await?;
+        self.delivery.attach(Arc::downgrade(self))?;
 
         let sync_node = self.clone();
         self.background_tasks
             .spawn(async move { sync_node.run_sync_loop().await })?;
+
+        let node = self.clone();
+        self.background_tasks
+            .spawn(async move { node.grant_sweep_loop().await })?;
+        let node = self.clone();
+        self.background_tasks
+            .spawn(async move { node.volunteer_loop().await })?;
 
         if let Some(gateway_url) = self
             .config
@@ -955,23 +963,20 @@ impl Runtime {
     }
 
     pub(crate) fn mesh_roles(&self) -> Vec<crate::net::mesh::record::Role> {
-        let mut roles = Vec::new();
-        if self.config.forwarding.any && !self.config.public_url.trim().is_empty() {
-            roles.push(crate::net::mesh::record::Role::Gateway {
-                url: self.config.public_url.clone(),
-            });
-        }
-        if let Some(url) = self.volunteer.announced_url() {
-            let net = self.relay_config();
-            roles.push(crate::net::mesh::record::Role::Relay {
-                url,
-                access: crate::net::mesh::record::Access::Open,
-                rate: net.relay_rate.map_or(16 * 1024, |r| r.get()),
-                max_clients: net.relay_max_clients.map_or(128, |m| m.get() as u32),
-                offer: None,
-            });
-        }
-        roles
+        let url = &self.config.public_url;
+        let reachable = reqwest::Url::parse(url).is_ok_and(|parsed| {
+            self.config.network.mesh.allow_private || crate::net::mesh::public_host(&parsed)
+        });
+        let gateway = (self.config.web_enabled
+            && self.config.forwarding.any
+            && reachable
+            && crate::net::mesh::record::gateway_url(url).is_ok())
+        .then(|| crate::net::mesh::record::Role::Gateway { url: url.clone() });
+        gateway
+            .into_iter()
+            .chain(self.relay_role())
+            .chain(self.delivery.mesh_role())
+            .collect()
     }
 
     pub(crate) async fn peer_health(&self) -> Vec<crate::maintenance::PeerHealth> {
@@ -1014,7 +1019,11 @@ impl Runtime {
     }
 
     pub(crate) fn network_health(&self) -> Option<crate::maintenance::NetworkHealth> {
-        None
+        let net = self.net().ok()?;
+        Some(crate::maintenance::NetworkHealth {
+            home_relays: net.home_relays(),
+            last_change: net.last_network_change(),
+        })
     }
 
     pub(crate) fn confirm_writable(&self) -> Result<()> {
@@ -1068,9 +1077,16 @@ impl Runtime {
 
     pub(crate) async fn edit_mesh_bootstrap(
         &self,
-        _add: &[String],
-        _remove: &[String],
+        add: &[String],
+        remove: &[String],
     ) -> Result<()> {
+        let _save = self.config_save.lock().await;
+        let mut cfg = Config::load(&self.data_dir)?;
+        cfg.network.mesh.edit_bootstrap(add, remove)?;
+        cfg.save(&self.data_dir)?;
+        if let Some(mesh) = self.net().ok().and_then(|net| net.mesh()) {
+            mesh.set_bootstrap(cfg.network.mesh.bootstrap).await;
+        }
         Ok(())
     }
 
@@ -1091,9 +1107,16 @@ impl Runtime {
         for tx in active {
             let _ = tx.send(true);
         }
+        self.delivery.shutdown().await;
         self.background_tasks.shutdown().await;
+        if let Ok(net) = self.net() {
+            net.close().await;
+        }
         if let Some(router) = self.router.lock().await.take() {
             let _ = router.shutdown().await;
+        }
+        if let Some(relay) = self.relay.lock().await.take() {
+            relay.shutdown().await;
         }
         self.store.shutdown().await;
     }

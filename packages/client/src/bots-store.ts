@@ -195,6 +195,18 @@ export function emptyUpdateState(): BotUpdateState {
   }
 }
 
+/** Keep the review surface identical to the request that would actually be resumed. */
+export function proposalDraftForReview(
+  local: TicketDraft,
+  decision: ProposalDecisionState,
+): TicketDraft {
+  const pending = decision.pendingRequest
+  return (decision.busy || decision.uncertain || decision.reconciling) &&
+      pending?.decision === 'dispatch' && pending.draft
+    ? pending.draft
+    : local
+}
+
 function cloneTicketDraft(draft: TicketDraft): TicketDraft {
   return {
     title: draft.title,
@@ -813,6 +825,13 @@ export function createBotsStore(options: BotsStoreOptions = {}): BotsStore {
       }
     }
 
+    // A delayed answer can arrive after the user turn has moved to an older page.
+    for (const page of olderPages) {
+      const ids = new Set(page.messages.map((message) => message.message_id))
+      if (page.messages.some((message) =>
+        message.role === 'user' && !ids.has('reply-' + message.message_id))) add(page.before)
+    }
+
     // Priority 3: pages containing dispatching, open/unhydrated linked tickets, or terminal tickets awaiting report.
     for (let i = olderPages.length - 1; i >= 0; i -= 1) {
       const page = olderPages[i]
@@ -1116,7 +1135,7 @@ export function createBotsStore(options: BotsStoreOptions = {}): BotsStore {
         const matchesOperation =
           (pending.decision === 'dismiss' && latest.state === 'dismissed') ||
           (pending.decision === 'dispatch' && (latest.state === 'dispatching' || latest.state === 'linked'))
-        const refMatches = !latest.decision_ref || latest.decision_ref === pending.call_ref
+        const refMatches = latest.decision_ref === pending.call_ref
         proposalPageCursors.delete(key)
         updates[key] =
           matchesOperation && refMatches
@@ -2075,7 +2094,7 @@ export function createBotsStore(options: BotsStoreOptions = {}): BotsStore {
         }))
         return 'failed'
       }
-      if (!after?.uncertain) return 'applied'
+      if (!after?.uncertain) return after?.error ? 'failed' : 'applied'
       return after.reconciled ? 'not_found' : 'failed'
     } finally {
       releaseGuard(inFlightReconciles, guardKey, token)
@@ -2096,7 +2115,7 @@ export function createBotsStore(options: BotsStoreOptions = {}): BotsStore {
     setState((prev) => {
       const existing = prev.proposalDecisions[key]
       // Never drop uncertain state or original call_ref on dismiss.
-      if (!existing || existing.uncertain) return prev
+      if (!existing || existing.busy || existing.uncertain || existing.reconciling) return prev
       return {
         ...prev,
         proposalDecisions: { ...prev.proposalDecisions, [key]: emptyProposalDecisionState() },
@@ -2248,7 +2267,7 @@ export function createBotsStore(options: BotsStoreOptions = {}): BotsStore {
   function resetCreateError() {
     setState((prev) => {
       // Never clear uncertain state or pending call_ref on dismiss/re-open.
-      if (prev.createState.uncertain) return prev
+      if (prev.createState.busy || prev.createState.uncertain || prev.createState.reconciling) return prev
       return {
         ...prev,
         createState: emptyCreateState(),
@@ -2440,7 +2459,7 @@ export function createBotsStore(options: BotsStoreOptions = {}): BotsStore {
     setState((prev) => {
       const existing = prev.updateStateByBot[botId]
       // Never clear uncertain state or pending call_ref on dismiss/re-open.
-      if (!existing || existing.uncertain) return prev
+      if (!existing || existing.busy || existing.uncertain || existing.reconciling) return prev
       return {
         ...prev,
         updateStateByBot: {

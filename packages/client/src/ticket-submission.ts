@@ -1,9 +1,10 @@
 // Preserve each original request across navigation. After a connection change, only
 // a read from the original target can enable a manual resubmission of that request.
 
-import { botErrorMessage, createCallRef, isUncertainWriteError, validateCallRef } from './bots.ts'
+import { botErrorMessage, buildRetryTicketInput, createCallRef, isUncertainWriteError, validateCallRef, validateDispatchDraft } from './bots.ts'
 import {
   createTicket,
+  getTicket,
   ticketReceipt,
   validateTicketId,
   type RpcCaller,
@@ -11,6 +12,8 @@ import {
   type TicketDetail,
   type TicketSummary,
 } from './tickets.ts'
+
+import type { NodeInfo } from './nodes.ts'
 
 export interface TicketSubmissionConnection {
   readonly networkId: string
@@ -98,6 +101,7 @@ export type UncertainTicketSubmission =
 
 export type TicketSubmissionEntry =
   | { readonly kind: 'idle' }
+  | { readonly kind: 'preparing'; readonly networkId: string; readonly request: null }
   | {
       readonly kind: 'submitting'
       readonly networkId: string
@@ -127,6 +131,20 @@ export interface TicketSubmissionStoreOptions {
   callRefFactory?: () => string
 }
 
+type TicketInput = TicketCreateInput | (() => Promise<TicketCreateInput>) | null
+
+export async function prepareTicketRetry(
+  rpc: RpcCaller,
+  ticketId: string,
+  nodes: readonly NodeInfo[],
+): Promise<TicketCreateInput> {
+  const detail = await getTicket(rpc, ticketId)
+  if (detail.ticket_id !== ticketId) throw new Error('工单与原请求不符。')
+  const validation = validateDispatchDraft(detail, nodes)
+  if (validation) throw new Error(validation + ' 可打开原工单详情修改后再派发。')
+  return buildRetryTicketInput(detail)
+}
+
 export interface TicketSubmissionStore {
   getEntry(scope: TicketSubmissionScope | null): TicketSubmissionEntry
   subscribe(listener: () => void): () => void
@@ -134,7 +152,7 @@ export interface TicketSubmissionStore {
   submit(
     scope: TicketSubmissionScope,
     connection: TicketSubmissionConnection | null,
-    input: TicketCreateInput | null,
+    input: TicketInput,
     options?: { actionLabel?: string },
   ): Promise<TicketSubmitResult>
   reconcile(
@@ -155,7 +173,7 @@ export function isTicketSubmissionGuarded(entry: TicketSubmissionEntry): boolean
 }
 
 export function isTicketSubmissionBusy(entry: TicketSubmissionEntry): boolean {
-  return entry.kind === 'submitting' || (entry.kind === 'uncertain' && entry.phase === 'reconciling')
+  return entry.kind === 'preparing' || entry.kind === 'submitting' || (entry.kind === 'uncertain' && entry.phase === 'reconciling')
 }
 
 export function canExplicitReconcile(
@@ -186,6 +204,9 @@ export function canManualResubmit(
 }
 
 export function isUncertainTicketWriteError(error: unknown): boolean {
+  if (typeof error === 'object' && error && 'responded' in error && error.responded) {
+    return 'code' in error && error.code === 'outcome_unknown'
+  }
   const raw = error instanceof Error ? error.message : String(error ?? '')
   if (
     /outcome unknown|设备连接已切换|结果未知|结果需要确认|不会自动重发|stream reset|connection reset|broken pipe|econnreset/i.test(
@@ -254,7 +275,7 @@ export function createTicketSubmissionStore(
   }
 
   function interrupted(
-    entry: Exclude<TicketSubmissionEntry, { kind: 'idle' }>,
+    entry: Exclude<TicketSubmissionEntry, { kind: 'idle' | 'preparing' }>,
   ): Extract<UncertainTicketSubmission, { phase: 'needs_reconcile' }> {
     return {
       kind: 'uncertain',
@@ -274,7 +295,10 @@ export function createTicketSubmissionStore(
       if (connection?.isCurrent() && owner.isCurrent() &&
           connection.networkId === owner.networkId && connection.generation === owner.generation) continue
       const entry = entries.get(key)
-      if (entry && entry.kind !== 'idle') {
+      if (entry?.kind === 'preparing') {
+        entries.delete(key)
+        changed = true
+      } else if (entry && entry.kind !== 'idle') {
         entries.set(key, Object.freeze(interrupted(entry)))
         changed = true
       }
@@ -287,7 +311,7 @@ export function createTicketSubmissionStore(
   function active(key: string, entry: Exclude<TicketSubmissionEntry, { kind: 'idle' }>) {
     if (entries.get(key) !== entry) return false
     if (owners.get(key)?.isCurrent()) return true
-    setEntry(key, interrupted(entry))
+    setEntry(key, entry.kind === 'preparing' ? null : interrupted(entry))
     return false
   }
 
@@ -299,7 +323,7 @@ export function createTicketSubmissionStore(
   async function submit(
     scope: TicketSubmissionScope,
     connection: TicketSubmissionConnection | null,
-    input: TicketCreateInput | null,
+    input: TicketInput,
     opts: { actionLabel?: string } = {},
   ): Promise<TicketSubmitResult> {
     const actionLabel = opts.actionLabel ?? '创建工单'
@@ -314,7 +338,7 @@ export function createTicketSubmissionStore(
     const key = ticketSubmissionScopeKey(scope)
     const current = entries.get(key) ?? IDLE_TICKET_SUBMISSION
 
-    if (current.kind === 'submitting') {
+    if (current.kind === 'submitting' || current.kind === 'preparing') {
       return { outcome: 'busy' }
     }
 
@@ -336,9 +360,24 @@ export function createTicketSubmissionStore(
       if (!input) {
         return { outcome: 'blocked', error: '缺少工单派发内容。' }
       }
+      if (typeof input === 'function') {
+        // Reserve the original ticket before reading details. A second screen cannot
+        // dispatch a competing retry while this read is outstanding.
+        const preparation = { kind: 'preparing' as const, networkId: scope.networkId, request: null }
+        setEntry(key, preparation, connection)
+        try {
+          input = await input()
+          if (!active(key, preparation)) return { outcome: 'interrupted' }
+        } catch (err) {
+          if (!active(key, preparation)) return { outcome: 'interrupted' }
+          setEntry(key, null)
+          return { outcome: 'blocked', error: botErrorMessage(err, '读取原工单详情') }
+        }
+      }
       try {
         request = freezeTicketRequest(input, nextCallRef)
       } catch (err) {
+        setEntry(key, null)
         return { outcome: 'blocked', error: botErrorMessage(err, actionLabel) }
       }
     }

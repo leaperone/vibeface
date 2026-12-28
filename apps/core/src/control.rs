@@ -128,17 +128,19 @@ async fn mesh_control(data_dir: &Path, operation: Value) -> Result<Value> {
         Some("status") => {
             let own = config::identity(&data_dir)?.device_id()?;
             let entries = entries()?;
-            let neighbors = maintenance::probe(&data_dir)
-                .await
-                .ok()
-                .and_then(|health| health.mesh)
+            let health = maintenance::probe(&data_dir).await.ok();
+            let neighbors = health
+                .as_ref()
+                .and_then(|health| health.mesh.as_ref())
                 .map(|mesh| mesh.neighbors);
+            let home_relays = health.and_then(|h| h.network).map(|n| n.home_relays);
             Ok(json!({
                 "enabled": config.enabled,
                 "network": config.network,
                 "bootstrap": config.bootstrap,
                 "records": entries.iter().filter(|entry| entry.online(now)).count(),
                 "neighbors": neighbors,
+                "home_relays": home_relays,
                 "own": entries.iter().find(|entry| entry.record.device_id == own).map(|entry| &entry.record),
             }))
         }

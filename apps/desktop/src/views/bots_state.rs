@@ -1367,6 +1367,9 @@ pub fn turn_ids_in_thread(thread: &BotThread) -> HashSet<String> {
 }
 
 fn turn_needs_older_refresh(turn: &TurnGroup, targets: &OlderRefreshTargets) -> bool {
+    if turn.messages.len() == 1 && turn.messages[0].role == BotRole::User {
+        return true;
+    }
     turn.messages
         .iter()
         .flat_map(|m| m.proposals.iter())
@@ -2190,6 +2193,35 @@ mod tests {
         let merged =
             merge_bot_thread_with_mode(Some(&thread(old)), thread(fresh), ThreadMergeMode::Latest);
         assert_eq!(merged.bot.name, "edited");
+    }
+
+    #[test]
+    fn unanswered_turn_on_an_older_page_is_a_refresh_target() {
+        let thread = BotThread {
+            bot: sample_bot("bot", "Ops", "v1", 1),
+            messages: (1..=2)
+                .map(|i| BotMessage {
+                    call_ref: None,
+                    message_id: format!("question-{i}"),
+                    role: BotRole::User,
+                    content: "question".into(),
+                    created_at_ms: i,
+                    proposals: vec![],
+                })
+                .collect(),
+            next_before: None,
+            pending: Some("question-1".into()),
+        };
+        let plan = next_older_refresh_cursor(
+            &thread,
+            &HashSet::from(["question-2".into()]),
+            &HashSet::new(),
+            &OlderRefreshTargets::for_background_poll(),
+            50,
+        )
+        .unwrap();
+        assert_eq!(plan.before, "question-2");
+        assert_eq!(plan.limit, 1);
     }
 
     #[test]

@@ -165,7 +165,7 @@ class LinearNode:
             "--data-dir", str(self.data_dir),
             "--listen", f"127.0.0.1:{self.port}",
             "--local-listen", f"127.0.0.1:{self.local_port}",
-            "--no-mesh",
+            *([] if "--mesh-network" in self.extra_init_args else ["--no-mesh"]),
             *self.extra_init_args,
         ]
         subprocess.run(cmd, env=self.env(), check=True, capture_output=True, text=True)
@@ -337,6 +337,54 @@ class LinearNode:
         return json.loads(res.stdout)
 
 
+def run_private_relay_checks(run_dir, binary, core_binary, workspace, record_check):
+    """An unrestricted Web gateway still needs a valid credential for a private relay."""
+    ports = set()
+    address = f"127.0.0.1:{reserve_loopback_port(protocols=('tcp',), assigned=ports)}"
+    url = "http://" + address
+    keys = [run_dir / ("operator-" + name) for name in ("valid", "invalid")]
+    nodes = []
+
+    def node(name, args):
+        current = LinearNode(run_dir, name, binary, core_binary, workspace, ports=ports,
+                             extra_init_args=args)
+        nodes.append(current)
+        current.init()
+        current.start()
+        return current
+
+    def connected(current):
+        health = current.cli("mesh", "--data-dir", str(current.data_dir), "status", "--json",
+                             input_text="", check=False)
+        require(health.returncode == 0, "could not inspect the running relay client")
+        relays = json.loads(health.stdout)["home_relays"]
+        require(isinstance(relays, list), "no live relay status")
+        return any(r["url"].rstrip("/") == url and r["connected"] for r in relays)
+
+    try:
+        for key in keys:
+            fd = os.open(key, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            with os.fdopen(fd, "w") as out:
+                out.write(secrets.token_hex(32) + "\n")
+        relay = node("Relay", ["--forward-any", "--relay-listen", address,
+                               "--relay-url", url, "--relay-operator-token", str(keys[0])])
+        denied = node("Denied", ["--relay", url, "--relay-token", f"{url}={keys[1]}"])
+        allowed = node("Allowed", ["--relay", url, "--relay-token", f"{url}={keys[0]}"])
+        wait_for_deadline("authenticated relay connection", lambda: connected(allowed), timeout=30)
+        require(not connected(denied), "Web forwarding admitted an invalid relay credential")
+        relay.stop()
+        relay.start()
+        wait_for_deadline("relay after restart", lambda: connected(relay), timeout=30)
+        wait_for_deadline("client after restart", lambda: connected(allowed), timeout=30)
+        require(not connected(denied), "relay accepted an invalid token after restart")
+        record_check("gateway-and-private-relay-have-independent-admission")
+    finally:
+        for current in reversed(nodes):
+            current.stop()
+        for key in keys:
+            key.unlink(missing_ok=True)
+
+
 def run_ticket_checks(node: LinearNode, fake_codex: Path, record_check, *, check_mcp: bool = False):
     tables = node.db_tables()
     require(not (tables & FORBIDDEN_LEGACY_TABLES), f"legacy tables present: {tables & FORBIDDEN_LEGACY_TABLES}")
@@ -363,6 +411,12 @@ def run_ticket_checks(node: LinearNode, fake_codex: Path, record_check, *, check
     tid = created["ticket_id"]
     dup = json.loads(node.cli(*create_args).stdout)
     require(dup["ticket_id"] == tid, "duplicate call_ref must return same ticket_id")
+    changed = create_args.copy()
+    changed[changed.index("--prompt") + 1] = "a different task"
+    collision = node.cli(*changed, input_text="", check=False)
+    require(collision.returncode != 0 and not collision.stdout
+            and json.loads(collision.stderr)["error"]["code"] == "request_refused",
+            "conflicting request reused an existing receipt")
 
     def finished():
         detail = json.loads(node.cli("ticket", *node.client_args(), "get", tid).stdout)
@@ -501,6 +555,8 @@ def run_mode(options, mode_name: str, dir_prefix: str):
                 f"unexpected gateway attach status {code}",
             )
             record_check("public-node-forwarding-endpoints", device_id=node.device_id)
+            node.stop()
+            run_private_relay_checks(run_dir, binary, core_binary, workspace, record_check)
         elif mode_name == "npm-service":
             ver = subprocess.run([str(binary), "--version"], check=True, capture_output=True, text=True)
             require(bool(ver.stdout.strip()), "version output non-empty")
@@ -513,6 +569,10 @@ def run_mode(options, mode_name: str, dir_prefix: str):
             items = json.loads(node.cli("ticket", *node.client_args(), "list").stdout)
             require(items["tickets"] == [], "fresh node has zero tickets")
             record_check("npm-service-smoke", version=ver.stdout.strip())
+        elif mode_name == "mesh":
+            from verify_bots import run_discovery_checks
+
+            run_discovery_checks(binary, core_binary, workspace, run_dir, record_check)
         elif mode_name == "memory-sync":
             from verify_bots import run_bot_checks
 

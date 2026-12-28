@@ -300,6 +300,7 @@ export default function BotThreadScreen() {
               nodes={state.nodes}
               nodesLoading={state.nodesLoading}
               nodesError={state.nodesError}
+              pendingRequest={updateState?.pendingRequest}
               busy={Boolean(updateState?.busy)}
               error={updateState?.error ?? null}
               uncertain={Boolean(updateState?.uncertain)}

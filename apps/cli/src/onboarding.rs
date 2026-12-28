@@ -202,6 +202,18 @@ pub(crate) fn print_json(value: &Value, compact: bool) -> Result<()> {
 }
 
 pub(crate) fn json_error_payload(error: &anyhow::Error) -> Value {
+    if let Some(ended) = error.downcast_ref::<vibeface_client::EnrollmentEnded>() {
+        return json!({
+            "ok":false,
+            "error":{
+                "code":"enrollment_ended",
+                "join_id":ended.join_id,
+                "status":ended.status,
+                "message":"The original enrollment has ended.",
+                "action":"Review this request, then use client discard-enrollment before accepting another invite."
+            }
+        });
+    }
     if let Some(machine) = error.downcast_ref::<MachineError>() {
         let mut inner = json!({
             "code": machine.code,
@@ -224,7 +236,7 @@ pub(crate) fn json_error_payload(error: &anyhow::Error) -> Value {
     }
     let code = if error.downcast_ref::<maintenance::Busy>().is_some() {
         "node_busy"
-    } else if error.downcast_ref::<maintenance::Refused>().is_some() {
+    } else if error.is::<maintenance::Refused>() || error.is::<vibeface_client::Refused>() {
         "request_refused"
     } else {
         "operation_failed"

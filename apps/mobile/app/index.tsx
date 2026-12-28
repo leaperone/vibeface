@@ -99,14 +99,16 @@ export default function BotsHomeScreen() {
 
         {creating ? (
           <MobileBotForm
+            key={state.networkId ?? 'offline'}
             mode="create"
             nodes={state.nodes}
+            pendingRequest={state.createState.pendingRequest}
             busy={state.createState.busy}
             error={state.createState.error}
             uncertain={state.createState.uncertain}
             onSubmit={handleCreate}
             onCancel={() => setCreating(false)}
-            onRefresh={() => void store.refreshBots()}
+            onRefresh={() => void store.reconcileCreate()}
           />
         ) : null}
 

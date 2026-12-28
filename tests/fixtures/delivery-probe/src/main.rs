@@ -239,13 +239,29 @@ async fn check_service_after_idle_timeout(
     Ok(())
 }
 async fn private_rejected(endpoint: &Endpoint, target: &Target, alpn: &[u8]) -> Result<()> {
+    // The removed attachment protocol must fail negotiation itself. Timeouts, generic
+    // connection failures and a successful handshake do not demonstrate this boundary.
+    if alpn == b"vibeface/blob/1" {
+        let error = endpoint
+            .connect(target.addr()?, alpn)
+            .await
+            .err()
+            .context("the retired attachment protocol was negotiated")?;
+        let reason = error.to_string();
+        ensure!(
+            reason.contains("error 120: peer doesn't support any known protocol"),
+            "retired attachment ALPN did not return no_application_protocol"
+        );
+        return Ok(());
+    }
     let closed = match endpoint.connect(target.addr()?, alpn).await {
         Ok(connection) => connection.closed().await.to_string(),
         Err(error) => error.to_string(),
     };
     ensure!(
         closed.contains("not a member Node of this personal network"),
-        "private ALPN did not return the membership boundary rejection"
+        "{} failed the membership boundary check: {closed}",
+        String::from_utf8_lossy(alpn)
     );
     Ok(())
 }
@@ -320,9 +336,8 @@ fn mesh_checks() -> Result<Value> {
         "crates/protocol/src/amount.rs":hex::encode(Sha256::digest(include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../../crates/protocol/src/amount.rs")))),
         "crates/protocol/src/client_frame.rs":hex::encode(Sha256::digest(include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../../crates/protocol/src/client_frame.rs")))),
         "crates/protocol/src/delivery.rs":hex::encode(Sha256::digest(include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../../crates/protocol/src/delivery.rs")))),
-        "crates/protocol/src/history.rs":hex::encode(Sha256::digest(include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../../crates/protocol/src/history.rs")))),
-        "crates/protocol/src/message_search.rs":hex::encode(Sha256::digest(include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../../crates/protocol/src/message_search.rs")))),
-        "crates/protocol/src/workspace.rs":hex::encode(Sha256::digest(include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../../crates/protocol/src/workspace.rs"))))
+        "crates/protocol/src/bots.rs":hex::encode(Sha256::digest(include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../../crates/protocol/src/bots.rs")))),
+        "crates/protocol/src/tickets.rs":hex::encode(Sha256::digest(include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../../crates/protocol/src/tickets.rs")))),
         }}),
     )
 }
@@ -549,7 +564,7 @@ async fn main() -> Result<()> {
                         "outsider-order",
                         "outsider-grant-role",
                         "outsider-other-peer-grant",
-                        "private-rpc-sync-blob-all-three-nodes",
+                        "private-rpc-sync-and-retired-blob-all-three-nodes",
                     ]);
                 }
             }
@@ -943,7 +958,7 @@ async fn main() -> Result<()> {
                 );
             }
         }
-        cases.push(json!({"peer":target.peer,"positiveService":true,"singleRequestClosed":true,"stalledHandshakeReleased":true,"privateAlpnsRejected":3,"foreignObjectsRejected":target.public_node}));
+        cases.push(json!({"peer":target.peer,"positiveService":true,"singleRequestClosed":true,"stalledHandshakeReleased":true,"privateAlpnsRejected":2,"retiredBlobAlpnUnavailable":true,"foreignObjectsRejected":target.public_node}));
     }
     let mesh = mesh_checks()?;
     endpoint.close().await;

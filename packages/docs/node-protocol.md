@@ -18,7 +18,7 @@
 
 ## 本机配置
 
-`config.json` 由 `init` 生成。网页通过加密客户端通道修改 `manager`、`roots`、`providers` 和 `bins` 后，新操作立即读取；其他字段手动修改后重启生效。字段名固定，不接受未知字段。
+`init` 生成 `config.json`。通过认证通道修改项目根目录、执行开关、程序路径或环境变量后，后续调用读取新设置。用 `config --json set` 修改磁盘配置时，检查 `restart_required`。在线增删发现网络的引导节点用 `mesh bootstrap --json`。
 
 | 字段 | 含义 |
 |---|---|
@@ -33,7 +33,7 @@
 | `roots` | 本机 Agent 和工作可选择的绝对项目目录 |
 | `network` | iroh 传输、relay 和全网设置，见下表 |
 | `forwarding` | 浏览器转发：`any` 默认 `false`，只转发给本网络的 Node，`true` 时转发给任何设备（`--forward-any`）；`sessions` 是同时转发的会话数，默认 256（`--forward-sessions`）；`queue` 是排队数，默认 0（`--forward-queue`），两者之和不超过 256；`rate` 是每个会话双向合计每秒的字节数，省略时不限（`--forward-rate`）；`per_ip` 是同一浏览器地址（IPv6 按 /56 计）在 `listen` 上同时保持的 `/api/client` 连接数，含目标为本 Node 的会话，省略时不限（`--forward-per-ip`）；`trusted_proxies` 是自建反代的地址，只有来自它们的连接才按单个 `X-Real-IP` 认定浏览器地址（`--trusted-proxy`），浏览器直连的 Node（如官方公共节点）不设 |
-| `manager` | 本机管理配置。共享 Bot 使用各自的资料选择回复代理，执行时使用指定电脑的 `providers.execution`。 |
+| `manager` | 本机配置中可以保存该字段。当前 Node 不会据此启动常驻调度者。共享 Bot 使用各自的资料选择回复代理。 |
 | `providers.execution` | 已启用代理的列表，默认空。共享 Bot 和工单使用 `codex`、`claude` 或 `antigravity`。`providers.execution_models` 为各代理设置本机默认模型。 |
 | `providers.codex_app_server` | 本机 App Server 连接设置，见 [Codex App Server 配置](#codex-app-server-配置)。 |
 | `bins` | 本机各代理的可执行程序路径。后台服务建议使用绝对路径。 |
@@ -140,11 +140,11 @@ iroh 默认开启路由器端口映射；配置了 `network.bind` 时关闭，�
 | `diagnostics` | 可选 `since_ms`、`until_ms`，默认最近一天 | 脱敏诊断包，见 [排障](troubleshooting.md) |
 | `log` | `records`：1 到 20 条 `{level, event, message, conversation_id?, work_id?, fields?}`，可选 `source`：`web`（默认）或 `mobile` | 浏览器和手机写日志。`source` 由客户端自报，`fields.device_id` 由 Node 填为认证这条通道的设备。每条 JSON 不超过 8 KiB，每台设备每分钟 120 条。`fields.client_seq`（非负整数）和 `fields.client_ts_ms`（整数）可选，Node 跳过编号不大于该设备已写入最大编号的记录。回 `{accepted}`；有记录被跳过时回 `{accepted, skipped, max_seq}`：`skipped` 是跳过的条数，按编号递增发送时就是这一批最前面的 `skipped` 条，`max_seq` 是写完这一批后该设备已写入的最大编号。整批拒绝时错误码为 `log_rejected`（记录或参数无效，重发也不会收下）或 `log_rate_limited`（超出额度，一分钟后再发）；其他错误码或没有错误码的失败与这一批无关，可以重发 |
 | `logs` | 可选 `since_ms`、`until_ms`、`level`、`sources`、`conversation_id`、`work_id`、`text`、`limit` | 读本机日志，返回 `records`，最多 20000 条 |
-| `node_settings` | `{}` | 读取本机 `settings {roots, manager}`、`defaults`、`readiness {manager}`和 `providers`。`providers` 只列 `supports` 非空的产品，每项为 `{provider, roles, supports, installed, state, observed, issues, bin, app_server, execution_model, execution_readiness, env, probe, readiness, setup, endpoint}`，`bin` 是它实际运行的程序，`installed` 说明这台电脑上找得到这个程序（同启动时的查找）：`roles` 是它现在的用途（运行 Bot 为 `agent`，执行派发的工作为 `execution`），`state` 为 `ready`、`unverified`、`needs_setup`、`starting` 或 `off`（没有用途）。`observed` 分别记录 installed、launchable、authenticated、model_known、ready，每项包含 confirmed/rejected/unknown 状态和固定 evidence 代码；未观察登录或模型不等于不可运行，也不等于 ready。`env` 只说明变量是否已设置。`endpoint` 对 opencode 和 pi 有值：未设置自定义模型服务时为 `null`，否则为 `{protocol, base_url, models, has_api_key}`，不返回 Token。`display_paths` 把响应里位于主目录下的每个绝对路径映射为 `~/…` 写法，只用于显示；`configure_provider` 和 `configure_node` 收到的路径以 `~` 开头时按主目录展开 |
-| `configure_node` | `manager`、`roots` | 保存可用文件夹和当前 Bot 的模型和工作目录，路径开头的 `~` 按本机主目录展开；不能开关 Bot 或更换它的服务 |
-| `configure_provider` | `provider`，可选 `bot`、`execution`、`execution_model`、`bin`、`app_server`、`env`、`connect_local`、`opencode_endpoint`、`pi_endpoint` | 唯一选择用途的方法。`bot: true` 让这个服务运行 Bot，保留已有的 Bot 设置，没有时用 `defaults`；Cursor 模型为空时取 `auto`，换到 Codex 时 `auto` 改为默认。`bot: false` 只在 Bot 运行于这个服务时关闭它。任务只经目标设备的 Bot 到达，所以这台设备没有 Bot 时，`execution: true` 且未给 `bot` 会让这个服务同时运行 Bot。`bot` 和 `execution` 只用于 `supports` 含对应用途的产品，`app_server` 只用于 Codex；`bin` 为空时恢复默认程序。`execution_model` 只写执行角色的设备默认模型，空字符串清除覆盖并回落 Provider 默认；`env` 中字符串设置变量，`null` 删除，值只写入本机私有文件。`opencode_endpoint` 只用于 opencode：`{protocol, base_url, models, api_key?}` 设置自定义模型服务，`api_key` 省略时保留已存 Token、`null` 删除、字符串写入私有变量 `OPENCODE_ENDPOINT_API_KEY`；整个字段为 `null` 时删除服务和 Token；`base_url` 须为不带账号密码的 http(s) URL，`base_url` 和模型名不能含 `{`、`}`，Token 不能含引号、反斜杠、`{`、`}` 或空白，未设 Token 时以固定值 `no-token` 认证；变更在下一轮重启 Node 自己的 `opencode serve`。`pi_endpoint` 只用于 pi，字段相同，模型写入 Node-owned `models.json` 并以 `vibeface/<模型名>` 使用，Token 只写入 `PI_ENDPOINT_API_KEY`。`bin` 和 `app_server.socket` 开头的 `~` 按本机主目录展开；`CODEX_HOME` 由 Node 固定为 Node-owned 根。`connect_local:true` 只对 Codex、Claude Code、Cursor 补齐本机程序、私有配置和所需环境变量，不改变用途，返回完整 `node_settings` 形状；尚未启用的服务也可准备。开启用途时自动走同一补缺。Cursor 只使用官方 CLI 订阅登录，拒绝 CURSOR_API_KEY、CURSOR_AUTH_TOKEN 与 AGENT_CLI_CREDENTIAL_STORE 设置；自动接入会把不支持的 SDK Bridge 选择改为发现的官方 CLI，保留有效自定义 CLI。本次显式编辑的变量名含 `null` 不补回。已有私有值优先，其次 Node 环境，再按需查询受限交互登录 shell；来源异常返回固定安全错误。system 模式跳过私有接入，不发现个人会话或 socket。 |
-| `provider_models` | `provider` | 读取共享模型目录 `ModelCatalog`，Bot 和执行任务复用。`available` 带模型和覆盖范围，`unavailable` 带原因；两种状态都保留默认和手填。Codex 经 App Server `model/list`，pi 经无会话 RPC 列出 |
-| `provider_probe` | `provider` | 主动刷新该 Provider 的无 prompt 检查，返回完整 `ProviderStatus`；不调用模型或执行登录 |
+| `node_settings` | `{}` | 返回 `settings.roots`、可选目录 `suggested_roots` 和 `providers`。每个代理显示可执行程序、执行开关、默认模型、探测结果及已配置的环境变量名，不返回变量值。 |
+| `configure_node` | `roots` | 设置本机允许使用的项目根目录。Bot 的职责、记忆和工作目录通过 `bot_update` 修改。 |
+| `configure_provider` | `provider`，可选 `execution`、`execution_model`、`bin`、`env`、`connect_local` | 保存该设备的执行代理设置。只有管理者能修改。环境变量值只写入本机。 |
+| `provider_models` | `provider` | 读取最近一次探测的模型目录 `ModelCatalog`。目录不可用不代表调用过模型。 |
+| `provider_probe` | `provider` | 刷新本机该代理的检查，返回可用性、探测结果和执行设置，不提交模型提示词。 |
 | `local_access` | 可选 `enabled` | 查询或开关本机自动访问 |
 | `invite` | `record` | 管理设备登记签名邀请，返回 `join_id` 和本 Node 的节点链接 `entry` |
 | `share_link` | 无 | 返回 `{link}`，本 Node 当前的节点链接 `vibeface://node/<设备编号>?addr=…&relay=…` |
@@ -160,7 +160,7 @@ iroh 默认开启路由器端口映射；配置了 `network.bind` 时关闭，�
 | `recovery_state` | `expires_at_ms`、`signature`、`checkpoints`、`events` | 恢复密钥以绑定本通道设备的两分钟签名读取当前目录 `state` 和本机各作者主分支的头 `heads`；先合并恢复文件带来的 `checkpoints` 和 `events`；新 checkpoint 据此为没有保留的 Node 写 `retired`，并从 `state` 取签名 epoch 的管理事件 heads 写入 `heads` |
 | `recover` | `genesis`、`checkpoints`、`events`、`capability` | `checkpoints` 是完整链，最后一个是新 checkpoint，`events` 是恢复文件里的管理事件。空 Node 凭 `capability` 安装整条链和全部事件；已建网 Node 只取指向所带 checkpoint 的 `veto`，`approve` 和其余事件丢弃，最后一个 checkpoint 本机已有时什么也不改，否则合并后安装它。新的换目录 checkpoint 的 `issued_at_ms` 须在 Node 时间 10 分钟内（太早回 `this recovery was signed too long ago; start it again`，太晚回时钟偏差）；本机没有的旧 checkpoint 已作废的直接放过，仍会生效的同样检查 |
 
-`ProviderStatus.setup` 为 `{directory, command}` 或 `null`，只含非敏感私有目录和可复制登录命令。Codex spawn、Claude Code 和 OpenCode 提供入口，Web 和 Mobile 保留复制与检查可用性。Codex system 的 `setup` 为 `null`。pi 只隔离会话目录并保留本机认证，`setup=null`。
+每个代理的状态包含 `provider`、`label`、`execution`、`execution_model`、`bin`、`env_keys`、`readiness` 和 `probe`。本机认证由对应代理管理，调用方不能假设返回登录命令。
 
 未加入的设备只能调用 `info`、`authenticate`、`join_check`、`join`、`join_status`、`join_withdraw`、`recovery_state`、`recover`，以及本机加入流程使用的 `node_join_check`、`node_join`、`node_join_cancel` 和 `rejoin`。其他方法要求已验证的成员或本机会话。`recovery_state` 和 `recover` 是根恢复的专用准入：前者要求当前恢复密钥对 `{device_id, expires_at_ms, network_id}` 的签名，`device_id` 为本通道设备，有效期最长两分钟；后者在安装前验证新 `RootCheckpoint` 由当前恢复密钥签名且 epoch 加一，验证前没有副作用。签名来自已被替换的恢复密钥时两者都回 `this recovery key was replaced by a newer recovery`，有找回在等时回 `another recovery is waiting to take effect`，来自被否决的找回时回 `one of your devices stopped this recovery`。所有管理浏览器都丢失时，新浏览器凭恢复文件经这两个方法找回，48 小时后得到管理权限，等待期内它只是未加入的设备。`authenticate`、`directory` 和 `recovery_state` 的回复带 `now_ms`，回复里的视图按这个时间算出，浏览器和原生客户端用它复算核对（WASM 与 FFI 的 `verify_membership` 都接受 `now`），签否决或确认时也用 Node 时间。到点或迟到的否决改变生效目录时，Node 重新安装一次签名状态，重算投影并作废邀请；定时任务每次最多睡 15 分钟，醒来按墙钟重算。每个请求都重新查成员目录；目录变化时，已订阅或正在观察进度的会话重新核对，设备被移除后会话关闭。`confirm_writable`、`diagnostics`、`logs`、`node_settings`、`provider_models`、`provider_probe`、`configure_node`、`configure_provider`、`test_codex_app_server`、`triage_settings`、`configure_triage`、`test_webhook`、`create_decision_token`、`revoke_decision_token`、`relay_settings`、`configure_relay` 和 `share_link` 另要求管理设备或本机会话（`test_codex_app_server` 到 `revoke_decision_token` 的参数见 [Agent 直连 App Server](design/agent-direct-app-server.md)）。本机维护接口上的所有者在 Node 尚未加入个人网络时也能调用不属于某个网络的方法，例如 relay 设置和 `share_link`，公共节点和 bootstrap 节点因此不必建网；`confirm_writable`、`diagnostics` 这类方法仍回 `personal network is not installed`，`invite`、`approve`、`approve_recovery` 和 `veto` 要求管理设备，`revoke` 要求管理设备或撤销自己的客户端成员。
 
@@ -206,9 +206,9 @@ Bot 资料的 `revision` 用于更新前核对。客户端比较新旧版本时�
 
 ### iroh Endpoint
 
-每台 Node 运行一个 iroh 1.3 `Endpoint`，`SecretKey` 就是设备密钥。Endpoint 用 Minimal 预设、`MemoryLookup` 和 `RelayMode::Custom`：relay 来自 `network.relays`、本 Node 自己的 relay、成员签名地址记录里成员运行的 relay，以及从全网表选出的开放 relay，不使用 n0 公共 relay。同一个 relay URL 出现多次时合并为一条配置，带凭证的配置不会被无凭证的副本覆盖，地址簿和全网表里学到的裸 URL 也不会替换已配置的同一 relay 及其令牌。不向 n0 DNS 或 pkarr 发布地址；ticket 带入口 Node 的节点链接（设备编号、最多 4 个直连地址和 home relay）。成员地址来自个人网络内部交换的签名地址记录，其他设备的地址来自全网表，和已有 relay 路径合并后由 iroh 自动选择连接路径。连接优先直连，失败时经 relay 转发 QUIC 密文。
+Node 使用设备密钥运行 iroh Endpoint。中继地址来自显式配置、本机提供的服务和成员签名地址。相同地址合并时保留凭据。配置发现网络后可查询设备记录。地址可达与个人网络授权分别检查。
 
-成员 Node 另在局域网用 mDNS 广播 `_vibeface._udp.local.`。实例名和 TXT 记录 `t` 都是标签 `hex(HMAC-SHA256(network_id, "vibeface:lan:v1\0" ‖ device_id ‖ hour)[..16])`，`hour` 是 Unix 毫秒除以 3600000 的 u64 大端字节；主机名为 `<标签>.local.`，SRV 端口是 iroh 实际监听的 UDP 端口，A 和 AAAA 是本机非回环网卡地址，网卡变化时自动更新；iroh 在该端口没有监听的地址族不广播。每到整点，同步循环在几秒内改用新标签重新登记，旧实例发出 mDNS 告别。收到的广播在拨号时才比对，用前一、当前和后一小时的标签匹配要拨的成员 Node，过了时间窗的标签自然失效。比对上的地址在 `connect` 中与地址簿和全网表提示合并；新出现或变化的广播只要属于当前成员 Node（不含自己），就立即唤醒与它的同步，同一 Node 每 10 秒最多唤醒一次；是否属于成员在收到时判定并记下，网络或成员变化时重新判定。只收私网 IPv4 和 ULA IPv6 地址，IPv4 在前，每条最多 4 个；拨号只用比对上的最新一条广播。最多保留 64 条广播，满时先删不属于成员 Node 的，再删最早收到的；收到告别或 SRV 记录过期后删除。Node 关闭网络时撤回自己的广播，最多等 1 秒让告别发出。`bind` 为具体地址的 Node 不启用 mDNS，尚未加入或已被移出网络的 Node（包括公共节点）不广播；mDNS 失败只记录日志，不影响 Node 运行。知道 `network_id` 和 `device_id` 的任何人（包括前成员和持有过邀请或恢复材料的人）都能算出并关联标签；标签只提示拨号地址，不是授权，小时轮换也不是撤销手段，成员资格仍由 QUIC TLS 证明的设备身份另行检查。
+当前运行时没有启动独立的 mDNS 广播或自动采用全网开放中继的循环。无网页环境可用 `mesh share --json` 分享节点地址。
 
 `Router` 按 ALPN 分发连接。私人 Node 请求每次占一条 QUIC 双向流，帧为 4 字节大端长度前缀加 JSON，单帧最多 16 MiB。`service` 的独立 Noise 帧和容量见[服务传输](#服务传输)。
 
@@ -217,14 +217,13 @@ Bot 资料的 `revision` 用于更新前核对。客户端比较新旧版本时�
 | `vibeface/mesh-gossip/<network>/1` | 全网 iroh-gossip 主题 | 任意设备；不授予业务权限 |
 | `vibeface/mesh/<network>/1` | 全网记录交换和按设备编号查询 | 任意设备；不授予业务权限 |
 | `vibeface/sync/1` | `hello`、`membership`、`pull`、`forks`、`have` | 未撤销的成员 Node |
-| `vibeface/blob/1` | 按哈希和偏移读取附件 | 未撤销的成员 Node |
-| `vibeface/rpc/1` | 投递、派发、中断、App Server 操作转发、进度读取、地址簿交换、加入请求汇总 | 未撤销的成员 Node |
+| `vibeface/rpc/1` | 工单派发、取消与日志、提案确认、设置、地址簿交换和入网审批 | 未撤销的成员 Node |
 | `vibeface/client/1` | 网关转发的浏览器 Noise 会话，或手机 App 在局域网用临时密钥直接拨入的会话；每条流一个会话，帧为 `tag ‖ u32 BE 长度 ‖ 内容` | 任意设备，会话本身由 Noise 认证 |
 | `vibeface/join/1` | 只开放 `join_check`、`join`、`join_status` 和 `join_withdraw` | 任意设备 |
-| `vibeface/decision/1` | 经另一台设备送达会话的决定，目标核对决定令牌 | 任意设备，由决定令牌授权 |
+| `vibeface/mcp/1` | 转发 HTTP MCP 请求 | 由目的节点校验授权 |
 | `vibeface/service/1` | 可选的公益和付费文件对象交付 | 已认证 PeerID，另验服务开关、条款、证明及对象授权，不要求成为私人成员 |
 
-`sync`、`blob` 和 `rpc` 的每个请求带 `network_id`，与本机不一致时关闭连接。这些私人通道接受连接时按 `remote_id()` 核对成员资格，非成员 Node 被拒绝；成员目录变化时已接受的连接重新核对，对端不再是成员就关闭。撤销还会关闭到被撤销 Node 的出站连接并删除它的地址。公共节点不在任何个人网络里，私人 `sync`、`blob` 和 `rpc` 一律拒绝；显式启用文件交付时，只在独立 `vibeface/service/1` 上按服务规则接收。
+`sync` 和 `rpc` 请求必须属于当前个人网络。接收节点核对远端设备身份，拒绝无权访问的节点。已移除节点的受限同步见下文。文件交付通过独立的 `vibeface/service/1` 处理。当前路由不接受旧附件或独立决定协议。
 
 历史上确为 Node 的被移除设备只可在 `sync` 上交换 `hello` 和 `membership`，每个 Node 跨连接只处理 1 个请求，本机共 4 个，每个请求含读取、处理和响应最多 10 秒，请求与撤销证明各限 256 KiB。它推来的签名治理事件仍可带来迟到否决；checkpoint 不从该通道安装，因此持恢复文件也不能推入倒签的找回或 rotation。每次先合入治理事件再检查当前成员资格，只有真正恢复为成员 Node 后才返回完整历史。仍被移除时只回复可独立验签的本次撤销证明，包含并发权限屏障所需的证据，不披露后续无关成员或名称。证明以最多 64 个 checkpoint、合计 1024 条治理事件为计算边界；超过边界、证明必须带上对方未以本次完整签名状态证明已知的后续授予或更名，或无法证明撤销时，明确拒绝而不回传全量。Hello 失败后，本机仍认定为成员的已认证对端可再接收一次纯 `membership` 交换，让合法迟到否决仍能收敛；本轮不算历史同步成功，下一连接重新同步。
 
@@ -234,13 +233,13 @@ Bot 资料的 `revision` 用于更新前核对。客户端比较新旧版本时�
 
 ### 网络变化
 
-Node 在三种情况下认定网络变了：默认路由或带网关的物理网卡变化，home relay 换了或丢了，以及睡眠唤醒（每 5 秒比较一次墙钟和单调时钟，墙钟多走超过 10 秒）。默认路由看默认路由所在网卡；另外跟踪每块带网关的物理网卡，排除回环、点对点网卡、类型为隧道、PPP、SLIP、专有虚拟、网桥或点对点无线的网卡、描述含 `TAP-Windows`、`Wintun`、`WireGuard`、`OpenVPN`、`Tailscale`、`ZeroTier` 或 `VPN` 的网卡（Windows 的网卡名是 GUID），以及名称以 `lo`、`docker`、`br-`、`bridge`、`virbr`、`veth`、`vmnet`、`vboxnet`、`utun`、`tun`、`tap`、`wg`、`tailscale`、`zt`、`ipsec`、`ppp`、`gif`、`stf`、`awdl`、`llw`、`anpi` 开头的虚拟和隧道网卡，所以全隧道 VPN 把默认路由固定在隧道上时，底下的 Wi-Fi 或有线网切换也算变化，容器和虚拟机网桥增删不算。每块网卡比较网卡名、网关地址集合（不计 IPv6 链路本地路由器，但只有链路本地路由器的网卡仍算带网关；多路由器顺序和路由通告变化不算变化）和地址集合；网关 MAC 只在前后两次都已解析时参与比较，网关地址不变而这次 MAC 未解析时沿用上次已知的 MAC（只在 iroh 报告地址更新时重新比较），所以 MAC 晚于地址解析不算变化，在两个分配同一地址、网关地址也相同的网络间切换在新 MAC 解析出来时算变化。网卡地址不含回环和链路本地地址，IPv6 按 /64 前缀比较，所以临时地址轮换不算变化；STUN/QAD 反射地址和端口映射地址随 NAT 变动，不参与判断。地址变化写一条 `net.addresses` 日志。同一次变化后 1 秒内的地址和 relay 更新合并处理，地址和 relay 引起的变化距上一轮处理（含唤醒）至少 5 秒，期间的变化顺延到满 5 秒时处理，不丢弃；唤醒不受此限，还在等待的变化并入这次唤醒。处理时依次：通知 iroh `network_change` 重新探测路径；关闭本 Node 拨出的 SYNC 和 RPC 缓存连接，CLIENT 和 BLOB 连接交给 QUIC 迁移到新路径；结束所有对端的退避并立即同步，仍在失败的对端保持失败状态，直到同步成功；全网层立即重新入网、立即公告一次（见[全网](#全网)）；重选开放 relay，但距上次重选不足 60 秒时等到满 60 秒。请求在超时内没有回答时只关闭那一条连接，同一对端的其他连接不受影响。
+网络变化后，客户端应重新核对原设备是否可达，确认同一网络、目标和请求编号后再继续。设备发现记录有有效期，不能代替成员身份和实时连接状态。
 
 一个请求没有得到对端的任何回答（超时或流中断）而连接仍未关闭时，只关闭这条连接，下一个请求重新拨号；转发到同一对端的客户端会话可能正在迁移到新路径，不一并关闭。对端回了错误的请求不关连接。写请求超时仍按结果未知处理，先对账，不当作失败重发。
 
-直连换 IP 也计入 `path_changes`。`vibeface status` 和诊断包的 `network` 给出 `home_relays`（每个 `{url, connected}`）和 `last_change {at_ms, source}`，`source` 为 `addresses`、`home_relay` 或 `wake`；每个对端另有 `redials`（第一次之后再拨的同步连接数）和 `last_error`（同步仍失败时最近一次的原因）。
+使用 `vibeface status --json` 查看本机状态、发现网络和已知成员连接。状态为 `running` 只说明本机进程可用。
 
-iroh 1.3 不能在运行中补绑定 socket：未配置 `bind` 时 IPv6 通配地址在启动时绑定失败，之后这次运行就只有 IPv4，mDNS 也不广播 IPv6，重启 Node 才会再试。`bind` 是具体 IP 时，该 IP 从本机消失后 Node 收不到 QUIC 流量，同样要在 IP 回来或改配置后重启。
+显式设置 `network.bind` 时，Node 只绑定指定地址。地址不可用时应修正配置并重启。
 
 ### 地址簿
 
@@ -258,7 +257,7 @@ iroh 1.3 不能在运行中补绑定 socket：未配置 `bind` 时 IPv6 通配�
 
 ### 全网
 
-`network.mesh` 开启时，Node 加入 iroh-gossip 主题 `SHA-256("vibeface:mesh:v1:" ‖ network)`，向全网宣告一条以设备密钥签名（域 `mesh-v1`）的记录 `{network, device_id, seq, ttl_s, addrs, relay_url, reachable, roles}`，并持有、转发、持久化所有 Node 的记录。Endpoint 绑定后在后台入网，本机 API、维护接口和局域网发现不等待它。记录格式、交换、入网顺序和 relay 选择见[全网层](design/mesh.md)。
+`network.mesh` 开启时，Node 加入 iroh-gossip 主题 `SHA-256("vibeface:mesh:v1:" ‖ network)`，向全网宣告一条以设备密钥签名（域 `mesh-v1`）的记录 `{network, device_id, seq, ttl_s, addrs, relay_url, reachable, roles}`，并持有、转发、持久化所有 Node 的记录。Endpoint 绑定后在后台入网，本机 API 和维护接口不等待发现其他设备。记录格式、交换、入网顺序和 relay 选择见[全网层](design/mesh.md)。
 
 接收端验签，核对网络名、有效期和大小后才入表；同一设备只留一条，新记录的 `seq` 必须不小于已持有记录的 `seq` 加 30 秒。表最多 65536 条，保存在数据目录的 `mesh.sqlite3`，保留 30 天内见过的记录，删除后从 bootstrap 节点重新入网。
 
@@ -266,13 +265,13 @@ iroh 1.3 不能在运行中补绑定 socket：未配置 `bind` 时 IPv6 通配�
 
 角色只说明一台设备愿意提供什么：`relay {url, access, rate, max_clients, offer?}`、`gateway {url}`、`service {service, offer?}`。采用方先验证：relay 用 `/generate_204` 和真实握手，网关请求 `<url>/api/info` 并核对设备编号；私网和回环地址只在 `network.mesh.allow_private` 时采用。运行 relay 的 Node 经 `configure_relay`（网页**公共转发**、`vibeface relay volunteer on|off`）开放 relay，请邻居从外部探测通过后才宣告 `relay` 角色。
 
-网络变化时不等入网退避和 30 秒的公告间隔：立即向表里记得的 Node 和 bootstrap 节点重新入网，并立即公告一次。立即公告的记录日期按 30 秒间隔往后推，已持有的本机记录日期还在未来时这次不立即公告，以免记录日期越推越远。
+更新引导节点会同时写入本机配置和运行中的发现网络。可通过 `mesh status --json` 核对 `bootstrap`、`neighbors` 和 `home_relays`。候选地址不能证明已获中继接入权限。
 
 `vibeface join` 和本机网页的 `node_join` 先用票据里的直连地址和 home relay，同时在全网表里查发出邀请的 Node，表里没有时问邻居，再加上配置的 relay；入口的 home relay 不开放时带邀请令牌，全网表里查不到入口时，没有配置令牌的 relay 也带邀请令牌。`vibeface status` 的 `Mesh` 和 `vibeface mesh status` 显示全网是否开启、网络名、记录数和邻居数。入网失败按退避重试，不影响个人网络内的功能。
 
 ## 可选文件交付
 
-VDP-1 服务默认关闭，与私人 DAG、附件同步和 Agent 工作分开。公益没有钱包和链调用。付费只接受字面回环 HTTP RPC 的 `chain_id=31337`，部署和 proof profile 必须与程序固定值一致。它不接入主网或真实稳定币。配置字段、资金状态和结算规则见[文件交付实验参考](paid-delivery.md)。
+VDP-1 服务默认关闭，与个人网络的聊天、工单和 Agent 工作分开。公益没有钱包和链调用。付费只接受字面回环 HTTP RPC 的 `chain_id=31337`，部署和 proof profile 必须与程序固定值一致。它不接入主网或真实稳定币。配置字段、资金状态和结算规则见[文件交付实验参考](paid-delivery.md)。
 
 ### 客户端授权
 

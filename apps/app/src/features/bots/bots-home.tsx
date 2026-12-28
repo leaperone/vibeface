@@ -442,6 +442,7 @@ export function BotsHome() {
               nodes={state.nodes}
               nodesLoading={state.nodesLoading}
               nodesError={state.nodesError}
+              pendingRequest={state.createState.pendingRequest}
               busy={state.createState.busy}
               error={state.createState.error}
               uncertain={state.createState.uncertain}
@@ -560,6 +561,7 @@ export function BotsHome() {
                   nodes={state.nodes}
                   nodesLoading={state.nodesLoading}
                   nodesError={state.nodesError}
+                  pendingRequest={updateState?.pendingRequest}
                   busy={Boolean(updateState?.busy)}
                   error={updateState?.error ?? null}
                   uncertain={Boolean(updateState?.uncertain)}

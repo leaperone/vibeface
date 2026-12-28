@@ -259,7 +259,6 @@ impl Delivery {
         }
         Ok(())
     }
-    #[allow(dead_code)]
     pub(crate) fn attach(&self, runtime: Weak<Runtime>) -> Result<()> {
         ensure!(
             self.runtime.set(runtime).is_ok(),
@@ -454,7 +453,6 @@ impl Delivery {
         }
         Ok(())
     }
-    #[allow(dead_code)]
     pub(crate) async fn shutdown(&self) {
         let publisher = self
             .publication_executor
@@ -633,6 +631,11 @@ impl Delivery {
             .send_modify(|generation| *generation = generation.wrapping_add(1));
         self.wakeup.notify_one();
         self.start_executor();
+        if let Some(node) = self.runtime.get().and_then(Weak::upgrade)
+            && let Some(mesh) = node.net().ok().and_then(|net| net.mesh())
+        {
+            mesh.set_roles(node.mesh_roles());
+        }
         Ok(())
     }
     pub fn status(&self) -> Result<Value> {

@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import type { BotProfile, BotThread } from './bots.ts'
-import { createBotsStore, type BotsTransport } from './bots-store.ts'
+import { createBotsStore, proposalDraftForReview, type BotsTransport } from './bots-store.ts'
 import type { ChangedEvent } from './lib/progress.ts'
 import type { TicketSummary } from './tickets.ts'
 
@@ -328,6 +328,13 @@ test('uncertain proposal decision holds exact draft & call_ref, blocks switching
   assert.equal(store.getState().proposalDecisions[key]?.uncertain, true)
   assert.equal(store.getState().proposalDecisions[key]?.reconciled, false)
   assert.equal(store.getState().proposalDecisions[key]?.callRef, 'prop-ref-1')
+
+  // Remounting the card reconstructs a server draft, but the user must see the actual held request.
+  const stale = { ...originalDraft, target_node: 'another-computer', cwd: '/other', prompt: 'different' }
+  const held = proposalDraftForReview(stale, store.getState().proposalDecisions[key])
+  assert.equal(held.target_node, originalDraft.target_node)
+  assert.equal(held.cwd, originalDraft.cwd)
+  assert.equal(held.prompt, originalDraft.prompt)
 
   // Dismissing error or switching to dismiss must not drop call_ref or fire RPC.
   store.clearProposalError('bot-1', 'p1')
@@ -1177,6 +1184,14 @@ test('disconnect -> null -> new generation preserves all pending writes, reconci
   const pDecide = store.decideProposal('bot-1', 'p1', 'dispatch', draft)
   const pSend = store.sendMessage('bot-1')
 
+  // Closing/reopening a form while the server is still processing must preserve its owner.
+  store.resetCreateError()
+  store.resetUpdateError('bot-1')
+  store.clearProposalError('bot-1', 'p1')
+  assert.equal(store.getState().createState.pendingRequest?.name, '已落地助手')
+  assert.equal(store.getState().updateStateByBot['bot-1'].pendingRequest?.name, '本地修改')
+  assert.equal(store.getState().proposalDecisions['bot-1:p1'].busy, true)
+
   // Disconnect to null (twice) while all 4 writes are in-flight.
   gen1.invalidate()
   store.setTransport(null)
@@ -1826,6 +1841,47 @@ test('a 32-turn write receipt cannot append old turns behind a smaller 30-turn r
     const state = store.getState().threads[bot.bot_id]
     assert.deepEqual(state.thread?.messages.map((m) => m.message_id), messages.slice(2).map((m) => m.message_id))
     assert.equal(state.replicaLagging, false)
+  } finally {
+    store.dispose()
+  }
+})
+
+test('a late reply and its proposal arrive on an older user turn with no prior proposal', async () => {
+  const store = createBotsStore({ pageSize: 2, pollIntervalMs: 5000 })
+  const bot = makeBot('bot-late')
+  let resolved = false
+  const fake = createFakeTransport('net-late', async (method, params) => {
+    if (method === 'nodes') return { nodes: [] }
+    if (method === 'bot_list') return { bots: [bot] }
+    assert.equal(method, 'bot_get')
+    const page = params.before ? [1, 2] : [3, 4]
+    const messages: BotThread['messages'] = []
+    for (const i of page) {
+      messages.push({ message_id: 'u' + i, role: 'user', content: 'question', created_at_ms: 10 * i, proposals: [] })
+      if (i > 1 || resolved) {
+        messages.push({
+          message_id: 'reply-u' + i, role: 'assistant', content: 'answer', created_at_ms: 10 * i + 1,
+          proposals: i === 1 ? [{
+            proposal_id: 'delayed', state: 'pending',
+            draft: { title: 'Build', prompt: 'compile', cwd: '/repo', target_node: 'node-1', agent: 'codex' },
+          }] : [],
+        })
+      }
+    }
+    return { bot, messages, next_before: params.before ? null : 'u3', pending: resolved ? null : 'u1' }
+  })
+  store.setTransport(fake.transport)
+  try {
+    await flush()
+    await store.loadOlderMessages(bot.bot_id)
+    assert.equal(store.getState().threads[bot.bot_id].thread?.messages.length, 7)
+    resolved = true
+    await store.refreshThread(bot.bot_id)
+    const thread = store.getState().threads[bot.bot_id].thread
+    assert.equal(thread?.pending, null)
+    assert.equal(thread?.messages[1].message_id, 'reply-u1')
+    assert.equal(thread?.messages[1].proposals[0].proposal_id, 'delayed')
+    assert.equal(thread?.messages.length, 8)
   } finally {
     store.dispose()
   }

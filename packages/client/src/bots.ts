@@ -745,6 +745,7 @@ export function botErrorMessage(error: unknown, action = '这次操作'): string
 /** Detect whether an RPC failure leaves the server write outcome uncertain (network/timeout/disconnect). */
 export function isUncertainWriteError(error: unknown): boolean {
   if (isRecord(error) && error.code === 'outcome_unknown') return true
+  if (isRecord(error) && error.responded === true) return false
   const raw = error instanceof Error ? error.message : String(error ?? '')
   if (/invalid|required|must be|missing|not pending|revision|conflict|revoked|not found|rejected|denied/i.test(raw)) {
     return false

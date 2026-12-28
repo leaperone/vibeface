@@ -1209,10 +1209,11 @@ impl GatewayClient {
                 .map_err(|e| Unanswered::error(format!("peer disconnected after send: {e}")))?;
             let reply: Value = serde_json::from_slice(&response_bytes)
                 .context("invalid peer JSON response over gateway")?;
-            if let Some(error) = reply["error"].as_str() {
-                bail!("{error}");
-            }
-            Ok(reply["result"].clone())
+            net::check_peer_reply(&reply)?;
+            reply
+                .get("result")
+                .cloned()
+                .context("gateway peer result missing")
         })
         .await;
 
@@ -1659,7 +1660,7 @@ async fn serve_inbound_peer(
             .await
         {
             Ok(result) => json!({ "result": result }),
-            Err(error) => json!({ "error": format!("{error:#}") }),
+            Err(error) => net::peer_failure(error),
         };
         let resp_bytes = serde_json::to_vec(&envelope)?;
         for rec in channel

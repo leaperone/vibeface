@@ -52,6 +52,34 @@ $VF = ($receipt | ConvertFrom-Json).cli
 
 重复初始化会保留已有身份。检查 `disposition` 和实际配置。初始化完成并不代表已经加入个人网络。
 
+### 可选的设备发现和中继
+
+设备发现只交换地址和可用服务。发现链接可能包含内网地址，只交给需要连接的设备。个人网络仍需单独邀请、核对短码和批准。能直连时可以保留上面的 `--no-mesh`，跳过本节。
+
+若要自行指定发现网络，在两台新设备上初始化时用相同的 `--mesh-network "$NAME"` 代替 `--no-mesh`。自定义名称不会使用默认公共引导节点。若只在受信任的内网中交换私有地址，可在两端启动前执行以下命令。检查回执中的 `restart_required`，为真时需重启 Node 使改动生效。
+
+```bash
+"$VF" config --json --data-dir "$DATA" set network.mesh.allow_private true
+```
+
+启动后在 A 取节点链接，将 `link` 传给 B。此链接用于发现，不能代替第 4 步的邀请。
+
+```bash
+"$VF" mesh --data-dir "$DATA" share --json | jq -er '.link'
+```
+
+在 B 把收到的链接存为 `NODE_LINK`。添加引导节点后，检查 `status` 和 `records` 中的网络、相邻设备和在线状态。中继是否连通要看 `status` 返回的 `home_relays[].connected`，分享链接只提供候选地址。移除引导节点时用 A 的 `device_id`，该操作不会撤销个人网络成员。
+
+```bash
+"$VF" mesh --data-dir "$DATA" bootstrap --json add "$NODE_LINK"
+"$VF" mesh --data-dir "$DATA" status --json
+"$VF" mesh --data-dir "$DATA" records --json
+# 不再用 A 引导发现时执行
+"$VF" mesh --data-dir "$DATA" bootstrap --json remove "$A_DEVICE_ID"
+```
+
+需要自建私有中继时，在提供中继的 Node 初始化时指定 `--relay-listen "$LISTEN"` 和可达的 `--relay-url "$URL"`。如需允许其他设备凭令牌连接，再指定 `--relay-operator-token "$TOKEN_FILE"`。使用方初始化时用 `--relay "$URL" --relay-token "$URL=$TOKEN_FILE"`。令牌文件只含一行 64 位十六进制字符，必须私密传递。网页转发权限和中继准入分别管理。接通中继不会获得个人网络或派单权限。
+
 ## 3. 在 A 创建个人网络
 
 为管理客户端指定独立的 `CLIENT` 目录。由密钥管理器事先提供两个仅当前用户可读的普通文件，`CLIENT_PASS` 用于解锁客户端，`RECOVERY_PASS` 用于保护恢复文件。每个文件包含一行 UTF-8 口令，使用不同的高强度随机值。Unix 文件权限可设为 `0600`。也可用 `--passphrase-fd` 和 `--recovery-password-fd` 传入独立的受保护通道。
@@ -127,4 +155,5 @@ visitor=("$VF" client --json --client-dir "$CLIENT" --passphrase-file "$CLIENT_P
 - `--json` 成功时从标准输出读取 JSON。非零退出时读取标准错误中的 `error.code`、`error.message` 和可选的 `error.action`，无需解析终端提示。
 - 缺少口令、文件权限过宽、输出文件已存在或短码不匹配时先修正输入。不要删除已有身份、恢复文件或覆盖安装来消除错误。
 - 等待批准时用有截止条件的轮询。需要退出时，Node 使用 `client node-join-cancel`，客户端使用 `client withdraw-enrollment`。仅在客户端申请从未发出或已明确结束时，才可用 `client discard-enrollment` 移除本地申请记录。
+- 客户端查询遇到 `error.code == "enrollment_ended"` 时停止轮询，核对 `error.join_id`。首次收到终态时，`error.status` 区分 `rejected`、`expired` 和 `withdrawn`，已关闭的本地记录返回 `closed`。清除已结束的申请后，可沿用客户端身份接收新邀请。
 - 接入后，人和 Agent 都可[使用同一个 Bot 和工单](cli.md)。模型登录、可用目录和执行权限由执行设备单独管理。

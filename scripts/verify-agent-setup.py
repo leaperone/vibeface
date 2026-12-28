@@ -27,7 +27,7 @@ import release_assembly
 import release_context
 from verification_harness import private_json, stream_sha256, wait_for_deadline
 from verify_tickets import LinearNode, require
-from verify_bots import approve, invite, pair, rpc
+from verify_bots import approve, invite, manager_call, pair, rpc
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -102,7 +102,13 @@ def install(root, cli, core):
                                   capture_output=True, timeout=30)
     require(capabilities.returncode == 0, "installed CLI cannot describe its capabilities")
     contract = json.loads(capabilities.stdout)["onboarding"]
-    required = {"init", "node_status", "create_network", "node_join", "node_join_status", "client_enroll"}
+    required = {
+        "init", "serve", "node_status", "config_set", "mesh_status", "mesh_share", "mesh_records",
+        "mesh_bootstrap_add", "mesh_bootstrap_remove", "client_status", "create_network", "identity_plan",
+        "node_invite", "client_invite", "node_join", "node_join_check", "node_join_status",
+        "node_join_cancel", "client_enroll", "discard_enrollment", "withdraw_enrollment", "list_requests",
+        "reject_join", "confirm_join", "approve_join",
+    }
     require(contract["non_interactive"] and required <= {item["name"] for item in contract["commands"]},
             "installed CLI cannot discover unattended setup")
     require(stream_sha256(entry) == stream_sha256(cli), "installed CLI bytes differ")
@@ -153,21 +159,45 @@ def enroll_client(owner, root):
     password = root / "client-password"
     link = root / "client-invitation"
     private_line(password, secrets.token_urlsafe(32))
-    invite(owner, link)
     common = ["client", "--client-dir", str(folder), "--passphrase-file", str(password),
-              "--data-dir", str(owner.data_dir), "--json"]
+              "--data-dir", str(root / "no-local-node"), "--json"]
 
     def enroll(*args, secret=""):
         result = owner.cli(*common, *args, input_text=secret, check=False)
         require(result.returncode == 0, "headless client enrollment failed")
         return json.loads(result.stdout)
 
-    try:
-        request = enroll("--url", owner.url, "enroll", "--name", "agent-client",
-                         "--no-wait", "-", secret=link.read_text())
-        require(request["status"] == "waiting", "client did not enter pending state")
-    finally:
-        link.unlink(missing_ok=True)
+    def begin():
+        invite(owner, link)
+        try:
+            request = enroll("--url", owner.url, "enroll", "--name", "agent-client",
+                             "--no-wait", "-", secret=link.read_text())
+            require(request["status"] == "waiting", "client did not enter pending state")
+            return request
+        finally:
+            link.unlink(missing_ok=True)
+
+    first = begin()
+    active = owner.cli(*common, "discard-enrollment", input_text="", check=False)
+    require(active.returncode != 0 and not active.stdout, "discard erased a pending request")
+    withdrawn = enroll("withdraw-enrollment")
+    require(withdrawn["status"] == "withdrawn" and withdrawn["join_id"] == first["join_id"],
+            "client did not withdraw the original request")
+    require(enroll("discard-enrollment")["discarded"], "could not remove the withdrawn request")
+    second = begin()
+    rejection = manager_call(owner, "approve", second["join_id"], "--reject")
+    require(rejection["status"] == "rejected", "manager rejection did not take effect")
+    refused = owner.cli(*common, "enroll", "--resume", "--no-wait", input_text="", check=False)
+    require(refused.returncode != 0 and not refused.stdout, "rejected client was admitted")
+    error = json.loads(refused.stderr)["error"]
+    require(error["code"] == "enrollment_ended" and error["status"] == "rejected"
+            and error["join_id"] == second["join_id"], "rejection was not machine-readable")
+    require(enroll("discard-enrollment")["discarded"], "could not remove the rejected request")
+    request = begin()
+    require(request["client_id"] == second["client_id"] == first["client_id"]
+            and len({r["join_id"] for r in (first, second, request)}) == 3,
+            "a new invitation must keep the client identity and change only the request")
+    print("PASS withdrawal, rejection, pending-request protection and client identity reuse", flush=True)
 
     def resume(*args):
         snapshot = enroll("enroll", "--resume", "--no-wait", *args)
@@ -196,6 +226,7 @@ def enroll_client(owner, root):
             "enrolled client lacks the expected restricted access")
     listed = owner.cli("bot", *common[1:], "list", input_text="", check=False)
     require(listed.returncode == 0 and json.loads(listed.stdout)["bots"] == [], "Bot API not available after joining")
+    require(not (root / "no-local-node").exists(), "enrollment unexpectedly initialized a local Node")
     print("PASS first-time headless client enrollment, resume and restricted access", flush=True)
 
 

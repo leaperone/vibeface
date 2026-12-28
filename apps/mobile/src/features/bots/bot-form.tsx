@@ -11,7 +11,9 @@ import {
   isBotAgent,
   validateBotProfileInput,
   type BotAgent,
+  type BotCreateInput,
   type BotProfile,
+  type BotUpdateInput,
 } from '@vibeface/client/bots.ts'
 import { useBots } from '@vibeface/client/bots-context.tsx'
 import type { NodeInfo } from '@vibeface/client/nodes.ts'
@@ -30,13 +32,13 @@ export interface MobileBotFormValues {
   cwd: string
 }
 
-function fromProfile(bot?: BotProfile | null): MobileBotFormValues {
+function fromProfile(bot?: BotProfile | BotCreateInput | null): MobileBotFormValues {
   return {
     name: bot?.name ?? '',
     instructions: bot?.instructions ?? '',
     memory: bot?.memory ?? '',
     project: bot?.project ?? '',
-    agent: bot ? bot.agent : 'codex',
+    agent: bot?.agent ?? 'codex',
     model: bot?.model ?? '',
     target_node: bot?.target_node ?? null,
     cwd: bot?.cwd ?? '',
@@ -46,6 +48,7 @@ function fromProfile(bot?: BotProfile | null): MobileBotFormValues {
 interface MobileBotFormProps {
   mode: 'create' | 'edit'
   bot?: BotProfile | null
+  pendingRequest?: BotCreateInput | BotUpdateInput | null
   nodes: readonly NodeInfo[]
   nodesLoading?: boolean
   nodesError?: string | null
@@ -63,6 +66,7 @@ interface MobileBotFormProps {
 export function MobileBotForm({
   mode,
   bot,
+  pendingRequest,
   nodes,
   nodesLoading,
   nodesError,
@@ -77,8 +81,10 @@ export function MobileBotForm({
   onRefreshNodes,
 }: MobileBotFormProps) {
   const { state: botsState, store: botsStore } = useBots()
-  const [values, setValues] = useState<MobileBotFormValues>(() => fromProfile(bot))
-  const [baseRevision, setBaseRevision] = useState(bot?.revision ?? '')
+  const [localValues, setValues] = useState<MobileBotFormValues>(() => fromProfile(pendingRequest ?? bot))
+  const values = useMemo(() => pendingRequest ? fromProfile(pendingRequest) : localValues, [pendingRequest, localValues])
+  const initialRevision = pendingRequest && 'revision' in pendingRequest ? pendingRequest.revision : bot?.revision ?? ''
+  const [baseRevision, setBaseRevision] = useState(initialRevision)
   const [dirty, setDirty] = useState(false)
   const [showRemoteReview, setShowRemoteReview] = useState(true)
   const [capturedDraft, setCapturedDraft] = useState<MobileBotFormValues | null>(null)

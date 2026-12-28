@@ -1,5 +1,25 @@
 use super::*;
 const FILE: &str = "enrollment.json";
+
+/// A verified terminal response. Transport failures must leave the original enrollment resumable.
+#[derive(Debug)]
+pub struct EnrollmentEnded {
+    pub join_id: String,
+    pub status: String,
+}
+
+impl std::fmt::Display for EnrollmentEnded {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "enrollment already ended ({}); review it before running vibeface client discard-enrollment",
+            self.status
+        )
+    }
+}
+
+impl std::error::Error for EnrollmentEnded {}
+
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Journal {
@@ -183,6 +203,14 @@ async fn admit_enrollment(
 }
 
 impl Journal {
+    fn ended(&self, status: &str) -> anyhow::Error {
+        EnrollmentEnded {
+            join_id: self.join_id.clone(),
+            status: status.to_owned(),
+        }
+        .into()
+    }
+
     fn endpoint(&self) -> Result<Endpoint> {
         let ticket = Ticket::from_link(&self.link)?;
         endpoint_for(&self.entry.origin, &ticket)
@@ -343,9 +371,7 @@ impl<'a> Enrollment<'a> {
         if Self::pending(key) {
             let pending = Journal::load(key)?;
             if pending.terminal {
-                bail!(
-                    "a previous enrollment ended; discard it with vibeface client discard-enrollment before starting a new one"
-                );
+                return Err(pending.ended("closed"));
             }
             if pending.entry.origin != origin
                 || pending.link.as_str() != link
@@ -400,10 +426,9 @@ impl<'a> Enrollment<'a> {
     }
     pub async fn resume(key: &'a ClientKey) -> Result<Self> {
         let mut journal = Journal::load(key)?;
-        ensure!(
-            !journal.terminal,
-            "enrollment already ended; discard it with vibeface client discard-enrollment"
-        );
+        if journal.terminal {
+            return Err(journal.ended("closed"));
+        }
         let ticket = Ticket::from_link(&journal.link)?;
         let mut session = key.connect_endpoint(&journal.endpoint()?).await?;
         if !journal.sent {
@@ -417,10 +442,10 @@ impl<'a> Enrollment<'a> {
                     journal.verify_reply(key, &status, "join status belongs to another request")?;
                     match status["status"].as_str() {
                         Some("pending" | "confirming" | "joined") => {}
-                        Some("expired" | "rejected" | "withdrawn") => {
+                        Some(reason @ ("expired" | "rejected" | "withdrawn")) => {
                             journal.terminal = true;
                             journal.save(key)?;
-                            bail!("enrollment ended; the original request is retained for review");
+                            return Err(journal.ended(reason));
                         }
                         _ => {
                             bail!("enrollment has no recognized status; original request retained")
@@ -516,10 +541,10 @@ impl<'a> Enrollment<'a> {
                 self.journal.save(self.session.key)?;
                 Ok(Progress::Joined)
             }
-            Some("expired" | "rejected" | "withdrawn") => {
+            Some(reason @ ("expired" | "rejected" | "withdrawn")) => {
                 self.journal.terminal = true;
                 self.journal.save(self.session.key)?;
-                bail!("enrollment ended; the original request is retained for review")
+                Err(self.journal.ended(reason))
             }
             _ => bail!("enrollment has no recognized status; original request retained"),
         }

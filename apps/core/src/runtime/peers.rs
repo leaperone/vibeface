@@ -112,12 +112,14 @@ impl ProtocolHandler for Inbound {
     }
 }
 
-/// Relay access control: admits this Node, member Nodes, open invites, or anyone when open.
+/// The relay admits this device, the personal network's Nodes, joiners holding an open invite,
+/// holders of the operator token or of a grant this Node signed and, when open, anyone, but
+/// never a blocked device. Only connections from outside the personal network count toward
+/// `relay_max_clients`.
 pub(super) struct RelayAccess {
     node: Weak<Runtime>,
     counted: std::sync::Mutex<std::collections::HashSet<iroh_relay::server::ConnectionId>>,
 }
-
 impl RelayAccess {
     pub(super) fn new(node: Weak<Runtime>) -> Self {
         Self {
@@ -126,39 +128,34 @@ impl RelayAccess {
         }
     }
 }
-
 impl std::fmt::Debug for RelayAccess {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("RelayAccess")
     }
 }
-
 impl iroh_relay::server::AccessControl for RelayAccess {
     async fn on_connect(
         &self,
         request: &iroh_relay::server::ClientRequest,
     ) -> iroh_relay::server::Access {
         let allowed = match self.node.upgrade() {
-            Some(node) => {
-                let remote = net::device_id(&request.endpoint_id());
-                if node.identity.device_id().ok().as_deref() == Some(remote.as_str())
-                    || node.member_node(&remote).await.is_ok()
-                {
-                    true
-                } else if node.config.forwarding.any {
+            Some(node) => match node.relay_admits(request).await {
+                Some(Admitted::Client(hold)) => {
                     let max = node.relay_config().relay_max_clients;
                     let mut counted = self.counted.lock().expect("relay clients");
-                    max.is_none_or(|m| counted.len() < m.get())
+                    max.is_none_or(|max| counted.len() < max.get())
+                        && node.volunteer.usage.bind_held(request, hold)
                         && counted.insert(request.connection_id())
-                } else {
-                    false
                 }
-            }
+                Some(Admitted::Member) => node.volunteer.usage.bind(request),
+                None => false,
+            },
             None => false,
         };
         if allowed {
             iroh_relay::server::Access::Allow
         } else {
+            tracing::debug!(endpoint = %request.endpoint_id().fmt_short(), "relay refused an endpoint");
             iroh_relay::server::Access::Deny {
                 reason: Some("not allowed on this relay".into()),
             }
@@ -177,6 +174,15 @@ impl iroh_relay::server::AccessControl for RelayAccess {
     }
 }
 
+/// Who the relay this Node runs admitted.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum Admitted {
+    /// This Node or a member Node, which count toward no limit.
+    Member,
+    /// Anyone else, under the grant's hold when a grant admitted it.
+    Client(Option<net::relay::Hold>),
+}
+
 impl Runtime {
     pub(crate) async fn network_id(&self) -> Result<String> {
         Ok(self.membership_state().await?.genesis.network_id)
@@ -192,6 +198,50 @@ impl Runtime {
             })
             .await?;
         Ok(network)
+    }
+
+    /// `None` when the relay refuses the request's device; a client counts toward
+    /// `relay_max_clients`.
+    async fn relay_admits(&self, request: &iroh_relay::server::ClientRequest) -> Option<Admitted> {
+        let device = net::device_id(&request.endpoint_id());
+        let relay = self.relay_config();
+        if relay.relay_blocked.contains(&device) {
+            return None;
+        }
+        if self.identity.device_id().is_ok_and(|own| own == device)
+            || self.member_node(&device).await.is_ok()
+        {
+            return Some(Admitted::Member);
+        }
+        // An open relay admits everyone, so no grant limits what it does.
+        if relay.relay_open {
+            return Some(Admitted::Client(None));
+        }
+        let granted = match request.auth_token() {
+            Some(token) if RelayGrant::is_grant(&token) => {
+                return self
+                    .grant_admits(&token, &device)
+                    .await
+                    .map(|hold| Admitted::Client(Some(hold)));
+            }
+            Some(token) => {
+                relay
+                    .relay_operator_token
+                    .as_ref()
+                    .is_some_and(|operator| net::same_token(&token, operator))
+                    || {
+                        let token = token.to_owned();
+                        self.store
+                            .read("peers.relay_token_open", move |store| {
+                                store.relay_token_open(&token, &device)
+                            })
+                            .await
+                    }
+                    .unwrap_or(false)
+            }
+            None => false,
+        };
+        granted.then_some(Admitted::Client(None))
     }
 
     async fn removed_here(&self, device: &str) -> bool {
@@ -229,6 +279,26 @@ impl Runtime {
                 }
             }
         }
+        // Only an explicit relay_listen starts a relay. Gateway forwarding never admits relay clients.
+        self.start_relay().await?;
+        // Discovery has its own network and signed public records. Joining it neither grants
+        // personal membership nor authorizes ticket execution.
+        let config = &self.config.network.mesh;
+        if config.enabled {
+            match net
+                .start_mesh(config, &self.data_dir.join("mesh.sqlite3"))
+                .await
+            {
+                Ok(()) => {
+                    if let Some(mesh) = net.mesh() {
+                        mesh.set_roles(self.mesh_roles());
+                    }
+                }
+                Err(error) => {
+                    tracing::warn!(event = "mesh.off", %error, "mesh discovery is unavailable")
+                }
+            }
+        }
         let router = self.start_peer_protocols(net).await?;
         *self.router.lock().await = Some(router);
         Ok(())
@@ -236,7 +306,7 @@ impl Runtime {
 
     pub(crate) async fn start_peer_protocols(self: &Arc<Self>, net: Arc<Net>) -> Result<Router> {
         let weak = Arc::downgrade(self);
-        let router = Router::builder(net.endpoint.clone())
+        let mut router = Router::builder(net.endpoint.clone())
             .accept(
                 net::SYNC,
                 Inbound {
@@ -278,9 +348,11 @@ impl Runtime {
                     node: weak,
                     alpn: net::SERVICE,
                 },
-            )
-            .spawn();
-        Ok(router)
+            );
+        if let Some(mesh) = net.mesh() {
+            router = mesh.accept(router);
+        }
+        Ok(router.spawn())
     }
 
     async fn accept_connection(
@@ -441,7 +513,7 @@ impl Runtime {
                 .await;
             match result {
                 Ok(value) => return Ok((value, None)),
-                Err(error) if sent => return Err(after_send(error)),
+                Err(error) if sent => return Err(net::after_peer_send(error, after_send)),
                 Err(_) => {}
             }
         }

@@ -412,6 +412,9 @@ fn checking_a_link_tells_only_its_holder_whether_join_would_take_it_and_takes_no
     let stranger = LocalIdentity::generate().device_id()?;
     invite(&fixture, [8; 32])?;
     let secret = hex::encode([8; 32]);
+    let token = crate::net::relay_token(&invite_hash(&[8; 32]));
+    assert!(fixture.store.relay_token_open(&token, &device)?);
+    assert!(!fixture.store.relay_token_open(&random_hex(32), &device)?);
     assert_eq!(
         fixture.store.invite_state(&secret, &device)?,
         InviteState::Open
@@ -441,12 +444,19 @@ fn checking_a_link_tells_only_its_holder_whether_join_would_take_it_and_takes_no
         fixture.store.invite_state(&secret, &stranger)?,
         InviteState::Used
     );
+    assert!(fixture.store.relay_token_open(&token, &device)?);
+    assert!(!fixture.store.relay_token_open(&token, &stranger)?);
 
     invite(&fixture, [10; 32])?;
     fixture.store.connection.execute(
         "UPDATE invites SET expires_at_ms=0 WHERE invite_hash=?",
         [invite_hash(&[10; 32])],
     )?;
+    assert!(
+        !fixture
+            .store
+            .relay_token_open(&crate::net::relay_token(&invite_hash(&[10; 32])), &device,)?
+    );
     assert_eq!(
         fixture
             .store

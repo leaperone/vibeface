@@ -20,7 +20,7 @@ mod write_gate;
 pub use api::*;
 pub use connection::{Connection, Endpoint, ProbeOutcome, Refused};
 pub use identity::{
-    ClientKey, Directory, Enrollment, Entry, IdentityOperationState, IdentityPlan,
+    ClientKey, Directory, Enrollment, EnrollmentEnded, Entry, IdentityOperationState, IdentityPlan,
     IdentityPlanInfo, IdentityPlanKind, Progress, RecoveryOptions, RecoveryReview, Session,
     invitation_request_id, prepare_create, prepare_key_rotation, prepare_recovery, review_recovery,
 };

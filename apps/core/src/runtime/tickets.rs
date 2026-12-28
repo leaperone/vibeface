@@ -111,6 +111,56 @@ fn validate_root_cwd(node: &Runtime, raw_cwd: &str) -> Result<PathBuf> {
     Ok(canonical)
 }
 
+fn ticket_write_reply(
+    reply: Value,
+    target: &str,
+    ticket_id: &str,
+    reference: &str,
+) -> Result<TicketDetail> {
+    let receipt: Option<TicketDetail> = serde_json::from_value(reply).ok();
+    receipt
+        .filter(|t| t.target_node == target && t.ticket_id == ticket_id && t.call_ref == reference)
+        .context(vibeface_protocol::OutcomeUnknown(
+            "invalid remote ticket receipt; check the original request before retrying".into(),
+        ))
+}
+
+/// The same reference may recover a receipt, never silently accept another task or caller.
+fn existing_ticket(
+    detail: TicketDetail,
+    dispatcher: &str,
+    params: &TicketCreateParams,
+) -> Result<TicketDetail> {
+    let cwd = std::path::Path::new(&params.cwd);
+    let unchanged_cwd = cwd == std::path::Path::new(&detail.cwd)
+        || (cwd.is_absolute()
+            && cwd
+                .canonicalize()
+                .is_ok_and(|p| p == std::path::Path::new(&detail.cwd)));
+    let agent = params
+        .agent
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let model = params
+        .model
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    ensure!(
+        detail.dispatcher == dispatcher
+            && detail.title == params.title.trim()
+            && detail.prompt == params.prompt
+            && detail.effort == params.effort
+            && detail.isolation == params.isolation
+            && agent.is_none_or(|a| a == detail.agent)
+            && model.is_none_or(|m| Some(m) == detail.model.as_deref())
+            && unchanged_cwd,
+        "ticket reference already belongs to another request"
+    );
+    Ok(detail)
+}
+
 impl Runtime {
     pub(super) fn check_draft_target(&self, cwd: &str, agent: &str) -> Result<()> {
         validate_root_cwd(self, cwd)?;
@@ -162,9 +212,12 @@ impl Runtime {
             let reply = self
                 .peer_rpc_write_safe(network, &target, &mut payload)
                 .await?;
-            let detail: TicketDetail =
-                serde_json::from_value(reply).context("invalid ticket_dispatch reply")?;
-            Ok(detail)
+            ticket_write_reply(
+                reply,
+                &target,
+                &ticket_id_for(&target, &call_ref),
+                &call_ref,
+            )
         }
     }
 
@@ -187,7 +240,7 @@ impl Runtime {
                 .read("ticket.existing", move |s| s.ticket_get(&net_owned, &tid))
                 .await?
             {
-                return Ok(existing);
+                return existing_ticket(existing, dispatcher, &params);
             }
         }
 
@@ -232,7 +285,7 @@ impl Runtime {
             })
             .await?;
         let Some(created) = inserted else {
-            return Ok(detail);
+            return existing_ticket(detail, dispatcher, &params);
         };
         let now = now_ms();
         let tid_run = ticket_id.clone();
@@ -249,7 +302,10 @@ impl Runtime {
                     error: None,
                 })
             })
-            .await?;
+            .await
+            .context(vibeface_protocol::OutcomeUnknown(
+                "ticket recorded; verify execution status".into(),
+            ))?;
 
         let (cancel_tx, cancel_rx) = watch::channel(false);
         self.active_tickets
@@ -381,8 +437,11 @@ impl Runtime {
         let tid_get = ticket_id;
         self.store
             .read("ticket.get", move |s| s.ticket_get(&net_get, &tid_get))
-            .await?
-            .context("created ticket missing")
+            .await
+            .and_then(|ticket| ticket.context("created ticket missing"))
+            .context(vibeface_protocol::OutcomeUnknown(
+                "ticket recorded; verify execution status".into(),
+            ))
     }
 
     /// A bounded, possibly lagging list cannot prove that the target never accepted a write.
@@ -476,7 +535,7 @@ impl Runtime {
             let reply = self
                 .peer_rpc_write_safe(network, &detail.target_node, &mut payload)
                 .await?;
-            Ok(serde_json::from_value(reply)?)
+            ticket_write_reply(reply, &detail.target_node, ticket_id, &detail.call_ref)
         }
     }
 
@@ -512,7 +571,11 @@ impl Runtime {
             self.notify_ticket_have(network, &entry.entry.author, entry.entry.seq)
                 .await;
         }
-        self.ticket_get(network, ticket_id).await
+        self.ticket_get(network, ticket_id)
+            .await
+            .context(vibeface_protocol::OutcomeUnknown(
+                "cancellation requested; verify ticket status".into(),
+            ))
     }
 
     pub(crate) async fn ticket_logs(
@@ -756,6 +819,12 @@ mod tests {
     use crate::crypto::LocalIdentity;
     use crate::store::tickets::append_ticket_log_line;
     use std::path::Path;
+
+    #[test]
+    fn invalid_ticket_write_receipt_is_not_an_execution_refusal() {
+        let err = ticket_write_reply(json!({}), "node", "ticket", "ref").unwrap_err();
+        assert!(err.is::<vibeface_protocol::OutcomeUnknown>());
+    }
 
     fn init_test_node(dir: &Path, cfg: &Config) -> Result<LocalIdentity> {
         config::private_dir(dir)?;

@@ -206,6 +206,16 @@ def run_bot_checks(owner: LinearNode, run_dir: Path, record_check):
         require(isolated.returncode != 0 and not rpc(owner, "ticket_list", target_node=peer.device_id,
                                                      call_ref="isolation-required")["tickets"],
                 "a request requiring worktree isolation ran in the original directory")
+        # A definite refusal is safe to correct. No receipt is created at the target.
+        invalid = owner.cli("ticket", *owner.client_args(), "create", "--title", "check", "--prompt", "build",
+                            "--target-node", peer.device_id, "--cwd", str(run_dir), "--agent", "codex",
+                            "--call-ref", "invalid-root", input_text="", check=False)
+        require(invalid.returncode != 0 and not invalid.stdout and
+                json.loads(invalid.stderr)["error"]["code"] == "request_refused",
+                "a definite remote directory refusal was classified as an uncertain write")
+        require(not rpc(owner, "ticket_list", target_node=peer.device_id, call_ref="invalid-root")["tickets"],
+                "rejected directory produced a receipt")
+        record_check("remote-refusal-before-execution")
         collision = owner.cli("call", "--data-dir", str(owner.data_dir), "rpc", json.dumps({
             **draft, "method": "ticket_create", "call_ref": "dispatch-" + proposed["proposal_id"],
         }), check=False)
@@ -248,3 +258,57 @@ def run_bot_checks(owner: LinearNode, run_dir: Path, record_check):
         record_check("approved-remote-ticket-restart-and-follow-up")
     finally:
         peer.stop()
+
+
+def run_discovery_checks(binary, core_binary, workspace, run_dir, record_check):
+    """Exercise the installed CLI discovery controls without any public bootstrap or model."""
+    ports = set()
+    network = "fixture-" + os.urandom(8).hex()
+    nodes = [LinearNode(run_dir, name, binary, core_binary, workspace, ports=ports,
+                        extra_init_args=["--mesh-network", network, "--no-web"])
+             for name in ("source", "replica")]
+    a, b = nodes
+
+    def mesh(node, *args):
+        result = node.cli("mesh", "--data-dir", str(node.data_dir), *args, input_text="", check=False)
+        require(result.returncode == 0, f"mesh {args[0]} failed")
+        return json.loads(result.stdout)
+
+    def knows(node, peer):
+        return any(r["online"] and r["record"]["device_id"] == peer.device_id
+                   for r in mesh(node, "records", "--json")["records"])
+
+    try:
+        for node in nodes:
+            node.init()
+            for key, value in (("network.bind", f"127.0.0.1:{node.port}"),
+                               ("network.mesh.allow_private", "true")):
+                configured = node.cli("config", "--json", "--data-dir", str(node.data_dir),
+                                      "set", key, value, input_text="", check=False)
+                require(configured.returncode == 0 and not json.loads(configured.stdout)["restart_required"],
+                        f"could not isolate {key} on a stopped Node")
+            node.start()
+            status = mesh(node, "status", "--json")
+            require(status["enabled"] and status["network"] == network and not status["bootstrap"],
+                    "private mesh unexpectedly selected an outside bootstrap")
+        address = mesh(a, "share", "--json")["link"]
+        added = mesh(b, "bootstrap", "--json", "add", address)
+        require(added["running"] and added["bootstrap"] == [address], "live bootstrap was not saved")
+        wait_for_deadline("mutual discovery over loopback", lambda: knows(a, b) and knows(b, a), timeout=90)
+        record_check("private-mesh-live-bootstrap-and-discovery")
+        b.stop()
+        b.start()
+        require(mesh(b, "status", "--json")["bootstrap"] == [address], "bootstrap lost on restart")
+        removed = mesh(b, "bootstrap", "--json", "remove", a.device_id)
+        require(removed["running"] and removed["bootstrap"] == [], "bootstrap removal ignored")
+        a.url = f"http://127.0.0.1:{a.local_port}"
+        a.create_network(run_dir)
+        require([n["device_id"] for n in rpc(a, "nodes")["nodes"]] == [a.device_id],
+                "discovery alone granted personal membership")
+        pair(a, b)
+        require({n["device_id"] for n in rpc(a, "nodes")["nodes"]} == {a.device_id, b.device_id},
+                "approved membership missing after discovery")
+        record_check("restart-remove-and-explicit-join-without-web")
+    finally:
+        for node in reversed(nodes):
+            node.stop()

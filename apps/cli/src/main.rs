@@ -431,11 +431,17 @@ enum MeshAction {
     },
     /// Change the Nodes this one joins the mesh through first.
     Bootstrap {
+        /// Print the effective bootstrap list and whether the running Node applied it.
+        #[arg(long, global = true)]
+        json: bool,
         #[command(subcommand)]
         command: BootstrapAction,
     },
     /// Print this running Node's node link, for another Node's --bootstrap.
-    Share,
+    Share {
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -545,12 +551,16 @@ impl Cli {
     fn is_json(&self) -> bool {
         match &self.command {
             Some(Action::Init(options)) => options.json,
+            Some(Action::Config(options)) => options.json,
             Some(Action::Status(options) | Action::Health(options)) => options.json,
             Some(Action::Access(options)) => options.access.json,
             Some(Action::Join(options)) => options.json,
             Some(Action::Mesh(options)) => matches!(
                 options.command,
-                MeshAction::Status { json: true } | MeshAction::Records { json: true, .. }
+                MeshAction::Status { json: true }
+                    | MeshAction::Records { json: true, .. }
+                    | MeshAction::Bootstrap { json: true, .. }
+                    | MeshAction::Share { json: true }
             ),
             Some(Action::Node(options)) => options.json,
             Some(Action::Client(options)) => options.access.json,
@@ -816,8 +826,11 @@ fn plain_sync_description(synced_ms: Option<i64>, now_ms: i64) -> String {
 
 async fn mesh(options: MeshOptions) -> Result<()> {
     let operation = match &options.command {
-        MeshAction::Share => {
+        MeshAction::Share { json } => {
             let shared = manage::operator(&options.data_dir, "share_link", json!({})).await?;
+            if *json {
+                return onboarding::print_json(&shared, true);
+            }
             println!("{}", shared["link"].as_str().unwrap_or_default());
             return Ok(());
         }
@@ -827,9 +840,11 @@ async fn mesh(options: MeshOptions) -> Result<()> {
         }
         MeshAction::Bootstrap {
             command: BootstrapAction::Add { nodes },
+            ..
         } => json!({"op":"bootstrap","add":nodes}),
         MeshAction::Bootstrap {
             command: BootstrapAction::Remove { nodes },
+            ..
         } => json!({"op":"bootstrap","remove":nodes}),
     };
     let result = control(ControlRequest::Mesh {
@@ -838,7 +853,9 @@ async fn mesh(options: MeshOptions) -> Result<()> {
     })
     .await?;
     match options.command {
-        MeshAction::Status { json: true } | MeshAction::Records { json: true, .. } => {
+        MeshAction::Status { json: true }
+        | MeshAction::Records { json: true, .. }
+        | MeshAction::Bootstrap { json: true, .. } => {
             println!("{}", serde_json::to_string(&result)?);
         }
         MeshAction::Status { json: false } => {
@@ -854,7 +871,18 @@ async fn mesh(options: MeshOptions) -> Result<()> {
             println!("Records: {}", result["records"]);
             match result["neighbors"].as_u64() {
                 Some(neighbors) => println!("Neighbors: {neighbors}"),
-                None => println!("Neighbors: - (Node not running)"),
+                None => println!("Neighbors: - (discovery inactive)"),
+            }
+            for relay in result["home_relays"].as_array().into_iter().flatten() {
+                let state = if relay["connected"] == true {
+                    "connected"
+                } else {
+                    "disconnected"
+                };
+                println!(
+                    "Relay: {} ({state})",
+                    relay["url"].as_str().unwrap_or_default()
+                );
             }
             for node in result["bootstrap"].as_array().into_iter().flatten() {
                 println!("Bootstrap: {}", node.as_str().unwrap_or_default());
@@ -889,7 +917,7 @@ async fn mesh(options: MeshOptions) -> Result<()> {
                 );
             }
         }
-        MeshAction::Share => unreachable!("answered by the running Node above"),
+        MeshAction::Share { .. } => unreachable!("answered by the running Node above"),
         MeshAction::Bootstrap { .. } => {
             for node in result["bootstrap"].as_array().into_iter().flatten() {
                 println!("{}", node.as_str().unwrap_or_default());

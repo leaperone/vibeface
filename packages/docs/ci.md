@@ -166,13 +166,13 @@ quick-check 与 preflight 运行 `tests/release/test_cli.py`、`test_publisher.p
 | Rust 快、慢测试及 Clippy | 整个工作区；慢组为精确名称的 `SLOW_TESTS` |
 | 最低 Rust 版本 | 安装 Cargo 声明的 MSRV，检查整个工作区 |
 | 原生 release 制品 | Linux x64、Linux ARM64、macOS ARM64、Windows x64，分别校验身份；Windows 使用原生进程验收 |
-| 单 Node 调度与事件日志验收 | Linux x64 一次，使用 `--phase1` |
-| 多 Node 同步、入口与投递验收 | Linux x64 一次，不带模式参数，四台 Node 经 iroh 和成员 relay 互连 |
-| 聊天 Agent 模拟协议验收 | macOS ARM64 一次，使用 `--chat-agent` |
-| 跨设备协作、换负责人与附件验收 | Linux x64 一次，使用 `--phase4` |
-| 公共节点、排队与私有 relay 令牌验收 | Linux x64 一次，使用 `--public-node` |
-| 全网入网、志愿 relay、relay 选择与无网页 Node 验收 | Linux x64 一次，使用 `--mesh` |
-| 写入保护、状态与诊断包验收 | macOS ARM64 一次，使用 `--phase5` |
+| 单节点工单、签名日志与 MCP | Linux x64 一次，使用 `--phase1` |
+| 工单与设置脱敏 | Linux x64 一次，不带模式参数。跨设备同步另用 `--memory-sync` 验证 |
+| 无状态聊天与取消工单 | macOS ARM64 一次，使用 `--chat-agent` |
+| 单节点工单与 MCP 回归 | Linux x64 一次，使用 `--phase4` |
+| 公共网页转发入口和私有中继准入 | Linux x64 一次，使用 `--public-node` |
+| 无网页设备发现和显式入网 | Linux x64 一次，使用 `--mesh` |
+| 单节点工单、重启状态与日志完整性 | macOS ARM64 一次，使用 `--phase5` |
 | Hourly npm 包（扩展运行且声明版本为 Hourly 时） | 组装四个原生包，四个平台分别安装并检查版本；macOS ARM64、Linux x64/ARM64 另执行 `--web-only` 和 `--npm-service` 原生服务验收 |
 
 `--npm-service` 仅允许无既有 Vibeface 数据或默认服务的 GitHub hosted runner，使用真实 launchd 或 systemd user manager，不能在开发者机器运行。Linux job 显式准备 user manager 和 D-Bus；不可用即失败。验收通过公开 npm CLI 执行安装、启动、停止、重启和卸载，核对服务使用 scoped npm vendor 中的原生程序。
@@ -279,8 +279,9 @@ python3 scripts/verify-node.py --binary "$binary" --core-binary "$core" --crypto
 | `--memory-sync` | 两台隔离 Node 加入同一个人网络，跨设备读取 Bot 记忆、生成并批准工单、远端执行、重启后追问结果和验证不重放。 |
 | `--chat-agent` | 无状态聊天不写会话或工单日志，取消运行中的工单。 |
 | `--phase5` | 单节点工单、重启后的状态与签名序号。 |
-| `--public-node` | 公共转发入口与本机初始化路由边界。 |
-| 默认及共用分支的 `--phase1`、`--phase4`、`--mesh`、`--auto-route` | 单节点工单、设置脱敏、签名序号及 MCP 检查。单凭这些模式名不能证明多节点组网、恢复或公网转发已经验证。 |
+| `--public-node` | 公共转发入口和本机初始化路由边界。独立私有中继在重启前后分别检查有效及无效的令牌。 |
+| `--mesh` | 两个无网页 Node 经回环地址互相发现，在线增删引导节点、重启保留配置，独立核准后才成为个人网络成员。 |
+| 默认及共用分支的 `--phase1`、`--phase4`、`--auto-route` | 单节点工单、设置脱敏、签名序号及 MCP 检查。单凭模式名不能证明完整网络拓扑、恢复或公网转发已经验证。 |
 
 
 CI 不运行界面用例；页面验收、其他浏览器渲染、真正模型调用、实体设备授权、实际公网 NAT 与用户后台服务安装需单独按任务验收，不属于 CI 的通过声明。

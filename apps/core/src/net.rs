@@ -43,16 +43,13 @@ pub mod mesh;
 pub mod relay;
 
 pub const SYNC: &[u8] = b"vibeface/sync/1";
-pub const BLOB: &[u8] = b"vibeface/blob/1";
 pub const RPC: &[u8] = b"vibeface/rpc/1";
 pub use vibeface_protocol::client_frame::ALPN as CLIENT;
 pub const JOIN: &[u8] = b"vibeface/join/1";
-/// A decision sent to a session through another device; the target checks its token.
-pub const DECISION: &[u8] = b"vibeface/decision/1";
 /// An MCP HTTP/OAuth request forwarded through a gateway; the target alone validates credentials.
 pub const MCP: &[u8] = b"vibeface/mcp/1";
 pub const SERVICE: &[u8] = b"vibeface/service/1";
-pub const ALPNS: [&[u8]; 8] = [SYNC, BLOB, RPC, CLIENT, JOIN, DECISION, SERVICE, MCP];
+pub const ALPNS: [&[u8]; 6] = [SYNC, RPC, CLIENT, JOIN, SERVICE, MCP];
 pub const DIAL_TIMEOUT: Duration = Duration::from_secs(10);
 /// How often the Node compares the wall clock with the monotonic one.
 const WAKE_CHECK: Duration = Duration::from_secs(5);
@@ -65,6 +62,51 @@ const CHANGE_GAP: Duration = Duration::from_secs(5);
 const MAX_FRAME: usize = 16 * 1024 * 1024;
 const MAX_RELAYS: usize = 16;
 const RELAY_TOKEN_DOMAIN: &[u8] = b"vibeface:relay:v1";
+
+/// The authenticated peer returned a definite refusal. A timeout after sending is different.
+#[derive(Debug)]
+struct PeerRefusal(String);
+
+impl std::fmt::Display for PeerRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+impl std::error::Error for PeerRefusal {}
+
+fn peer_failure(error: anyhow::Error) -> Value {
+    let mut reply = serde_json::json!({ "error": crate::logging::scrub(&error.to_string()) });
+    if error.is::<vibeface_protocol::OutcomeUnknown>()
+        || matches!(
+            error.downcast_ref::<crate::store::actor::StoreCallError>(),
+            Some(crate::store::actor::StoreCallError::OutcomeUnknown)
+        )
+    {
+        reply["code"] = Value::from(vibeface_protocol::OutcomeUnknown::CODE);
+    }
+    reply
+}
+
+fn check_peer_reply(reply: &Value) -> Result<()> {
+    if let Some(message) = reply.get("error").and_then(Value::as_str) {
+        if reply["code"] == vibeface_protocol::OutcomeUnknown::CODE {
+            return Err(vibeface_protocol::OutcomeUnknown(message.to_owned()).into());
+        }
+        return Err(PeerRefusal(message.to_owned()).into());
+    }
+    Ok(())
+}
+
+pub(crate) fn after_peer_send(
+    error: anyhow::Error,
+    after_send: fn(anyhow::Error) -> anyhow::Error,
+) -> anyhow::Error {
+    if error.is::<PeerRefusal>() || error.is::<vibeface_protocol::OutcomeUnknown>() {
+        error
+    } else {
+        after_send(error)
+    }
+}
 
 /// A peer that was not reached in time or did not answer before the timeout. A request it may
 /// have received is reconciled before it is sent again.
@@ -1261,7 +1303,7 @@ impl Net {
 
     /// Paths over the old network may be dead while QUIC still holds them open, so the SYNC
     /// and RPC connections this Node dialed close and the next request dials again. CLIENT and
-    /// BLOB carry a person's session and a transfer, which QUIC moves to the new path.
+    /// SERVICE carry a session and a transfer, which QUIC moves to the new path.
     pub async fn network_changed(&self, source: ChangeSource) {
         tracing::info!(event = "net.changed", ?source, "the network changed");
         self.endpoint.network_change().await;
@@ -1580,7 +1622,7 @@ impl Net {
             self.drop_connection(&connection, alpn, b"peer did not answer");
         }
         let answer = if sending {
-            result.map_err(after_send)?
+            result.map_err(|error| after_peer_send(error, after_send))?
         } else {
             result?
         };
@@ -1625,9 +1667,7 @@ async fn call_with_send_boundary(
     let response = read_frame(&mut recv).await?;
     *answered = true;
     let response = response.context("peer closed the stream without answering")?;
-    if let Some(error) = response.get("error").and_then(Value::as_str) {
-        bail!("{error}");
-    }
+    check_peer_reply(&response)?;
     Ok(response)
 }
 
@@ -1792,9 +1832,9 @@ pub(crate) async fn serve_streams_within_read_timeout<T, F, Fut>(
                     let response = match read {
                         Ok(Some(request)) => handle(request)
                             .await
-                            .unwrap_or_else(|error| serde_json::json!({"error":format!("{error:#}")})),
+                            .unwrap_or_else(peer_failure),
                         Ok(None) => return,
-                        Err(error) => serde_json::json!({"error":format!("{error:#}")}),
+                        Err(error) => peer_failure(error),
                     };
                     if write_frame(&mut send, &response).await.is_ok() {
                         send.finish().ok();
@@ -2017,6 +2057,26 @@ pub fn client_address(ip: IpAddr) -> IpAddr {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn direct_and_gateway_replies_preserve_refusals_and_unknown_writes() {
+        use vibeface_protocol::OutcomeUnknown;
+
+        fn transport_failure(error: anyhow::Error) -> anyhow::Error {
+            error.context(OutcomeUnknown("no answer".into()))
+        }
+        let rejected = peer_failure(anyhow!("outside allowed roots"));
+        let refused = after_peer_send(check_peer_reply(&rejected).unwrap_err(), transport_failure);
+        assert!(refused.is::<PeerRefusal>());
+        assert!(!refused.is::<OutcomeUnknown>());
+        let missing = after_peer_send(anyhow!("connection closed"), transport_failure);
+        assert!(missing.is::<OutcomeUnknown>());
+        let relayed = peer_failure(missing);
+        assert_eq!(relayed["code"], OutcomeUnknown::CODE);
+        let forwarded = after_peer_send(check_peer_reply(&relayed).unwrap_err(), transport_failure);
+        assert!(forwarded.is::<OutcomeUnknown>());
+        assert_eq!(forwarded.to_string(), "no answer");
+    }
 
     #[test]
     fn reconnects_share_only_the_current_peer_quota() {
@@ -2318,7 +2378,7 @@ mod tests {
     #[test]
     fn only_sync_and_rpc_redial_after_a_network_change() {
         assert!(redialed_on_change(SYNC) && redialed_on_change(RPC));
-        assert!(!redialed_on_change(CLIENT) && !redialed_on_change(BLOB));
+        assert!(!redialed_on_change(CLIENT) && !redialed_on_change(SERVICE));
     }
 
     #[test]

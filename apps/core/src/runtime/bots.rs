@@ -122,7 +122,12 @@ impl Runtime {
                     config,
                 };
                 let entry = s.append_bot(&local, &net, record)?;
-                Ok((s.bot_profile(&net, &bot_id)?.0, entry))
+                let (profile, _) =
+                    s.bot_profile(&net, &bot_id)
+                        .context(vibeface_protocol::OutcomeUnknown(
+                            "check the saved Bot profile".into(),
+                        ))?;
+                Ok((profile, entry))
             })
             .await?;
         self.announce_bot_change(network, entry);
@@ -151,21 +156,23 @@ impl Runtime {
         let id = req.bot_id.clone();
         let intent = req.intent;
         let content = req.content.clone();
-        let (thread, entry) = self
-            .store
-            .call("bot.accept", move |s| {
-                let entry = s.append_bot(
-                    &identity,
-                    &net,
-                    BotRecord::Question {
-                        position: 0,
-                        request: req,
-                    },
-                )?;
-                let thread = s.bot_thread(&net, &latest(&id))?;
-                Ok((thread, entry))
-            })
-            .await?;
+        let (thread, entry) =
+            self.store
+                .call("bot.accept", move |s| {
+                    let entry = s.append_bot(
+                        &identity,
+                        &net,
+                        BotRecord::Question {
+                            position: 0,
+                            request: req,
+                        },
+                    )?;
+                    let thread = s.bot_thread(&net, &latest(&id)).context(
+                        vibeface_protocol::OutcomeUnknown("check the submitted Bot message".into()),
+                    )?;
+                    Ok((thread, entry))
+                })
+                .await?;
         if entry.is_some() {
             self.announce_bot_change(network, entry);
             let n = self.clone();
@@ -216,7 +223,10 @@ impl Runtime {
                         drafts: Vec::new(),
                     },
                 )
-                .await?;
+                .await
+                .context(vibeface_protocol::OutcomeUnknown(
+                    "message recorded; check the original turn".into(),
+                ))?;
             }
         }
         Ok(serde_json::to_value(thread)?)
@@ -406,7 +416,10 @@ impl Runtime {
             .read("bot.decision_result", move |s| {
                 s.bot_thread(&net, &latest(&req.bot_id))
             })
-            .await?;
+            .await
+            .context(vibeface_protocol::OutcomeUnknown(
+                "decision recorded; check the original proposal".into(),
+            ))?;
         Ok(serde_json::to_value(view)?)
     }
 }

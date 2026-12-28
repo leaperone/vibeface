@@ -6,7 +6,9 @@ import {
   validateBotProfileInput,
   validateTargetNode,
   type BotAgent,
+  type BotCreateInput,
   type BotProfile,
+  type BotUpdateInput,
 } from '@vibeface/client/bots.ts'
 import type { NodeInfo } from '@vibeface/client/nodes.ts'
 import { Alert } from '@vibeface/uiarc/alert/alert.tsx'
@@ -31,13 +33,13 @@ export interface BotFormValues {
   cwd: string
 }
 
-function fromProfile(bot?: BotProfile | null): BotFormValues {
+function fromProfile(bot?: BotProfile | BotCreateInput | null): BotFormValues {
   return {
     name: bot?.name ?? '',
     instructions: bot?.instructions ?? '',
     memory: bot?.memory ?? '',
     project: bot?.project ?? '',
-    agent: bot ? bot.agent : 'codex',
+    agent: bot?.agent ?? 'codex',
     model: bot?.model ?? '',
     target_node: bot?.target_node ?? '',
     cwd: bot?.cwd ?? '',
@@ -47,6 +49,7 @@ function fromProfile(bot?: BotProfile | null): BotFormValues {
 interface BotFormProps {
   mode: 'create' | 'edit'
   bot?: BotProfile | null
+  pendingRequest?: BotCreateInput | BotUpdateInput | null
   nodes: readonly NodeInfo[]
   nodesLoading?: boolean
   nodesError?: string | null
@@ -65,6 +68,7 @@ interface BotFormProps {
 export function BotForm({
   mode,
   bot,
+  pendingRequest,
   nodes,
   nodesLoading = false,
   nodesError = null,
@@ -79,8 +83,10 @@ export function BotForm({
   onRefreshNodes,
   onDismissError,
 }: BotFormProps) {
-  const [values, setValues] = useState<BotFormValues>(() => fromProfile(bot))
-  const [baseRevision, setBaseRevision] = useState<string>(bot?.revision ?? '')
+  const [localValues, setValues] = useState<BotFormValues>(() => fromProfile(pendingRequest ?? bot))
+  const values = useMemo(() => pendingRequest ? fromProfile(pendingRequest) : localValues, [pendingRequest, localValues])
+  const initialRevision = pendingRequest && 'revision' in pendingRequest ? pendingRequest.revision : bot?.revision ?? ''
+  const [baseRevision, setBaseRevision] = useState<string>(initialRevision)
   const [dirty, setDirty] = useState(false)
   const [showRemoteReview, setShowRemoteReview] = useState(true)
   const [capturedDraft, setCapturedDraft] = useState<BotFormValues | null>(null)

@@ -10,7 +10,7 @@ use crate::{
 };
 use gpui_kit::{
     component::{
-        Disableable, Sizable,
+        Disableable, Selectable, Sizable,
         button::{Button, ButtonVariants},
         input::Input,
         scroll::ScrollableElement,
@@ -348,7 +348,7 @@ impl Desktop {
         for request in &self.state.pending_joins {
             let id = request.id.clone();
             let reject_id = id.clone();
-            let mut actions = div().flex().flex_row().gap_2().child(
+            let mut actions = div().flex().flex_row().flex_wrap().gap_2().child(
                 Button::new(SharedString::from(format!("reject-{id}")))
                     .label("拒绝")
                     .ghost()
@@ -369,15 +369,40 @@ impl Desktop {
                 "先确认这是你的设备，再比对安全码。".to_string()
             } else if let Some(code) = request.code.clone() {
                 let text = format!("请在新设备上核对安全码  {code}");
+                let manage = request.management_selected(self.manage_join.as_ref());
+                if !request.is_node {
+                    let selection = (id.clone(), code.clone());
+                    actions = actions.child(
+                        Button::new(SharedString::from(format!("manage-{id}")))
+                            .label(if manage {
+                                "已选择管理权限"
+                            } else {
+                                "授予管理权限"
+                            })
+                            .small()
+                            .ghost()
+                            .selected(manage)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.manage_join = (!manage).then(|| selection.clone());
+                                cx.notify();
+                            })),
+                    );
+                }
                 actions = actions.child(
                     Button::new(SharedString::from(format!("allow-{id}")))
-                        .label("一致，允许加入")
+                        .label(if manage {
+                            "一致，允许加入并管理"
+                        } else {
+                            "一致，允许加入"
+                        })
                         .small()
                         .on_click(cx.listener(move |this, _, _, cx| {
+                            this.manage_join = None;
                             this.send(
                                 Command::ApproveJoin {
                                     id: id.clone(),
                                     code: code.clone(),
+                                    manage,
                                 },
                                 cx,
                             )
@@ -622,6 +647,28 @@ pub(crate) fn parse_roots(raw: &str) -> Vec<PathBuf> {
 mod tests {
     use super::parse_roots;
     use std::path::PathBuf;
+
+    #[test]
+    fn only_the_explicitly_selected_client_and_challenge_can_grant_management() {
+        let mut client = crate::ui::JoinReview {
+            id: "request".into(),
+            name: "client".into(),
+            pending: false,
+            is_node: false,
+            code: Some("123456".into()),
+        };
+        assert!(!client.management_selected(None));
+        let choice = ("request".to_owned(), "123456".to_owned());
+        assert!(client.management_selected(Some(&choice)));
+        client.is_node = true;
+        assert!(!client.management_selected(Some(&choice)));
+        client.is_node = false;
+        client.code = Some("234567".into());
+        assert!(!client.management_selected(Some(&choice)));
+        client.code = Some("123456".into());
+        client.id = "different".into();
+        assert!(!client.management_selected(Some(&choice)));
+    }
 
     #[test]
     fn parses_comma_and_newline_roots() {

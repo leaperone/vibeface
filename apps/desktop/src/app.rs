@@ -65,6 +65,7 @@ pub(crate) struct RetryConfirmation {
 pub struct Desktop {
     pub tx: mpsc::UnboundedSender<Command>,
     queued_writes: WriteQueue,
+    pub(crate) manage_join: Option<(String, String)>,
     events: mpsc::UnboundedReceiver<Event>,
     snapshots: watch::Receiver<Arc<DesktopState>>,
     pub(crate) state: Arc<DesktopState>,
@@ -251,6 +252,7 @@ impl Desktop {
         Self {
             tx,
             queued_writes: WriteQueue::default(),
+            manage_join: None,
             events,
             snapshots,
             state,
@@ -341,6 +343,7 @@ impl Desktop {
         }
 
         if self.state.network_generation != self.observed_network_generation {
+            self.manage_join = None;
             self.drafts.clear_network(&self.observed_network_scope);
             self.observed_network_generation = self.state.network_generation;
             self.observed_network_scope = self.state.network_scope_key();
@@ -362,6 +365,15 @@ impl Desktop {
             changed = true;
         }
 
+        if !self.state.connected
+            || !self
+                .state
+                .pending_joins
+                .iter()
+                .any(|join| join.management_selected(self.manage_join.as_ref()))
+        {
+            self.manage_join = None;
+        }
         while let Ok(ev) = self.events.try_recv() {
             changed = true;
             match ev {

@@ -85,6 +85,7 @@ pub enum Command {
     ApproveJoin {
         id: String,
         code: String,
+        manage: bool,
     },
 }
 
@@ -1679,12 +1680,12 @@ impl Backend {
                     Command::RejectJoin(id) => {
                         session.reject_join(&id).await?;
                     }
-                    Command::ApproveJoin { id, code } => {
+                    Command::ApproveJoin { id, code, manage } => {
                         ensure!(
                             session.join_code(&id).await?.as_ref() == Some(&code),
                             "安全码已变化，请重新核对。"
                         );
-                        session.grant_join(&id, false).await?;
+                        session.grant_join(&id, manage).await?;
                         self.state.last_invite_link = None;
                     }
                     _ => {}
@@ -1716,7 +1717,7 @@ async fn read_join_reviews(
             code,
             pending,
             name: req["name"].as_str().unwrap_or("新设备").to_owned(),
-            is_node: req["kind"] == "node",
+            is_node: req["kind"] != "client",
         });
     }
     Ok(reviews)

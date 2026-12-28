@@ -14,7 +14,7 @@ mod recovery_tests;
 #[cfg(test)]
 mod rotation_tests;
 use anyhow::{Context, Result, bail, ensure};
-pub use enrollment::{Enrollment, Progress};
+pub use enrollment::{Enrollment, EnrollmentEnded, Progress};
 pub use plan::{IdentityOperationState, IdentityPlan, IdentityPlanInfo, IdentityPlanKind};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};

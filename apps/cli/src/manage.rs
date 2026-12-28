@@ -369,6 +369,9 @@ pub async fn relay(options: RelayOptions) -> Result<()> {
 
 #[derive(Args)]
 pub struct ConfigOptions {
+    /// Return the running and restart status without echoing the supplied value.
+    #[arg(long, global = true)]
+    pub json: bool,
     #[command(flatten)]
     pub node: NodeDir,
     #[command(subcommand)]
@@ -397,6 +400,9 @@ pub async fn config(options: ConfigOptions) -> Result<()> {
         value: config_value(&arg_or_stdin(value)?),
     })
     .await?;
+    if options.json {
+        return onboarding::print_json(&result, true);
+    }
     if result["restart_required"] == true {
         println!("Saved {key}; restart the Node to apply it.");
     } else {
@@ -831,6 +837,12 @@ fn cli_capabilities() -> Value {
                 { "name": "init", "command": "init --json", "scope": "local_node", "non_interactive": true },
                 { "name": "serve", "command": "serve", "scope": "local_node", "foreground": true },
                 { "name": "node_status", "command": "status --json", "scope": "local_node" },
+                { "name": "config_set", "command": "config --json set", "scope": "local_node" },
+                { "name": "mesh_status", "command": "mesh status --json", "scope": "local_node" },
+                { "name": "mesh_share", "command": "mesh share --json", "scope": "local_node" },
+                { "name": "mesh_records", "command": "mesh records --json", "scope": "local_node" },
+                { "name": "mesh_bootstrap_add", "command": "mesh bootstrap --json add", "scope": "local_node" },
+                { "name": "mesh_bootstrap_remove", "command": "mesh bootstrap --json remove", "scope": "local_node" },
                 { "name": "client_status", "command": "client --json status", "scope": "client" },
                 { "name": "create_network", "command": "client --json create-network", "scope": "local_lifecycle", "secret_inputs": ["--passphrase-file", "--passphrase-fd", "--recovery-password-file", "--recovery-password-fd"] },
                 { "name": "identity_plan", "command": "client --json identity-plan", "scope": "local_lifecycle", "secret_inputs": ["--passphrase-file", "--passphrase-fd", "--recovery-password-file", "--recovery-password-fd"] },
@@ -1534,6 +1546,12 @@ mod tests {
             "init",
             "serve",
             "node_status",
+            "config_set",
+            "mesh_status",
+            "mesh_share",
+            "mesh_records",
+            "mesh_bootstrap_add",
+            "mesh_bootstrap_remove",
             "client_status",
             "list_requests",
             "reject_join",
@@ -1543,6 +1561,8 @@ mod tests {
             "node_invite",
             "client_invite",
             "node_join",
+            "node_join_check",
+            "node_join_cancel",
             "node_join_status",
             "client_enroll",
             "discard_enrollment",

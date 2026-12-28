@@ -383,14 +383,22 @@ impl Store {
         Ok(())
     }
 
-    /// Whether `token` belongs to an invite registered here that can still be used.
-    pub fn relay_token_open(&self, token: &str) -> Result<bool> {
+    /// A pending invite is bound to its original joiner, even before admission.
+    pub fn relay_token_open(&self, token: &str, device: &str) -> Result<bool> {
+        let view = self.public_state()?.project()?;
+        if view.cutoff(device).is_some() || view.member(device).is_ok() {
+            return Ok(false);
+        }
         let mut statement = self.connection.prepare(
-            "SELECT invite_hash FROM invites WHERE expires_at_ms>? AND (status IS NULL OR status IN ('pending','confirming'))",
+            "SELECT invite_hash FROM invites WHERE expires_at_ms>? AND epoch=?
+             AND (status IS NULL OR (device_id=? AND status IN ('pending','confirming')))",
         )?;
-        let hashes = statement.query_map([crate::clock::now_ms()], |r| r.get::<_, String>(0))?;
+        let hashes = statement.query_map(
+            rusqlite::params![crate::clock::now_ms(), view.epoch, device],
+            |r| r.get::<_, String>(0),
+        )?;
         for hash in hashes {
-            if crate::net::relay_token(&hash?) == token {
+            if crate::net::same_token(&crate::net::relay_token(&hash?), token) {
                 return Ok(true);
             }
         }

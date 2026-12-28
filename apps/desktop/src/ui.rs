@@ -450,6 +450,15 @@ pub struct JoinReview {
     pub code: Option<String>,
 }
 
+impl JoinReview {
+    pub(crate) fn management_selected(&self, selection: Option<&(String, String)>) -> bool {
+        !self.pending
+            && !self.is_node
+            && selection
+                .is_some_and(|(id, code)| id == &self.id && self.code.as_ref() == Some(code))
+    }
+}
+
 #[derive(Clone, Default)]
 pub struct DesktopState {
     pub connected: bool,
