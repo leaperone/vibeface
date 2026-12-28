@@ -232,7 +232,7 @@ def enroll_client(owner, root):
     print("PASS first-time headless client enrollment, resume and restricted access", flush=True)
 
 
-def exercise_network(root, entry, core, *, headless=False):
+def exercise_network(root, entry, core, *, headless=False, loopback_only=False):
     workspace = root / "workspace"
     workspace.mkdir()
     ports = set()
@@ -264,7 +264,7 @@ def exercise_network(root, entry, core, *, headless=False):
                 require(conflict.returncode != 0 and json.loads(conflict.stderr)["error"]["code"] == "init_config_conflict",
                         "same basename from another directory must not match")
                 print("PASS repeatable default model and discovered program, conflicting path rejected", flush=True)
-            if headless:
+            if headless or loopback_only:
                 configured = node.cli("config", "--json", "--data-dir", str(node.data_dir),
                                       "set", "network.bind", f"127.0.0.1:{node.port}", input_text="")
                 require(not json.loads(configured.stdout)["restart_required"], "unexpected active Node")
@@ -348,7 +348,7 @@ def run(options):
             scenario = root / mode
             scenario.mkdir(mode=0o700)
             print(f"Checking {mode} setup through the installed CLI", flush=True)
-            exercise_network(scenario, entry, core, headless=mode == "headless")
+            exercise_network(scenario, entry, core, headless=mode == "headless", loopback_only=options.loopback_only)
         if options.keep_package:
             # Only retain the two pre-install files. The fixture identities and mock metadata stay private.
             bundle = options.artifacts / "package"
@@ -359,6 +359,7 @@ def run(options):
             "status": "passed", "source": info["source_commit"], "channel": info["channel"],
             "cli": stream_sha256(entry), "core": stream_sha256(core), "nodes": 4, "clients": 4,
             "modes": ["web", "headless"],
+            "quic_bind": {"web": "loopback" if options.loopback_only else "default", "headless": "loopback"},
             "archive_sha256": stream_sha256(archive),
             "release_transport": "local fixture", "interactive_prompts": 0,
         })
@@ -370,4 +371,6 @@ if __name__ == "__main__":
     parser.add_argument("--core-binary", type=Path, required=True)
     parser.add_argument("--artifacts", type=Path, required=True)
     parser.add_argument("--keep-package", action="store_true", help="Keep the tested archive and its checksum")
+    parser.add_argument("--loopback-only", action="store_true",
+                        help="Bind both QUIC scenarios to loopback for local testing without LAN access")
     run(parser.parse_args())

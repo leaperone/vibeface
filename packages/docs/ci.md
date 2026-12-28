@@ -210,6 +210,8 @@ python3 scripts/verify-cli-client.py --binary /absolute/path/vibeface --core-bin
 python3 scripts/verify-agent-setup.py --binary target/debug/vibeface --core-binary target/debug/vibeface-core --artifacts .artifacts/agent-setup
 ```
 
+默认情况下，普通模式使用 Node 的默认 QUIC 监听地址，`--no-web` 组在回环地址上验证私有中继。只允许本机通信的环境可给脚本加 `--loopback-only`。验收回执的 `quic_bind` 分别记录两组使用的监听方式。回环测试只证明同机进程能加入和同步，默认网卡和跨主机通信需要单独验证。
+
 修改同步、恢复、调度或工具执行时，运行对应的本地专项并记录结果。各进程专项串行运行，避免端口竞争。
 
 Web 开发使用 `pnpm --filter vibeface-web dev` 或 `pnpm --filter vibeface-www dev`，Vite HMR 只更新开发页面。Rust 可按需复用 Cargo 增量缓存，依赖与编译结果仍以 Cargo 为准，不引入另一套构建调度或 Core 热重载。最终验收使用当前提交的真实制品并重启进程，核对 Node、scheduler、Provider、DAG 和持久化状态的恢复、去重与未知结果对账。

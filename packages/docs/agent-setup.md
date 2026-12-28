@@ -109,12 +109,15 @@ manager=("$VF" client --json --data-dir "$DATA" --client-dir "$CLIENT" \
 "${manager[@]}" invite --secret-output "$INVITE"
 ```
 
-在 B 上检查邀请，再发起加入。这里的 `DATA` 指 B 的目录。先保存 B 的 `device_id`、加入请求编号和状态。传给管理端的设备编号应来自 B 自己的初始化回执。
+在 B 上检查邀请，只有 `invite` 为 `open` 时才发起加入。这里的 `DATA` 指 B 的目录。先保存 B 的 `device_id`、加入请求编号和状态。传给管理端的设备编号应来自 B 自己的初始化回执。
 
 ```bash
-"$VF" client --json --data-dir "$DATA" node-join-check - < "$INVITE"
+"$VF" client --json --data-dir "$DATA" node-join-check - < "$INVITE" |
+  jq -e '.invite == "open"' > /dev/null || exit 1
 "$VF" join --json --data-dir "$DATA" --name "电脑 B" --no-wait - < "$INVITE"
 ```
+
+邀请检查不会提交加入申请。收到 `used` 或 `expired` 时停止。若检查超时，先确认 A 仍在运行、B 能访问 A 的 UDP 地址或中继，再用原邀请检查。网页能打开只说明 HTTP 入口可用。详见[配置网络入口](deployment.md#配置网络入口)。
 
 在 A 查询请求。只选择设备编号与 B 相符的单个请求，检查名称、类型和邀请。将该请求的 `join_id` 赋给 `JOIN_ID`。若没有匹配项，稍后再查，不要批准队列里的第一项。
 
