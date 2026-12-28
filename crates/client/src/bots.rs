@@ -1,6 +1,7 @@
 //! Typed client methods for persistent named bots and reviewable ticket proposals.
 use crate::api::Client;
 use anyhow::{Context as _, Result};
+#[cfg(test)]
 use serde_json::json;
 pub use vibeface_protocol::bots::{
     ALLOWED_BOT_AGENTS, BotCreateRequest, BotDecideRequest, BotDecision, BotGetRequest, BotIntent,
@@ -11,10 +12,35 @@ pub use vibeface_protocol::bots::{
 
 impl Client {
     pub async fn bot_list(&self) -> Result<Vec<BotProfile>> {
-        let value = self.rpc("bot_list", json!({})).await?;
-        let response: BotListResponse =
-            serde_json::from_value(value).context("invalid bot_list response")?;
-        Ok(response.bots)
+        let mut request = BotListRequest::default();
+        let mut bots = Vec::new();
+        loop {
+            let value = self
+                .rpc("bot_list", serde_json::to_value(&request)?)
+                .await?;
+            let page: BotListResponse =
+                serde_json::from_value(value).context("invalid bot_list response")?;
+            if let Some(next) = &page.next_after {
+                anyhow::ensure!(
+                    page.bots.last().is_some_and(|bot| bot.bot_id == *next)
+                        && request.after.as_ref().is_none_or(|old| next > old),
+                    "invalid bot_list cursor"
+                );
+            }
+            bots.extend(page.bots);
+            request.after = page.next_after;
+            if request.after.is_none() {
+                break;
+            }
+            request.validate().map_err(anyhow::Error::msg)?;
+        }
+        bots.sort_by(|left, right| {
+            right
+                .updated_at_ms
+                .cmp(&left.updated_at_ms)
+                .then_with(|| left.bot_id.cmp(&right.bot_id))
+        });
+        Ok(bots)
     }
 
     pub async fn bot_get(

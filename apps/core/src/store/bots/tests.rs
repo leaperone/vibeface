@@ -114,7 +114,46 @@ fn concurrent_profiles_converge_and_stale_edits_or_conflicting_receipts_are_refu
         second.bot_profile(&network, &bot)?
     );
     assert!(first.bot_profile("other-network", &bot).is_err());
-    assert!(first.bot_list("other-network")?.is_empty());
+    assert!(first.bot_list("other-network", None)?.bots.is_empty());
+    Ok(())
+}
+
+#[test]
+fn long_bot_profiles_page_by_stable_id_under_the_transport_budget() -> Result<()> {
+    let Pair {
+        a,
+        mut first,
+        network,
+        bot,
+        ..
+    } = pair()?;
+    let mut expected = vec![bot];
+    let memory = "a test project ".repeat(1000);
+    for i in 0..50 {
+        let key = format!("profile-{i}");
+        let id = bot_id_for(&network, &key);
+        first.append_bot(&a, &network, profile(&id, &key, None, &memory))?;
+        expected.push(id);
+    }
+    expected.sort();
+    let mut cursor = None;
+    let mut seen = Vec::new();
+    let mut pages = 0;
+    loop {
+        let page = first.bot_list(&network, cursor.as_deref())?;
+        assert!(serde_json::to_vec(&page)?.len() < 700 * 1024);
+        pages += 1;
+        seen.extend(page.bots.into_iter().map(|bot| bot.bot_id));
+        if let Some(next) = page.next_after {
+            assert_eq!(Some(&next), seen.last());
+            assert!(Some(&next) > cursor.as_ref());
+            cursor = Some(next);
+        } else {
+            break;
+        }
+    }
+    assert!(pages > 1);
+    assert_eq!(seen, expected);
     Ok(())
 }
 

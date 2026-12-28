@@ -25,7 +25,7 @@ sys.dont_write_bytecode = True
 import release_archive
 import release_assembly
 import release_context
-from verification_harness import private_json, stream_sha256, wait_for_deadline
+from verification_harness import private_json, reserve_loopback_port, stream_sha256, wait_for_deadline
 from verify_tickets import LinearNode, require
 from verify_bots import approve, invite, manager_call, pair, rpc
 
@@ -237,9 +237,18 @@ def exercise_network(root, entry, core, *, headless=False):
     options = ["--no-web"] if headless else []
     owner, joining = [InstalledNode(root, name, entry, core, workspace, ports=ports, extra_init_args=options)
                       for name in ("owner", "joining")]
+    if headless:
+        address = f"127.0.0.1:{reserve_loopback_port(protocols=('tcp',), assigned=ports)}"
+        relay_url = "http://" + address
+        owner.extra_init_args = [*options, "--relay-listen", address, "--relay-url", relay_url]
+        joining.extra_init_args = [*options, "--relay", relay_url]
     try:
         for node in (owner, joining):
             node.init()
+            if headless:
+                configured = node.cli("config", "--json", "--data-dir", str(node.data_dir),
+                                      "set", "network.bind", f"127.0.0.1:{node.port}", input_text="")
+                require(not json.loads(configured.stdout)["restart_required"], "unexpected active Node")
             node.start()
             status = json.loads(node.cli("status", "--json", "--data-dir", str(node.data_dir), input_text="").stdout)
             require(status["status"] == "running" and status["device_id"] == node.initial_device == node.device_id,
@@ -282,6 +291,22 @@ def exercise_network(root, entry, core, *, headless=False):
             require(members == {owner.device_id, joining.device_id}, "network membership mismatch")
         print("PASS invite, independent code comparison, manager approval and join", flush=True)
         enroll_client(owner, root)
+        created_bot = owner.cli("bot", *owner.client_args(), "create", "--name", "Onboarding",
+                                "--call-ref", "installed-first-bot", input_text="", check=False)
+        require(created_bot.returncode == 0, "installed client could not create a Bot")
+        bot_id = json.loads(created_bot.stdout)["bot_id"]
+        wait_for_deadline("signed history after admission", lambda: any(
+            item["bot_id"] == bot_id for item in rpc(joining, "bot_list")["bots"]), timeout=50)
+        print("PASS the new Node received the signed Bot profile", flush=True)
+        if headless:
+            def connected():
+                result = joining.cli("mesh", "--data-dir", str(joining.data_dir), "status", "--json",
+                                     input_text="")
+                return any(r["url"].rstrip("/") == relay_url and r["connected"]
+                           for r in json.loads(result.stdout)["home_relays"])
+
+            wait_for_deadline("member admission on a private relay", connected, timeout=35)
+            print("PASS headless Node connected to its private relay as a member", flush=True)
     finally:
         joining.stop()
         owner.stop()

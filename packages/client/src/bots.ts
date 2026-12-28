@@ -366,11 +366,31 @@ export function serializeTicketDraft(draft: TicketDraft): Record<string, unknown
 }
 
 export async function listBots(rpc: RpcCaller): Promise<BotProfile[]> {
-  const res = await rpc('bot_list', {})
-  if (!isRecord(res)) throw new Error('Invalid bot_list response')
-  const raw = res.bots
-  if (!Array.isArray(raw)) return []
-  return raw.map(parseBotProfile)
+  const bots: BotProfile[] = []
+  let after = ''
+  for (;;) {
+    const res = await rpc('bot_list', after ? { after } : {})
+    if (!isRecord(res) || !Array.isArray(res.bots)) throw new Error('Invalid bot_list response')
+    const page = res.bots.map(parseBotProfile)
+    bots.push(...page)
+    const next = res.next_after
+    if (next == null) break
+    if (typeof next !== 'string' || !validateCallRef(next) || next <= after || page.at(-1)?.bot_id !== next) {
+      throw new Error('Invalid bot_list cursor')
+    }
+    after = next
+  }
+  return bots.sort((a, b) => b.updated_at_ms - a.updated_at_ms || a.bot_id.localeCompare(b.bot_id))
+}
+
+// Transport errors (including a definitive refusal) pass through unchanged. Once a write
+// returns, an unreadable receipt is not proof that the operation failed.
+function parseWriteReceipt<T>(value: unknown, parse: (value: unknown) => T): T {
+  try {
+    return parse(value)
+  } catch {
+    throw Object.assign(new Error('设备还没确认这次操作的结果。'), { code: 'outcome_unknown' })
+  }
 }
 
 export async function createBot(rpc: RpcCaller, input: BotCreateInput): Promise<BotProfile> {
@@ -399,7 +419,7 @@ export async function createBot(rpc: RpcCaller, input: BotCreateInput): Promise<
   const targetNode = input.target_node?.trim()
   if (targetNode) params.target_node = targetNode
 
-  return parseBotProfile(await rpc('bot_create', params))
+  return parseWriteReceipt(await rpc('bot_create', params), parseBotProfile)
 }
 
 export async function updateBot(rpc: RpcCaller, input: BotUpdateInput): Promise<BotProfile> {
@@ -433,7 +453,7 @@ export async function updateBot(rpc: RpcCaller, input: BotUpdateInput): Promise<
   const targetNode = input.target_node?.trim()
   if (targetNode) params.target_node = targetNode
 
-  return parseBotProfile(await rpc('bot_update', params))
+  return parseWriteReceipt(await rpc('bot_update', params), parseBotProfile)
 }
 
 export async function getBot(rpc: RpcCaller, botId: string, opts: BotGetOptions = {}): Promise<BotThread> {
@@ -458,7 +478,7 @@ export async function sendBotMessage(rpc: RpcCaller, input: BotSendInput): Promi
     call_ref: callRef,
   }
   if (input.intent) params.intent = input.intent
-  return parseBotThread(await rpc('bot_send', params))
+  return parseWriteReceipt(await rpc('bot_send', params), parseBotThread)
 }
 
 export async function decideBotProposal(rpc: RpcCaller, input: BotDecideInput): Promise<BotThread> {
@@ -478,7 +498,7 @@ export async function decideBotProposal(rpc: RpcCaller, input: BotDecideInput): 
   if (input.decision === 'dispatch') {
     params.draft = serializeTicketDraft(input.draft)
   }
-  return parseBotThread(await rpc('bot_decide', params))
+  return parseWriteReceipt(await rpc('bot_decide', params), parseBotThread)
 }
 
 // --- Domain helpers shared by Web & Mobile ---

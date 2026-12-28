@@ -290,7 +290,7 @@ vibeface relay status
 
 ## Node 之间的连接
 
-Node 之间经 [iroh](https://www.iroh.computer/) QUIC 互连，设备编号就是 iroh 的 `EndpointId`，连接由 QUIC TLS 证明对端身份，再按成员目录授权。非成员的连接被拒绝。不使用 n0 的 DNS 和 pkarr 地址发布。成员 Node 的地址来自个人网络内部交换的签名地址记录；默认开启的[全网](#全网)表另外提供任何 Node 的直连地址和 home relay。同一局域网内的 Node 还经 mDNS 互相找到当前地址，见下文“局域网发现”。
+Node 之间经 [iroh](https://www.iroh.computer/) QUIC 互连，设备编号就是 iroh 的 `EndpointId`，连接由 QUIC TLS 证明对端身份，再按成员目录授权。非成员的连接被拒绝。不使用 n0 的 DNS 和 pkarr 地址发布。成员 Node 的地址来自个人网络内部交换的签名地址记录；默认开启的[全网](#全网)表另外提供任何 Node 的直连地址和 home relay。当前 Node 不广播 mDNS。换网后的连接办法见下文。
 
 每台 Node 定期为自己签一条地址记录，内容是 iroh 地址（relay URL 和直连 IP）、网页入口 `gateway_url`，以及它自己运行的 relay。成员只把对方自己运行的 relay 加为候选。同步时双方交换记录，地址变化后几秒内传到其他成员。浏览器从当前入口读取这些记录，自己验签后作为可切换的访问地址，见下文“多个访问地址”。
 

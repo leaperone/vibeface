@@ -241,12 +241,27 @@ pub struct BotThread {
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct BotListRequest {}
+pub struct BotListRequest {
+    /// Exclusive stable ID cursor, independent of activity on other devices.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after: Option<String>,
+}
+
+impl BotListRequest {
+    pub fn validate(&self) -> Result<(), String> {
+        if let Some(after) = &self.after {
+            crate::validate_id(after)?;
+        }
+        Ok(())
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct BotListResponse {
     pub bots: Vec<BotProfile>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_after: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

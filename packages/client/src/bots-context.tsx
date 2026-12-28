@@ -6,7 +6,8 @@ import { useDevice } from './identity/context.tsx'
 const BotsContext = createContext<BotsStore | null>(null)
 
 export function BotsProvider({ children }: { children: ReactNode }) {
-  const { ready } = useDevice()
+  const { ready, link } = useDevice()
+  const online = link.kind === 'online'
   const storeRef = useRef<BotsStore | null>(null)
   if (!storeRef.current) {
     storeRef.current = createBotsStore()
@@ -14,7 +15,7 @@ export function BotsProvider({ children }: { children: ReactNode }) {
   const store = storeRef.current
 
   useEffect(() => {
-    if (!ready) {
+    if (!ready || !online) {
       store.setTransport(null)
       return
     }
@@ -27,7 +28,7 @@ export function BotsProvider({ children }: { children: ReactNode }) {
       subscribe: (listener) => ready.subscribe(listener),
     }
     store.setTransport(transport)
-  }, [ready, store])
+  }, [ready, online, store])
 
   useEffect(() => {
     return () => {

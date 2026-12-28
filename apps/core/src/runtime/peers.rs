@@ -1077,7 +1077,11 @@ impl Runtime {
                 })
                 .await?;
             if changed {
-                self.net()?.learn_member(&record).await;
+                // A foreground join can use a temporary endpoint with no running Node.
+                // The next normal startup restores these signed addresses from the store.
+                if let Ok(net) = self.net() {
+                    net.learn_member(&record).await;
+                }
                 learned = true;
             }
         }
@@ -1172,9 +1176,17 @@ impl Runtime {
             for peer in peers {
                 let node = self.clone();
                 let net_owned = network.clone();
-                let _ =
-                    tokio::time::timeout(PEER_TIMEOUT, node.sync_peer_events(&net_owned, &peer))
-                        .await;
+                match tokio::time::timeout(PEER_TIMEOUT, node.sync_peer_events(&net_owned, &peer))
+                    .await
+                {
+                    Ok(Ok(_)) => {}
+                    Ok(Err(error)) => {
+                        tracing::debug!(event = "sync.failed", error = %crate::logging::scrub(&error.to_string()), "could not synchronize signed history")
+                    }
+                    Err(_) => {
+                        tracing::debug!(event = "sync.timeout", "signed history sync timed out")
+                    }
+                }
             }
         }
     }

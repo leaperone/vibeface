@@ -1,5 +1,5 @@
 import { Link, useRouterState } from '@tanstack/react-router'
-import { BotsProvider, useBotsStore } from '@vibeface/client/bots-context.tsx'
+import { useBotsStore } from '@vibeface/client/bots-context.tsx'
 import { useDevice } from '@vibeface/client/identity/context.tsx'
 import { Badge } from '@vibeface/uiarc/badge/badge.tsx'
 import { Button } from '@vibeface/uiarc/button/button.tsx'
@@ -38,18 +38,19 @@ function isNavActive(to: (typeof primaryNav)[number]['to'], pathname: string): b
 
 export function TicketsShell({ children }: { children: ReactNode }) {
   const pathname = useRouterState({ select: (state) => state.location.pathname })
-  const { ready, disconnect } = useDevice()
+  const { ready, link, disconnect } = useDevice()
+  const online = ready && link.kind === 'online'
   const isHome = pathname === '/'
 
   return (
-    <BotsProvider>
+    <>
       <BotsForegroundSync />
       <div className="flex h-dvh min-h-0 w-full overflow-hidden bg-background text-foreground">
         <aside className="hidden w-56 shrink-0 flex-col border-r border-border bg-surface p-3 md:flex">
           <div className="mb-4 flex items-center justify-between px-2 py-1">
             <span className="text-sm font-medium text-foreground">Vibeface</span>
-            <Badge tone={ready ? 'success' : 'neutral'} size="sm" dot>
-              {ready ? '在线' : '离线'}
+            <Badge tone={online ? 'success' : 'neutral'} size="sm" dot>
+              {online ? '在线' : '离线'}
             </Badge>
           </div>
           <nav className="flex flex-1 flex-col gap-1" aria-label="主导航">
@@ -124,6 +125,6 @@ export function TicketsShell({ children }: { children: ReactNode }) {
           </nav>
         </div>
       </div>
-    </BotsProvider>
+    </>
   )
 }

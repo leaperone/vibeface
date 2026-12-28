@@ -426,6 +426,16 @@ impl Runtime {
     }
 
     pub async fn install_membership(&self, incoming: NetworkState) -> Result<AuthorizationView> {
+        let view = self.store_membership(incoming).await?;
+        self.wake_sync_all();
+        Ok(view)
+    }
+
+    /// A joining Node must learn the entry's return address before the first sync wakes.
+    pub(crate) async fn store_membership(
+        &self,
+        incoming: NetworkState,
+    ) -> Result<AuthorizationView> {
         let view = incoming.project()?;
         let network_id = incoming.genesis.network_id.clone();
         self.store
@@ -440,7 +450,6 @@ impl Runtime {
             .await?;
         self.store.mark_membership_dirty();
         self.store.refresh_membership().await?;
-        self.wake_sync_all();
         Ok(view)
     }
 
@@ -600,7 +609,7 @@ impl Runtime {
             "os": std::env::consts::OS,
             "arch": std::env::consts::ARCH,
             "roots": self.settings_snapshot().roots,
-            "relay": self.config.forwarding.any,
+            "relay": self.relay.lock().await.is_some(),
             "execution": execution,
             "execution_models": local.switches.execution_models.iter().map(|(k,v)| (k.name(), v)).collect::<BTreeMap<_,_>>(),
         })

@@ -2187,9 +2187,9 @@ struct PendingJoin {
     pinned: Option<(String, String, String)>,
 }
 
-struct JoinLink {
-    net: Arc<Net>,
-    entry: String,
+enum JoinLink {
+    Direct(Connection),
+    Isolated { net: Arc<Net>, entry: String },
 }
 impl JoinLink {
     /// A link to the ticket's entry Node, dialed at the addresses and relay the ticket carries
@@ -2198,15 +2198,16 @@ impl JoinLink {
         let entry = ticket.entry_id();
         let token = net::relay_token(&ticket.invite_hash());
         let network = &node.config.network;
+        let hints = net::link_addr(&ticket.entry).await?;
         let config = NetworkConfig {
             bind: network.bind.map(|address| SocketAddr::new(address.ip(), 0)),
             ..NetworkConfig::default()
         };
         // iroh reads a relay's token only when it first connects, and it connects to a relay in
         // its map on its own once bound, so the relays go in once their tokens are known.
-        let link = Arc::new(Net::bind(&node.identity.secret_key_hex, &config, 0, vec![]).await?);
+        let isolated = || Net::bind(&node.identity.secret_key_hex, &config, 0, vec![]);
+        let mut lookup_endpoint = None;
         let db = node.data_dir.join("mesh.sqlite3");
-        let hints = net::link_addr(&ticket.entry).await?;
         // The entry's home relays: where the mesh says it is, and where the ticket says it was.
         let homes = |record: &Option<net::mesh::record::MeshRecord>| -> Vec<iroh::RelayUrl> {
             record
@@ -2227,7 +2228,9 @@ impl JoinLink {
                 (record, open)
             }
             None if network.mesh.enabled => {
+                let link = Arc::new(isolated().await?);
                 let record = net::mesh::find_through(&link, &network.mesh, &db, &entry).await;
+                lookup_endpoint = Some(link);
                 let entries =
                     net::mesh::table::read(&db, &network.mesh.network).unwrap_or_default();
                 let open: Vec<_> = homes(&record)
@@ -2269,26 +2272,56 @@ impl JoinLink {
             record.is_some() || !relays.is_empty() || hints.ip_addrs().next().is_some(),
             "the invite carries no address of its entry Node, which is not on the mesh, and no relay is configured to reach it"
         );
-        for (url, credential) in &relays {
-            link.insert_relay(url.clone(), credential.clone()).await;
-        }
         let mut addrs: Vec<TransportAddr> = entry_addr
             .map(|addr| addr.addrs.into_iter().collect())
             .unwrap_or_default();
         addrs.extend(hints.ip_addrs().copied().map(TransportAddr::Ip));
+        // Direct joins keep the authenticated UDP path for subsequent synchronization.
+        // Never add an invitation's relay credentials to the long-lived endpoint.
+        if relays.is_empty()
+            && let Ok(live) = node.net()
+        {
+            let addr = EndpointAddr::from_parts(net::endpoint_id(&entry)?, addrs);
+            let connection =
+                tokio::time::timeout(net::DIAL_TIMEOUT, live.endpoint.connect(addr, net::JOIN))
+                    .await
+                    .context("join entry did not answer")??;
+            return Ok(Self::Direct(connection));
+        }
+        let link = match lookup_endpoint {
+            Some(link) => link,
+            None => Arc::new(isolated().await?),
+        };
+        for (url, credential) in &relays {
+            link.insert_relay(url.clone(), credential.clone()).await;
+        }
         addrs.extend(relays.into_iter().map(|(url, _)| TransportAddr::Relay(url)));
         link.learn(&EndpointAddr::from_parts(net::endpoint_id(&entry)?, addrs))
             .await;
-        Ok(Self { net: link, entry })
+        Ok(Self::Isolated { net: link, entry })
     }
 
     async fn call(&self, method: &str, params: Value) -> Result<Value> {
         let request = json!({"method":method,"params":params});
-        let reply = self
-            .net
-            .request(&self.entry, net::JOIN, &request, CALL_TIMEOUT)
-            .await?;
+        let reply = match self {
+            Self::Direct(connection) => {
+                tokio::time::timeout(CALL_TIMEOUT, net::call(connection, &request))
+                    .await
+                    .context("join request timed out")??
+            }
+            Self::Isolated { net, entry } => {
+                net.request(entry, net::JOIN, &request, CALL_TIMEOUT)
+                    .await?
+            }
+        };
         Ok(reply["result"].clone())
+    }
+
+    async fn close(&self) {
+        match self {
+            Self::Direct(connection) => connection.close(0u32.into(), b"join complete"),
+            Self::Isolated { net, .. } => net.close().await,
+        }
     }
 }
 
@@ -2368,7 +2401,7 @@ async fn check_link_for_local_owner(
     let reply = link
         .call("join_check", json!({"secret":hex::encode(ticket.secret)}))
         .await;
-    link.net.close().await;
+    link.close().await;
     reply
 }
 
@@ -2618,12 +2651,14 @@ async fn join_as_node(
                             && state.genesis.network_id == request.network_id,
                         "entry returned another personal network"
                     );
-                    state.project()?.node(&device)?;
-                    node.install_membership(state.clone()).await?;
-                    let addresses: Vec<net::SignedAddress> =
-                        serde_json::from_value(status["addresses"].clone()).unwrap_or_default();
+                    let view = state.project()?;
+                    view.node(&device)?;
+                    view.node(&ticket.entry_id())?;
+                    let addresses: Vec<net::SignedAddress> = from_field(&status, "addresses")?;
+                    client.close().await;
+                    node.store_membership(state.clone()).await?;
                     node.merge_addresses(&request.network_id, addresses).await?;
-                    client.net.close().await;
+                    node.wake_sync_all();
                     let _ = std::fs::remove_file(&path);
                     return anyhow::Ok(state);
                 }

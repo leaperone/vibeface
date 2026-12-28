@@ -103,3 +103,5 @@ auth=(--json --client-dir "$CLIENT" --passphrase-file "$CLIENT_PASS")
 `vibeface mcp` 提供标准输入输出服务。使用已加入的客户端目录和 `--passphrase-file` 或 `--passphrase-fd`。不要在 MCP 的标准输入中传入口令。远程服务使用支持认证的 `/mcp`，在本机通过 `vibeface mcp token create --label "工具客户端" --secret-output "$TOKEN_FILE"` 创建令牌，用 `mcp token revoke` 撤销。
 
 通过 `tools/list` 读取参数约束。两种接入都支持 `vibeface_bot_list`、`vibeface_bot_create`、`vibeface_bot_get`、`vibeface_bot_update`、`vibeface_bot_send` 和 `vibeface_bot_decide`，以及独立的 `vibeface_ticket_*` 工具。请检查 `isError` 和 `structuredContent`。若收到 `structuredContent.error.code=outcome_unknown`，先查询原请求的回执。安装和本机身份初始化使用 CLI，不能用远程工具绕过设备授权。
+
+`vibeface bot list` 会自动取完列表并按最近活动排序。直接调用 MCP 的 `vibeface_bot_list` 时，首个请求用空对象。返回 `next_after` 时，用它作为下一次的 `after`。没有后续游标时停止。

@@ -18,13 +18,16 @@ impl Runtime {
         crate::logging::blank_credentials_in(&mut args);
         match method {
             "bot_list" => {
-                serde_json::from_value::<BotListRequest>(args)?;
+                let request = serde_json::from_value::<BotListRequest>(args)?;
+                request.validate().map_err(anyhow::Error::msg)?;
                 let net = network.to_owned();
-                let bots = self
+                let page = self
                     .store
-                    .read("bot.list", move |s| s.bot_list(&net))
+                    .read("bot.list", move |s| {
+                        s.bot_list(&net, request.after.as_deref())
+                    })
                     .await?;
-                Ok(json!({"bots":bots}))
+                Ok(serde_json::to_value(page)?)
             }
             "bot_get" => {
                 let req: BotGetRequest = serde_json::from_value(args)?;

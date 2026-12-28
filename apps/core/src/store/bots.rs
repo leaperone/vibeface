@@ -173,21 +173,36 @@ impl Store {
         Ok((serde_json::from_str(&raw)?, version))
     }
 
-    pub(crate) fn bot_list(&self, network: &str) -> Result<Vec<BotProfile>> {
+    pub(crate) fn bot_list(&self, network: &str, after: Option<&str>) -> Result<BotListResponse> {
+        // Bound both bytes and rows. Page by immutable IDs so a new reply cannot move a
+        // profile across the cursor. Clients sort the collected profiles by activity.
+        const MAX_PROFILES: usize = 128;
+        const MAX_BYTES: usize = 640 * 1024;
         let mut stmt = self.connection.prepare(
             "SELECT b.profile, MAX(b.updated_at_ms, COALESCE((
                 SELECT MAX(COALESCE(t.replied_at_ms,t.created_at_ms)) FROM bot_turns t
                 WHERE t.network_id=b.network_id AND t.bot_id=b.bot_id),0)) AS activity
-             FROM bot_profiles b WHERE b.network_id=? ORDER BY activity DESC,b.bot_id",
+             FROM bot_profiles b WHERE b.network_id=? AND b.bot_id>? ORDER BY b.bot_id LIMIT ?",
         )?;
-        let mut rows = stmt.query([network])?;
-        let mut bots = Vec::new();
+        let mut rows = stmt.query(params![
+            network,
+            after.unwrap_or_default(),
+            MAX_PROFILES + 1
+        ])?;
+        let mut bots: Vec<BotProfile> = Vec::new();
+        let mut bytes = 0;
+        let mut next_after = None;
         while let Some(row) = rows.next()? {
             let mut profile: BotProfile = serde_json::from_str(&row.get::<_, String>(0)?)?;
             profile.updated_at_ms = row.get(1)?;
+            bytes += serde_json::to_vec(&profile)?.len() + 1;
+            if !bots.is_empty() && (bots.len() == MAX_PROFILES || bytes > MAX_BYTES) {
+                next_after = bots.last().map(|bot| bot.bot_id.clone());
+                break;
+            }
             bots.push(profile);
         }
-        Ok(bots)
+        Ok(BotListResponse { bots, next_after })
     }
 
     pub(crate) fn bot_proposal_issuer(

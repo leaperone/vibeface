@@ -10,6 +10,7 @@ import {
   getBot,
   isAbsoluteCwd,
   isTicketTerminal,
+  isUncertainWriteError,
   listBots,
   proposalAwaitingSync,
   resolveTargetNode,
@@ -92,6 +93,33 @@ const sampleThread: BotThread = {
   next_before: null,
   pending: null,
 }
+
+test('listBots reads bounded pages, sorts by activity and rejects repeated cursors', async () => {
+  const calls: unknown[] = []
+  const bots = await listBots(async (_method, params) => {
+    calls.push(params)
+    return calls.length === 1
+      ? { bots: [sampleBot], next_after: sampleBot.bot_id }
+      : { bots: [{ ...sampleBot, bot_id: 'bot-2', updated_at_ms: 2000 }] }
+  })
+  assert.deepEqual(calls, [{}, { after: sampleBot.bot_id }])
+  assert.deepEqual(bots.map(bot => bot.bot_id), ['bot-2', 'bot-1'])
+  await assert.rejects(listBots(async () => ({ bots: [sampleBot], next_after: sampleBot.bot_id })), /cursor/)
+})
+
+test('a malformed positive write receipt is uncertain, but a refused RPC stays refused', async () => {
+  const malformed = async () => ({ bot: sampleBot })
+  const check = (error: unknown) => isUncertainWriteError(error)
+  await assert.rejects(createBot(malformed, { name: 'Bot', call_ref: 'create' }), check)
+  await assert.rejects(updateBot(malformed, { ...sampleBot, call_ref: 'update' }), check)
+  const send = { bot_id: sampleBot.bot_id, content: 'hi', call_ref: 'send' }
+  await assert.rejects(sendBotMessage(malformed, send), check)
+  await assert.rejects(decideBotProposal(malformed, {
+    bot_id: sampleBot.bot_id, proposal_id: 'proposal', decision: 'dismiss', call_ref: 'dismiss',
+  }), check)
+  const denied = Object.assign(new Error('not allowed'), { responded: true })
+  await assert.rejects(sendBotMessage(async () => { throw denied }, send), (e) => e === denied && !check(e))
+})
 
 test('createCallRef and validateCallRef match Rust protocol validate_id (no colon)', () => {
   const ref = createCallRef()

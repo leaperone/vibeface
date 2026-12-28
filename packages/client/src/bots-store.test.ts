@@ -155,6 +155,48 @@ test('network switch clears prior network data and isolates per-bot drafts', asy
   store.dispose()
 })
 
+test('an unreadable receipt survives disconnect and is reconciled without sending twice', async () => {
+  let next = 0
+  const store = createBotsStore({ callRefFactory: () => 'send-' + (++next) })
+  const bot = makeBot('bot-receipt')
+  let received = false
+  let visible = false
+  const fake = createFakeTransport('network', async (method) => {
+    if (method === 'nodes') return { nodes: [] }
+    if (method === 'bot_list') return { bots: [bot] }
+    if (method === 'bot_send') {
+      received = true
+      return { bot }
+    }
+    assert.equal(method, 'bot_get')
+    const messages = received && visible
+      ? [{ message_id: 'turn', call_ref: 'send-1', content: 'first', role: 'user', created_at_ms: 1, proposals: [] }]
+      : []
+    return { bot, messages, next_before: null, pending: null }
+  })
+  try {
+    store.setTransport(fake.transport)
+    await flush()
+    store.setDraftText(bot.bot_id, 'first')
+    await store.sendMessage(bot.bot_id)
+    const composer = () => store.getState().composers[bot.bot_id]
+    assert.equal(composer()?.uncertain, true)
+    assert.equal(composer()?.pendingCallRef, 'send-1')
+    store.setTransport(null)
+    store.setTransport(fake.transport)
+    await flush()
+    assert.equal(composer()?.pendingCallRef, 'send-1')
+    await store.sendMessage(bot.bot_id)
+    assert.equal(fake.calls.filter(c => c.method === 'bot_send').length, 1)
+    visible = true
+    await store.refreshThread(bot.bot_id)
+    assert.equal(composer()?.uncertain, false)
+    assert.equal(composer()?.pendingCallRef, null)
+  } finally {
+    store.dispose()
+  }
+})
+
 test('uncertain send locks draft/call_ref against edits & dismiss, blocks blind resend, and reconciles before exact resubmit', async () => {
   let refIndex = 0
   const store = createBotsStore({

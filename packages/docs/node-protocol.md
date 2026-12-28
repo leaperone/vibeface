@@ -182,7 +182,8 @@ iroh 默认开启路由器端口映射；配置了 `network.bind` 时关闭，�
 | --- | --- |
 | `nodes`、`node_settings`、`probe_providers` | 查询节点、工作目录与已启用的本机代理。 |
 | `configure_node`、`configure_provider` | 按权限修改节点或执行代理的设置。 |
-| `bot_list`、`bot_get` | 按活动列出长期 Bot，按 `bot_id` 取得资料、消息、提议与关联工单。使用 `limit` 和 `before` 翻页。 |
+| `bot_list` | 按稳定的 Bot 编号分页返回资料，单页最多 128 个，另有字节限制。首个请求传 `{}`。如有 `next_after`，将它原样作为下一页的 `after`。客户端接收所有页后按最近活动排序。 |
+| `bot_get` | 按 `bot_id` 取得资料、消息、提议与关联工单。使用 `limit` 和 `before` 翻页。 |
 | `bot_create`、`bot_update` | 创建或完整更新资料，包括职责、项目、长期记忆、Agent 及默认派发参数。更新还要求 `revision`。 |
 | `bot_send` | 记录用户消息。`intent=chat` 执行受限的对话推理，`intent=ticket` 只生成待审草稿。 |
 | `bot_decide` | 草稿生成节点只接受一次决定。`dispatch` 必须带已经审阅的完整 `draft` 和明确目标，`dismiss` 不带草稿。 |

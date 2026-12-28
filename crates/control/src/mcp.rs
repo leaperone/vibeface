@@ -69,7 +69,7 @@ pub const TOOLS: &[ToolDef] = &[
     },
     ToolDef {
         name: "vibeface_bot_list",
-        description: "List persistent named bots synced across the personal network, sorted by activity.",
+        description: "List persistent Bots by stable ID. Pass next_after as after until the response has no next_after.",
         read_only: true,
     },
     ToolDef {
@@ -243,7 +243,9 @@ pub fn input_schema(name: &str) -> Value {
         }),
         "vibeface_bot_list" => json!({
             "type": "object",
-            "properties": {},
+            "properties": {
+                "after": { "type": "string", "minLength": 1, "maxLength": 128, "description": "The previous page's next_after cursor." }
+            },
             "additionalProperties": false
         }),
         "vibeface_bot_create" => json!({
@@ -435,9 +437,10 @@ pub fn validate_bot_tool_call(name: &str, args: Value) -> Result<(&'static str, 
     );
     match name {
         "vibeface_bot_list" => {
-            let _: BotListRequest =
+            let req: BotListRequest =
                 serde_json::from_value(args).context("invalid vibeface_bot_list arguments")?;
-            Ok(("bot_list", json!({})))
+            req.validate().map_err(anyhow::Error::msg)?;
+            Ok(("bot_list", serde_json::to_value(req)?))
         }
         "vibeface_bot_create" => {
             let req: BotCreateRequest =
@@ -595,6 +598,10 @@ mod tests {
         assert_eq!(method, "bot_list");
         assert_eq!(params, json!({}));
         assert!(validate_bot_tool_call("vibeface_bot_list", json!({"extra": 1})).is_err());
+        assert!(validate_bot_tool_call("vibeface_bot_list", json!({"after": ""})).is_err());
+        let (_, page) =
+            validate_bot_tool_call("vibeface_bot_list", json!({"after":"bot-a"})).unwrap();
+        assert_eq!(page, json!({"after":"bot-a"}));
 
         let (method, params) = validate_bot_tool_call(
             "vibeface_bot_create",
