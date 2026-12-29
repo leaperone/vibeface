@@ -177,6 +177,7 @@ xcodebuild \
   -configuration Release \
   -destination 'generic/platform=iOS' \
   -archivePath "$archive" \
+  -showBuildTimingSummary \
   ARCHS=arm64 \
   ${signing_args[@]+"${signing_args[@]}"} \
   archive
