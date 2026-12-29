@@ -124,17 +124,6 @@ export const addDeviceCopy = {
   /** The Node numbers a name another device already has, so one suggested name is enough. */
   command: (link: string) => `vibeface join '${link}' --name '我的电脑'`,
 }
-/** Where a device without management goes to add one; `managers`: the names of the management devices. */
-export const addOnManager = (managers: readonly string[]) => managers.length === 1 ? `在管理设备「${managers[0]}」上添加` : '在管理设备上添加'
-export const setUpOnManager = (managers: readonly string[]) => managers.length === 1 ? `在管理设备「${managers[0]}」上设置` : '在管理设备上设置'
-export const editOnManager = (managers: readonly string[]) => managers.length === 1 ? `在管理设备「${managers[0]}」上修改` : '在管理设备上修改'
-
-/** Settings' two red rows each say what they cost before either is tapped. */
-export const exitCopy = { leave: '要用加入链接才能回来', reset: '清除本机数据，回到欢迎页' }
-
-/** The only management device is a browser, whose key goes with its site data; `name`: that browser, 这个浏览器 when it is this one. */
-export const soleBrowserManagerText = (name: string) => `清除${name}的数据会失去管理权`
-export const anotherManager = '再设一台管理设备'
 
 /** Leaving needs another management device first; `self` names this one (这台手机, 这个浏览器). */
 export const onlyManagerText = (self: string) => `${self}是唯一的管理设备，先把另一台设为管理设备再断开`
@@ -396,15 +385,6 @@ export const deviceCopy = {
     /** LinkLine prefix after a probe. Do not merge into `detectLabel` or the `测试` button. */
     testPrefix: '测试：',
   },
-}
-
-/** Settings → 外观: theme labels the web and the phone show word for word. Do not share the icon arrays. */
-export const appearanceCopy = {
-  title: '外观',
-  theme: '主题',
-  system: '跟随系统',
-  light: '浅色',
-  dark: '深色',
 }
 
 /** Settings → 会话等你时: how a session that needs the person reaches them. `outlets`: where it shows by default. */

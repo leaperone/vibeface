@@ -237,7 +237,7 @@ function isTicketOutcome(value: unknown): value is TicketOutcome {
   return value === 'completed' || value === 'failed' || value === 'rejected'
 }
 
-export function parseTicketSummary(value: unknown): TicketSummary {
+function parseTicketSummary(value: unknown): TicketSummary {
   if (!isRecord(value)) throw new Error('Invalid ticket summary: expected object')
   const state = value.state
   if (!isTicketState(state)) throw new Error('Invalid ticket summary: invalid state')

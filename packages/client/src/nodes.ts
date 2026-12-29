@@ -57,8 +57,3 @@ export async function probeProviders(
   if (opts.provider) params.provider = opts.provider
   return (await rpc('probe_providers', params)) as Record<string, unknown>
 }
-
-export async function listPendingJoins(rpc: RpcCaller): Promise<unknown[]> {
-  const res = (await rpc('pending_joins', {})) as { requests?: unknown[] }
-  return Array.isArray(res?.requests) ? res.requests : []
-}
