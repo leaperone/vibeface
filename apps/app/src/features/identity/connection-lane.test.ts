@@ -14,7 +14,6 @@ import { spentInviteText } from '@vibeface/client/lib/errors.ts'
 import { HEARTBEAT_TICK_MS } from '@vibeface/client/lib/heartbeat.ts'
 import { createTransport, joinLink, joinTicket, type DeviceKeys, type LanStream } from '@vibeface/client/lib/transport.ts'
 import { hookHarness, moduleLoader } from '../../lib/test-harness.ts'
-import initCrypto, * as wasm from '../../../generated/vibeface_secure.js'
 
 test('one saved entry connects itself, and several entries stay listed', () => {
   assert.equal(shouldAutoConnect({ hasInvitation: false, savedCount: 1 }), true)
@@ -953,7 +952,8 @@ test('a removed browser joins again as a new device and never offers its revoked
 })
 
 for (const result of ['success', 'post-write failure', 'write failure', 'old key reload']) test(`revoked join key persistence keeps the provider and new connection consistent after ${result}`, async () => {
-  await initCrypto({ module_or_path: readFileSync(new URL('../../../generated/vibeface_secure_bg.wasm', import.meta.url)) })
+  const wasm = await import('../../../generated/vibeface_secure.js')
+  await wasm.default({ module_or_path: readFileSync(new URL('../../../generated/vibeface_secure_bg.wasm', import.meta.url)) })
   const previous = wasm.Identity.generate(), replacement = wasm.Identity.generate(), node = wasm.Identity.generate()
   const originalId = previous.deviceId(), replacementId = replacement.deviceId(), nodeId = node.deviceId()
   const fresh = async (identity: typeof previous) => {

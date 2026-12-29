@@ -1,9 +1,10 @@
 """Workflow inventory, concurrency and source binding cases."""
 
 import re
+import subprocess
 
 from ci import JOBS
-from .support import ROOT
+from .support import ROOT, expect_failure
 
 
 def concurrency_self_test(workflows):
@@ -196,6 +197,7 @@ def workflow_and_installer():
     workflow_contract_self_test()
     quick = re.search(r"(?ms)^  quick-check:\n(.*?)(?=^  \w|\Z)", workflow)[1]
     assert "fetch-depth: 0" in quick, "Release CLI baseline tests require repository history"
+    copy_check_self_test(quick)
     assert quick.count("python3 scripts/check-source.py") == 1
     rust_check = workflow.split("\n  rust-check:\n", 1)[1].split("\n  rust-fast:\n", 1)[0]
     assert "needs:" not in quick and "needs.plan" not in quick
@@ -209,3 +211,27 @@ def workflow_and_installer():
     installer = (root / "install.sh").read_text()
     assert f"AUTO16_UPDATE_PROTOCOL='{protocol}'" in installer and f"AUTO16_DATA_EPOCH='{epoch}'" in installer, "generated installer contract matches active Rust contracts"
     assert (root / "scripts/generate-installer-contract.mjs").exists() and (root / "scripts/test-installer-contract.mjs").exists()
+
+
+def copy_check_self_test(quick):
+    from unittest.mock import patch
+    import check_copy
+
+    assert "COPY_BASE: ${{ github.event.pull_request.base.sha }}" in quick
+    assert "python3 -B scripts/check_copy.py" in quick
+    assert check_copy.affected("", "pull_request")
+    with patch.object(check_copy, "changed_paths", return_value=["README.md"]) as diff:
+        assert check_copy.affected("before", "push")
+        diff.assert_not_called()
+        assert not check_copy.affected("base", "pull_request")
+        diff.assert_called_once_with("base", "HEAD", "pull_request")
+    for path in ("apps/app/src/lib/copy.test.ts", "apps/mobile/app/index.tsx", "apps/mobile/src/a.ts",
+                 "packages/client/src/b.ts", "pnpm-lock.yaml", "scripts/check_copy.py", ".github/workflows/ci.yml"):
+        with patch.object(check_copy, "changed_paths", return_value=[path]):
+            assert check_copy.affected("base", "pull_request")
+    with patch.object(check_copy, "changed_paths", side_effect=subprocess.CalledProcessError(1, "git")):
+        assert check_copy.affected("missing", "pull_request")
+    lock = (ROOT / "pnpm-lock.yaml").read_text()
+    assert len(check_copy.typescript_pin(lock)[1]) == 64
+    expect_failure(lambda: check_copy.typescript_pin(""))
+    expect_failure(lambda: check_copy.typescript_pin(lock + lock))

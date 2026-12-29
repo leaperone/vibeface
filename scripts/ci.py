@@ -106,7 +106,7 @@ def scope_plan(scopes, event, ref_type, channel, *, package_policy="standard"):
         raise ValueError("Invalid CI scopes or scenario")
     light = event in {"pull_request", "push"} and ref_type == "branch" and package_policy == "standard"
     extended = event in {"schedule", "workflow_dispatch"} or ref_type == "tag"
-    # PRs and branch pushes run only quick-check; full coverage runs on merge_group, schedule, workflow_dispatch and release tags.
+    # PRs and branch pushes use quick-check. The planner also supports schedule and tags without ci.yml triggers.
     checks_only = event == "pull_request"
     full = "full" in scopes or extended or event == "merge_group"
     affected = set(DEPENDENTS) if full else scopes & set(DEPENDENTS)

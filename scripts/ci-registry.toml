@@ -273,16 +273,22 @@ paths = ["tests/fixtures/delivery-probe/**"]
 command = "cargo fmt --manifest-path tests/fixtures/delivery-probe/Cargo.toml -- --check && VIBEFACE_PROBE_SOURCE_ROOT=\"$PWD\" CARGO_TARGET_DIR=\"$PWD/.artifacts/delivery-probe/target\" cargo build --manifest-path tests/fixtures/delivery-probe/Cargo.toml --locked"
 [[preflight]]
 id = "web-build"
-name = "Web build and packaged resources"
-paths = ["apps/app/**", "packages/client/**", "apps/mobile/**", "packages/secure-native/**", "packages/theme/**"]
+name = "Client checks and packaged Web resources"
+paths = ["apps/app/**", "packages/client/**", "apps/mobile/**", "packages/secure-native/**", "packages/theme/**", "scripts/preflight_client.py"]
 groups = ["js_workspace", "web_tools"]
-command = "bash scripts/build-web-crypto.sh && bash scripts/build-web.sh && cargo build -p vibeface -p vibeface-core --locked && python3 scripts/verify-node.py --binary target/debug/vibeface --core-binary target/debug/vibeface-core --app-dir apps/app/dist/client --crypto-module apps/app/dist/client/vibeface_secure.js --artifacts .artifacts/preflight-web --web-only"
+command = "python3 scripts/preflight_client.py"
+[[preflight]]
+id = "mobile-unit"
+name = "Mobile platform tests"
+paths = ["apps/mobile/**", "packages/secure-native/**", "packages/client/**"]
+groups = ["js_workspace"]
+command = "pnpm --filter vibeface-mobile run test:unit"
 [[preflight]]
 id = "mobile-types"
 name = "Mobile types"
 paths = ["apps/mobile/**", "packages/secure-native/**", "packages/client/**", "packages/theme/**"]
 groups = ["js_workspace"]
-command = "pnpm --filter @vibeface/client run typecheck && pnpm --filter @vibeface/secure-native run typecheck && pnpm --filter vibeface-mobile run typecheck"
+command = "pnpm --filter @vibeface/secure-native run typecheck && pnpm --filter vibeface-mobile run typecheck"
 ci_check = "Mobile types"
 [[preflight]]
 id = "desktop-source"

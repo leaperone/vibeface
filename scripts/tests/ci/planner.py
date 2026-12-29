@@ -25,7 +25,48 @@ from ci import (
 from .support import ROOT, expect_failure
 
 
+def client_preflight_self_test():
+    from unittest.mock import patch
+    import preflight_client
+
+    checks = {item["id"]: item for item in REGISTRY["preflight"]}
+    assert "python3 scripts/preflight_client.py" == checks["web-build"]["command"]
+    assert "apps/mobile/**" in checks["web-build"]["trigger_paths"]
+    assert "test:unit" in checks["mobile-unit"]["command"]
+    assert "@vibeface/client run typecheck" not in checks["mobile-types"]["command"]
+    mobile = ["apps/mobile/app/index.tsx", "apps/mobile/src/lib/use-state.ts"]
+    for paths, fast in [(mobile, True), ([], False), (["apps/mobile/app.json"], False),
+                        *[(mobile + [p], False) for p in ("apps/app/src/main.ts", "packages/client/src/chat.ts",
+                                                         "packages/secure-native/src/index.ts", "pnpm-lock.yaml")]]:
+        with patch.object(preflight_client, "changed_paths", return_value=paths), \
+                patch.object(preflight_client, "git", return_value=b""), patch("subprocess.run") as run, patch("builtins.print"):
+            run.return_value.stdout = "ok 1 - the Mobile recovery panel works\n# pass 1\n"
+            preflight_client.main()
+            commands = [call.args[0] for call in run.call_args_list]
+            assert all(call.kwargs["check"] or "--test-reporter=tap" in call.args[0] for call in run.call_args_list)
+            assert (["pnpm", "check:ui"] in commands) == fast
+            assert (["bash", "scripts/build-web-crypto.sh"] in commands) != fast
+            assert (["bash", "scripts/build-web.sh"] in commands) != fast
+            assert any("--web-only" in command for command in commands) != fast
+            if fast:
+                for file in ("copy.test.ts", "connection-lane.test.ts", "delivery-reservations.test.ts"):
+                    assert any(arg.endswith("/" + file) for command in commands for arg in command)
+    with patch.object(preflight_client, "mobile_only", return_value=True), patch("subprocess.run") as run, patch("builtins.print"):
+        run.return_value.stdout = "# pass 0\n"
+        try:
+            preflight_client.main()
+        except RuntimeError:
+            pass
+        else:
+            raise AssertionError("a renamed recovery test must not pass silently")
+    with patch.object(preflight_client, "changed_paths", side_effect=subprocess.CalledProcessError(1, "git")):
+        assert not preflight_client.mobile_only("missing")
+    with patch.object(preflight_client, "changed_paths", return_value=mobile), patch.object(preflight_client, "git", return_value=b" M mixed"):
+        assert not preflight_client.mobile_only("main")
+
+
 def focused_self_test():
+    client_preflight_self_test()
     from unittest.mock import patch
     root = ROOT
     light_jobs = ["quick-check"]
