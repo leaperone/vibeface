@@ -1,9 +1,11 @@
 import { Button } from '@/components/arc/button'
 import { AlertPanel, Card, SettingsSection } from '@/components/arc/surface'
+import { Icon } from '@/components/arc/icon'
+import { ChevronRight, ListChecks } from 'lucide-react-native'
 import { Text } from '@/components/arc/text'
 import { useDevice } from '@vibeface/client/identity/context.tsx'
 import { router } from 'expo-router'
-import { ScrollView, View } from 'react-native'
+import { Pressable, ScrollView, View } from 'react-native'
 import { SafeAreaView } from 'react-native-safe-area-context'
 
 export default function SettingsScreen() {
@@ -11,12 +13,12 @@ export default function SettingsScreen() {
   return (
     <SafeAreaView edges={['left', 'right']} style={{ flex: 1 }}>
       <ScrollView contentInsetAdjustmentBehavior="automatic" className="flex-1 px-4" contentContainerClassName="gap-4 pb-8 pt-3">
-        <View className="gap-1">
-          <Text role="heading" className="text-2xl font-medium text-foreground">
-            设置
-          </Text>
-          <Text className="text-sm text-secondary">管理当前个人网络和可执行设备。</Text>
-        </View>
+        <Pressable accessibilityRole="button" onPress={() => router.push('/tickets')}
+          className="min-h-14 flex-row items-center gap-3 rounded-control border border-border bg-surface px-4 py-3 active:bg-surface-muted">
+          <Icon as={ListChecks} className="size-5" />
+          <Text className="flex-1 font-medium">工单</Text>
+          <Icon as={ChevronRight} className="size-4 text-muted" />
+        </Pressable>
 
         <SettingsSection title="网络">
           <Card>

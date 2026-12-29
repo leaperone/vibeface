@@ -86,6 +86,7 @@ export function MobileBotForm({
   const initialRevision = pendingRequest && 'revision' in pendingRequest ? pendingRequest.revision : bot?.revision ?? ''
   const [baseRevision, setBaseRevision] = useState(initialRevision)
   const [dirty, setDirty] = useState(false)
+  const [advanced, setAdvanced] = useState(false)
   const [showRemoteReview, setShowRemoteReview] = useState(true)
   const [capturedDraft, setCapturedDraft] = useState<MobileBotFormValues | null>(null)
   const [validationError, setValidationError] = useState<string | null>(null)
@@ -194,19 +195,19 @@ export function MobileBotForm({
 
   return (
     <Card>
-      <View className="flex-row items-center justify-between gap-2">
-        <Text role="heading" className="min-w-0 flex-1 text-base font-medium text-foreground">
-          {mode === 'create' ? '新建长期 Bot' : `编辑 Bot：${bot?.name ?? ''}`}
-        </Text>
-        {onCancel ? (
-          <Button variant="ghost" size="sm" onPress={onCancel} disabled={busy || resolvedReconciling}>
-            <Text>关闭</Text>
-          </Button>
-        ) : null}
-      </View>
+      {mode === 'edit' ? (
+        <View className="flex-row items-center justify-between gap-2">
+          <Text role="heading" className="min-w-0 flex-1 text-base font-medium">{bot?.name}</Text>
+          {onCancel ? (
+            <Button variant="ghost" size="sm" onPress={onCancel} disabled={busy || resolvedReconciling}>
+              <Text>关闭</Text>
+            </Button>
+          ) : null}
+        </View>
+      ) : null}
 
       <Text className="text-xs text-secondary">
-        保存配置会同步到设备组，不立即调用模型；请勿在任何字段填写模型密钥。
+        设置会同步到你的设备。请勿填写模型密钥。
       </Text>
 
       {remoteChanged && (dirty || uncertain) ? (
@@ -290,7 +291,7 @@ export function MobileBotForm({
       <View className="gap-2">
         <Text className="text-sm font-medium text-foreground">名称</Text>
         <Input
-          placeholder="例如：移动端构建助手"
+          placeholder="给 Bot 起个名字"
           value={values.name}
           onChangeText={(text) => patch('name', text)}
           editable={!fieldsLocked}
@@ -298,81 +299,91 @@ export function MobileBotForm({
       </View>
 
       <View className="gap-2">
-        <Text className="text-sm font-medium text-foreground">项目背景（可选）</Text>
-        <Input
-          placeholder="例如：vibeface 移动端"
-          value={values.project}
-          onChangeText={(text) => patch('project', text)}
-          editable={!fieldsLocked}
-        />
-      </View>
-
-      <View className="gap-2">
         <Text className="text-sm font-medium text-foreground">职责与指令（可选）</Text>
         <Textarea
-          placeholder="说明这个 Bot 长期负责的事情与回答约定…"
+          placeholder="希望它怎么帮你？"
           value={values.instructions}
           onChangeText={(text) => patch('instructions', text)}
           editable={!fieldsLocked}
         />
       </View>
 
-      <View className="gap-2">
-        <Text className="text-sm font-medium text-foreground">长期记忆（显式维护，可选）</Text>
-        <Textarea
-          placeholder="记录跨对话需要长期记住的仓库约定或常用命令…"
-          value={values.memory}
-          onChangeText={(text) => patch('memory', text)}
-          editable={!fieldsLocked}
-        />
-      </View>
+      {mode === 'create' && !pendingRequest ? (
+        <Button variant="ghost" className="self-start px-0" accessibilityState={{ expanded: advanced }} onPress={() => setAdvanced(!advanced)}>
+          <Text>{advanced ? '收起更多设置' : '更多设置：记忆、模型与设备'}</Text>
+        </Button>
+      ) : null}
+      {mode === 'edit' || advanced || pendingRequest ? (
+        <>
+          <View className="gap-2">
+            <Text className="text-sm font-medium text-foreground">项目背景（可选）</Text>
+            <Input
+              placeholder="例如：vibeface 移动端"
+              value={values.project}
+              onChangeText={(text) => patch('project', text)}
+              editable={!fieldsLocked}
+            />
+          </View>
 
-      <View className="gap-2">
-        <Text className="text-sm font-medium text-foreground">默认执行代理</Text>
-        <Segmented
-          options={agentOptions}
-          value={values.agent}
-          onChange={(next) => patch('agent', next)}
-          disabled={fieldsLocked}
-        />
-        {!isBotAgent(values.agent.trim()) ? (
-          <Text className="text-xs text-danger">
-            当前代理「{values.agent || '未设置'}」不受支持，请改选 Codex、Claude Code 或 Antigravity。
-          </Text>
-        ) : null}
-      </View>
+          <View className="gap-2">
+            <Text className="text-sm font-medium text-foreground">长期记忆（显式维护，可选）</Text>
+            <Textarea
+              placeholder="记录跨对话需要长期记住的仓库约定或常用命令…"
+              value={values.memory}
+              onChangeText={(text) => patch('memory', text)}
+              editable={!fieldsLocked}
+            />
+          </View>
 
-      <View className="gap-2">
-        <Text className="text-sm font-medium text-foreground">默认模型（可选，留空用节点默认）</Text>
-        <Input
-          placeholder="例如：o3 / claude-sonnet-4"
-          value={values.model}
-          onChangeText={(text) => patch('model', text)}
-          editable={!fieldsLocked}
-        />
-      </View>
+          <View className="gap-2">
+            <Text className="text-sm font-medium text-foreground">默认执行代理</Text>
+            <Segmented
+              options={agentOptions}
+              value={values.agent}
+              onChange={(next) => patch('agent', next)}
+              disabled={fieldsLocked}
+            />
+            {!isBotAgent(values.agent.trim()) ? (
+              <Text className="text-xs text-danger">
+                当前代理「{values.agent || '未设置'}」不受支持，请改选 Codex、Claude Code 或 Antigravity。
+              </Text>
+            ) : null}
+          </View>
 
-      <NodePicker
-        label="默认目标节点（可选）"
-        nodes={nodes}
-        value={values.target_node}
-        onChange={(next) => patch('target_node', next)}
-        allowUnset
-        disabled={fieldsLocked}
-        refreshing={resolvedNodesLoading}
-        nodesError={resolvedNodesError}
-        onRefreshNodes={handleRefreshNodes}
-      />
+          <View className="gap-2">
+            <Text className="text-sm font-medium text-foreground">默认模型（可选，留空用节点默认）</Text>
+            <Input
+              placeholder="例如：o3 / claude-sonnet-4"
+              value={values.model}
+              onChangeText={(text) => patch('model', text)}
+              editable={!fieldsLocked}
+            />
+          </View>
 
-      <View className="gap-2">
-        <Text className="text-sm font-medium text-foreground">默认工作目录（可选，绝对路径）</Text>
-        <Input
-          placeholder="/Users/name/project 或 C:\\work\\project"
-          value={values.cwd}
-          onChangeText={(text) => patch('cwd', text)}
-          editable={!fieldsLocked}
-        />
-      </View>
+          <NodePicker
+            label="默认目标节点（可选）"
+            nodes={nodes}
+            value={values.target_node}
+            onChange={(next) => patch('target_node', next)}
+            allowUnset
+            disabled={fieldsLocked}
+            refreshing={resolvedNodesLoading}
+            nodesError={resolvedNodesError}
+            onRefreshNodes={handleRefreshNodes}
+          />
+
+          <View className="gap-2">
+            <Text className="text-sm font-medium text-foreground">默认工作目录（可选，绝对路径）</Text>
+            <Input
+              placeholder="/Users/name/project 或 C:\\work\\project"
+              value={values.cwd}
+              onChangeText={(text) => patch('cwd', text)}
+              editable={!fieldsLocked}
+            />
+          </View>
+
+        </>
+      ) : null}
 
       <Text className="text-xs text-secondary">
         {uncertain

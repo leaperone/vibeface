@@ -20,16 +20,20 @@
       "app/+native-intent.tsx",
       "app/_layout.tsx",
       "app/add-device.tsx",
+      "app/bot/[botId].tsx",
       "app/chat.tsx",
       "app/device/[deviceId].tsx",
+      "app/devices.tsx",
       "app/index.tsx",
       "app/join.tsx",
       "app/logs.tsx",
+      "app/new-bot.tsx",
       "app/recovery.tsx",
       "app/settings.tsx",
       "app/share.tsx",
       "app/switch-network.tsx",
-      "app/ticket/[ticketId].tsx"
+      "app/ticket/[ticketId].tsx",
+      "app/tickets.tsx"
     ]
   },
   "presentationOwners": {

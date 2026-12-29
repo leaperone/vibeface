@@ -5,7 +5,7 @@ import '../global.css'
 
 import { useLinkingURL } from 'expo-linking'
 import { Stack, usePathname, useRouter } from 'expo-router'
-import { ListChecks, MessageSquare, MonitorSmartphone, Settings, ShieldAlert, X } from 'lucide-react-native'
+import { MessageSquare, Settings, ShieldAlert, X } from 'lucide-react-native'
 import * as SystemUI from 'expo-system-ui'
 import { StatusBar } from 'expo-status-bar'
 import { useEffect } from 'react'
@@ -32,9 +32,7 @@ import { openedLink } from '@/lib/join-link'
 let answered: string | null = null
 
 const tabs = [
-  ['/', 'Bot', MessageSquare],
-  ['/tickets', '工单', ListChecks],
-  ['/devices', '设备', MonitorSmartphone],
+  ['/', '消息', MessageSquare],
   ['/settings', '设置', Settings],
 ] as const
 // A tab bar press swaps its screen in at once; only a push from inside a screen slides.
@@ -131,10 +129,11 @@ function Screens() {
             <Stack.Screen name="join" options={{ headerShown: false }} />
           </Stack.Protected>
           <Stack.Protected guard={ready}>
-            <Stack.Screen name="index" options={(props) => ({ title: 'Bot', headerLargeTitle: true, ...viaTab(props) })} />
+            <Stack.Screen name="index" options={(props) => ({ title: '消息', headerLargeTitle: true, ...viaTab(props) })} />
+            <Stack.Screen name="new-bot" options={{ title: '新 Bot' }} />
             <Stack.Screen name="bot/[botId]" options={{ title: 'Bot 对话' }} />
-            <Stack.Screen name="tickets" options={(props) => ({ title: '工单', ...viaTab(props) })} />
-            <Stack.Screen name="devices" options={(props) => ({ title: '设备', ...viaTab(props) })} />
+            <Stack.Screen name="tickets" options={{ title: '工单' }} />
+            <Stack.Screen name="devices" options={{ title: '设备' }} />
             <Stack.Screen name="chat" options={{ title: '本地助手' }} />
             <Stack.Screen name="ticket/[ticketId]" options={{ title: '工单详情' }} />
             <Stack.Screen name="settings" options={(props) => ({ title: '设置', ...viaTab(props) })} />
