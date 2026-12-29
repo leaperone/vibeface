@@ -9,8 +9,8 @@ import { SafeAreaView } from 'react-native-safe-area-context'
 export default function SettingsScreen() {
   const { ready, disconnect } = useDevice()
   return (
-    <SafeAreaView className="flex-1 bg-background">
-      <ScrollView className="flex-1 px-4" contentContainerClassName="gap-4 pb-8 pt-3">
+    <SafeAreaView edges={['left', 'right']} style={{ flex: 1 }}>
+      <ScrollView contentInsetAdjustmentBehavior="automatic" className="flex-1 px-4" contentContainerClassName="gap-4 pb-8 pt-3">
         <View className="gap-1">
           <Text role="heading" className="text-2xl font-medium text-foreground">
             设置

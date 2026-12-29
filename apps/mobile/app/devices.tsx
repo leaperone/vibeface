@@ -47,8 +47,8 @@ export default function DevicesScreen() {
   )
 
   return (
-    <SafeAreaView edges={['left', 'right']} className="flex-1 bg-background">
-      <ScrollView className="flex-1 px-4" contentContainerClassName="gap-4 pb-10 pt-3">
+    <SafeAreaView edges={['left', 'right']} style={{ flex: 1 }}>
+      <ScrollView contentInsetAdjustmentBehavior="automatic" className="flex-1 px-4" contentContainerClassName="gap-4 pb-10 pt-3">
         <View className="flex-row items-center justify-between gap-2">
           <Text className="min-w-0 flex-1 text-xs text-secondary">
             查看当前设备组中的节点，管理允许的目录与执行代理

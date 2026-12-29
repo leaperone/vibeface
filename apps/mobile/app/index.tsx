@@ -45,8 +45,9 @@ export default function BotsHomeScreen() {
   const now = Date.now()
 
   return (
-    <SafeAreaView edges={['left', 'right']} className="flex-1 bg-background">
+    <SafeAreaView edges={['left', 'right']} style={{ flex: 1 }}>
       <ScrollView
+        contentInsetAdjustmentBehavior="automatic"
         className="flex-1 px-4"
         contentContainerClassName="gap-4 pb-10 pt-3"
         keyboardShouldPersistTaps="handled"

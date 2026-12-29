@@ -56,8 +56,9 @@ export default function LocalAssistantChatScreen() {
   }
 
   return (
-    <SafeAreaView edges={['left', 'right', 'bottom']} className="flex-1 bg-background">
+    <SafeAreaView edges={['left', 'right', 'bottom']} style={{ flex: 1 }}>
       <ScrollView
+        contentInsetAdjustmentBehavior="automatic"
         className="flex-1 px-4"
         contentContainerClassName="gap-4 pb-8 pt-3"
         keyboardShouldPersistTaps="handled"

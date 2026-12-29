@@ -235,10 +235,11 @@ export default function BotThreadScreen() {
     (composer.uncertain ? composer.reconciled : Boolean(composer.text.trim()))
 
   return (
-    <SafeAreaView edges={['left', 'right', 'bottom']} className="flex-1 bg-background">
+    <SafeAreaView edges={['left', 'right', 'bottom']} style={{ flex: 1 }}>
       <Stack.Screen
         options={{
           title: activeBot?.name ?? 'Bot 对话',
+          headerTransparent: false,
           headerRight: () =>
             activeBot ? (
               <Button
