@@ -601,6 +601,11 @@ function Write-Shim {
     [System.IO.File]::WriteAllText($Path, $body, (New-Object System.Text.UTF8Encoding($false)))
 }
 
+function Test-BinDirectoryOnPath {
+    param([string] $SearchPath, [string] $BinDir)
+    return @($SearchPath -split ';' | Where-Object { $_.TrimEnd('\') -eq $BinDir.TrimEnd('\') }).Count -gt 0
+}
+
 function Install-Release {
     param([string] $Channel, [string] $InstallRoot, [string] $BinDir, [switch] $Json)
     $previousJsonMode = $script:JsonMode
@@ -736,7 +741,7 @@ function Install-Release {
     "After initialization, stop the foreground Node and install the user service with automatic updates on the $Channel channel:"
     "  $shim service install"
     $path = [Environment]::GetEnvironmentVariable('Path', 'User')
-    if (-not $path -or ($path -split ';' | Where-Object { $_.TrimEnd('\') -eq $BinDir.TrimEnd('\') }).Count -eq 0) {
+    if (-not (Test-BinDirectoryOnPath -SearchPath $path -BinDir $BinDir)) {
         'Add your bin directory to this account''s search path, or use the full path above:'
         "  [Environment]::SetEnvironmentVariable('Path', `"$BinDir;`" + [Environment]::GetEnvironmentVariable('Path', 'User'), 'User')"
     }
@@ -747,6 +752,16 @@ function Install-Release {
 
 # Checks the parts that need no network: tag selection, archive refusal, and the shim.
 function Invoke-SelfTest {
+    foreach ($entry in @('', 'C:\other;C:\tools-old')) {
+        if (Test-BinDirectoryOnPath -SearchPath $entry -BinDir 'C:\tools') {
+            Fail 'self-test: missing bin directory detected on PATH'
+        }
+    }
+    foreach ($entry in @('C:\other;C:\Tools\', 'C:\tools;C:\tools')) {
+        if (-not (Test-BinDirectoryOnPath -SearchPath $entry -BinDir 'C:\tools')) {
+            Fail 'self-test: existing bin directory missed on PATH'
+        }
+    }
     $refs = @(
         'refs/tags/cli-v1.9.0', 'refs/tags/cli-v1.10.0',
         'refs/tags/core-v999.0.0', 'refs/tags/cli-v01.2.3', 'refs/tags/cli-v999.0.0-rc.1',
