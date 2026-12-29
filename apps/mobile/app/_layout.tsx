@@ -131,7 +131,7 @@ function Screens() {
           <Stack.Protected guard={ready}>
             <Stack.Screen name="index" options={(props) => ({ title: '消息', headerLargeTitle: true, ...viaTab(props) })} />
             <Stack.Screen name="new-bot" options={{ title: '新 Bot' }} />
-            <Stack.Screen name="bot/[botId]" options={{ title: 'Bot 对话' }} />
+            <Stack.Screen name="bot/[botId]" options={{ title: 'Bot 对话', headerStyle: { backgroundColor: background } }} />
             <Stack.Screen name="tickets" options={{ title: '工单' }} />
             <Stack.Screen name="devices" options={{ title: '设备' }} />
             <Stack.Screen name="chat" options={{ title: '本地助手' }} />
