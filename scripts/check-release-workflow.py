@@ -250,6 +250,14 @@ def check_helpers(helpers):
             step = block.split('      - ', 1)[0]
             require('artifact-ids:' in step and not re.search(r'^          (?:pattern|name):', step, re.M),
                     name + ' must download artifacts by immutable ID')
+    ios = helpers['release-ios.yml']
+    require('actions/cache/save@' not in ios and 'actions/cache@' not in ios,
+            'iOS release jobs must keep GitHub Actions caches read-only')
+    cache = ios.split('uses: ./.github/actions/ios-compilation-cache-key', 1)[-1].split('pnpm install', 1)[0]
+    require("runner.environment == 'github-hosted'" in cache and 'actions/cache/restore@' in cache
+            and 'key: ${{ steps.xcode-cas-key.outputs.key }}' in cache and 'restore-keys:' not in cache
+            and "steps.xcode-cas.outputs.cache-hit == 'true' && steps.xcode-cas-key.outputs.path || ''" in ios,
+            'only hosted iOS archives with an exact compilation cache hit may enable reuse')
     collect = helpers['release-collect.yml']
     require('artifact-ids: ${{ inputs.artifact_ids }}' in collect
             and 'ref: \'${{ inputs.source_sha }}\'' in collect
@@ -578,6 +586,10 @@ def self_test(entries, helpers, hourly, daily, deployment, deployment_entries):
         ('release-native.yml', 'scripts/ingest-local-macos.py', 'scripts/skip-ingest.py'),
         ('release-desktop.yml', '--sha256 "$LOCAL_MACOS_SHA256"', '--sha256 ""'),
         ('release-ios.yml', '--url "$LOCAL_MACOS_URL"', '--url ""'),
+        ('release-ios.yml', 'actions/cache/restore@', 'actions/cache/save@'),
+        ('release-ios.yml', "steps.xcode-cas.outputs.cache-hit == 'true'", 'true'),
+        ('release-ios.yml', "runner.environment == 'github-hosted'", 'true'),
+        ('release-ios.yml', 'key: ${{ steps.xcode-cas-key.outputs.key }}', 'key: generic'),
     ):
         candidate = helpers[filename].replace(before, after, 1)
         require(candidate != helpers[filename], 'helper mutation did not reach ' + filename)

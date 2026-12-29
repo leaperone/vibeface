@@ -63,6 +63,15 @@ jobs:
         run: |
           test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
           test "$(python3 -c 'import json; print(json.load(open("apps/mobile/app.json"))["expo"]["extra"]["releaseVersion"])')" = "$RELEASE_VERSION"
+      - uses: ./.github/actions/ios-compilation-cache-key
+        if: inputs.local_macos_url == '' && runner.os == 'macOS' && runner.environment == 'github-hosted' && steps.mac-cache.outputs.enabled != 'true'
+        id: xcode-cas-key
+      - uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25
+        if: steps.xcode-cas-key.outputs.key != ''
+        id: xcode-cas
+        with:
+          key: ${{ steps.xcode-cas-key.outputs.key }}
+          path: ${{ steps.xcode-cas-key.outputs.path }}
       - if: inputs.local_macos_url == ''
         run: pnpm install --frozen-lockfile
       - name: Build generic iOS device archive
@@ -71,6 +80,7 @@ jobs:
           SOURCE_SHA: ${{ inputs.source_sha }}
           RELEASE_VERSION: ${{ inputs.version }}
           IOS_DISTRIBUTION_METHOD: ${{ inputs.distribution_method }}
+          IOS_COMPILATION_CACHE_CAS_PATH: ${{ steps.xcode-cas.outputs.cache-hit == 'true' && steps.xcode-cas-key.outputs.path || '' }}
           IOS_CERTIFICATE_P12_BASE64: ${{ secrets.IOS_CERTIFICATE_P12_BASE64 }}
           IOS_CERTIFICATE_PASSWORD: ${{ secrets.IOS_CERTIFICATE_PASSWORD }}
           IOS_PROVISIONING_PROFILE_BASE64: ${{ secrets.IOS_PROVISIONING_PROFILE_BASE64 }}
