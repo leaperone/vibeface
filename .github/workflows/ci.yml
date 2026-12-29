@@ -126,10 +126,10 @@ jobs:
           node scripts/publish-npm.mjs --self-test
           node scripts/build-desktop.mjs --self-test
           node scripts/verify-desktop.mjs --self-test
-      - name: Check cross-client copy on affected changes
+      - name: Check cross-client copy on affected PRs and main
         if: github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref_type == 'branch')
         env:
-          COPY_BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+          COPY_BASE: ${{ github.event.pull_request.base.sha }}
         run: python3 -B scripts/check_copy.py
       - run: cargo fmt --all -- --check
 

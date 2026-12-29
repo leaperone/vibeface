@@ -12,7 +12,9 @@ from ci import changed_paths
 
 
 def affected(base, event):
-    if not base or base == "0" * 40:
+    # A main push may supersede a failed or cancelled run. Check the whole
+    # snapshot there without adding a plan dependency or extra permissions.
+    if event != "pull_request" or not base or base == "0" * 40:
         return True
     try:
         paths = changed_paths(base, "HEAD", event)

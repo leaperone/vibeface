@@ -217,19 +217,20 @@ def copy_check_self_test(quick):
     from unittest.mock import patch
     import check_copy
 
-    assert "github.event.pull_request.base.sha || github.event.before" in quick
+    assert "COPY_BASE: ${{ github.event.pull_request.base.sha }}" in quick
     assert "python3 -B scripts/check_copy.py" in quick
-    assert check_copy.affected("", "pull_request") and check_copy.affected("0" * 40, "push")
-    for event in ("pull_request", "push"):
-        for path in ("apps/app/src/lib/copy.test.ts", "apps/mobile/app/index.tsx", "apps/mobile/src/a.ts",
-                     "packages/client/src/b.ts", "pnpm-lock.yaml", "scripts/check_copy.py", ".github/workflows/ci.yml"):
-            with patch.object(check_copy, "changed_paths", return_value=[path]) as diff:
-                assert check_copy.affected("base", event)
-                diff.assert_called_once_with("base", "HEAD", event)
-        with patch.object(check_copy, "changed_paths", return_value=["README.md", "apps/core/src/main.rs"]):
-            assert not check_copy.affected("base", event)
-        with patch.object(check_copy, "changed_paths", side_effect=subprocess.CalledProcessError(1, "git")):
-            assert check_copy.affected("missing", event)
+    assert check_copy.affected("", "pull_request")
+    with patch.object(check_copy, "changed_paths", return_value=["README.md"]) as diff:
+        assert check_copy.affected("before", "push")
+        diff.assert_not_called()
+        assert not check_copy.affected("base", "pull_request")
+        diff.assert_called_once_with("base", "HEAD", "pull_request")
+    for path in ("apps/app/src/lib/copy.test.ts", "apps/mobile/app/index.tsx", "apps/mobile/src/a.ts",
+                 "packages/client/src/b.ts", "pnpm-lock.yaml", "scripts/check_copy.py", ".github/workflows/ci.yml"):
+        with patch.object(check_copy, "changed_paths", return_value=[path]):
+            assert check_copy.affected("base", "pull_request")
+    with patch.object(check_copy, "changed_paths", side_effect=subprocess.CalledProcessError(1, "git")):
+        assert check_copy.affected("missing", "pull_request")
     lock = (ROOT / "pnpm-lock.yaml").read_text()
     assert len(check_copy.typescript_pin(lock)[1]) == 64
     expect_failure(lambda: check_copy.typescript_pin(""))
