@@ -12,7 +12,8 @@ import {
   type ChatMessage,
 } from '@vibeface/client/assistant-chat.ts'
 import { useDevice } from '@vibeface/client/identity/context.tsx'
-import { useCallback, useState } from 'react'
+import { loadAssistantKey, removeAssistantKey, saveAssistantKey } from '@/platform/assistant-key'
+import { useCallback, useEffect, useState } from 'react'
 import { ScrollView, View } from 'react-native'
 import { SafeAreaView } from 'react-native-safe-area-context'
 
@@ -32,6 +33,45 @@ export default function LocalAssistantChatScreen() {
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
 
+  const [saved, setSaved] = useState(false)
+  const [pending, setPending] = useState(true)
+  const [unreadable, setUnreadable] = useState(false)
+
+  useEffect(() => {
+    let active = true
+    void loadAssistantKey().then(value => {
+      if (!active || !value) return
+      const { apiBaseUrl, apiModel } = value
+      setConfig(prev => ({ ...prev, apiBaseUrl, apiModel }))
+      setSaved(true)
+    }).catch(() => {
+      if (active) setUnreadable(true)
+    }).finally(() => { if (active) setPending(false) })
+    return () => { active = false }
+  }, [])
+
+  async function changeKey() {
+    if (pending || busy) return
+    setPending(true)
+    setError(null)
+    try {
+      if (saved || unreadable) {
+        await removeAssistantKey()
+        setSaved(false)
+        setUnreadable(false)
+        setConfig(prev => ({ ...prev, apiKey: '' }))
+      } else {
+        const fields = await saveAssistantKey(config)
+        setConfig(prev => ({ ...prev, ...fields, apiKey: '' }))
+        setSaved(true)
+      }
+    } catch {
+      setError(saved || unreadable ? '移除失败，请稍后重试。' : '保存失败，请检查 HTTPS 地址、模型和密钥。')
+    } finally {
+      setPending(false)
+    }
+  }
+
   const rpc = useCallback(
     (method: string, params: Record<string, unknown>) => ready!.rpc(method, params),
     [ready],
@@ -39,12 +79,21 @@ export default function LocalAssistantChatScreen() {
 
   async function onSend() {
     const content = draft.trim()
-    if (!content || busy) return
+    if (!content || busy || pending) return
     const next: ChatMessage[] = [...messages, { role: 'user', content }]
     setBusy(true)
     setError(null)
     try {
-      const reply = await sendAssistantMessage(config, next, ready ? rpc : undefined)
+      let request = config
+      if (config.mode === 'local_api_key' && saved) {
+        const value = await loadAssistantKey().catch(() => null)
+        if (!value || value.apiBaseUrl !== config.apiBaseUrl || value.apiModel !== config.apiModel) {
+          setError('本机配置已变化，请重新打开本地助手。')
+          return
+        }
+        request = { ...config, apiKey: value.apiKey }
+      }
+      const reply = await sendAssistantMessage(request, next, ready ? rpc : undefined)
       setMessages([...next, { role: 'assistant', content: reply }])
       setDraft('')
     } catch (err) {
@@ -69,7 +118,7 @@ export default function LocalAssistantChatScreen() {
               本地助手（仅本机）
             </Text>
             <Text className="text-xs text-muted">
-              独立于共享 Bot：对话仅存当前页面内存，不同步到设备组，不持久化模型密钥。
+              对话只保留在当前页面。发送时，所选服务会收到对话内容。
             </Text>
           </View>
           <Button variant="ghost" size="sm" onPress={() => setMessages([])}>
@@ -85,24 +134,54 @@ export default function LocalAssistantChatScreen() {
 
         {config.mode === 'local_api_key' ? (
           <Card>
-            <Input
-              placeholder="Base URL"
-              value={config.apiBaseUrl}
-              onChangeText={(apiBaseUrl) => setConfig((prev) => ({ ...prev, apiBaseUrl }))}
-            />
-            <Input
-              placeholder="模型"
-              value={config.apiModel}
-              onChangeText={(apiModel) => setConfig((prev) => ({ ...prev, apiModel }))}
-            />
-            <Input
-              placeholder="API Key（仅内存，不保存）"
-              secureTextEntry
-              autoCapitalize="none"
-              autoCorrect={false}
-              value={config.apiKey}
-              onChangeText={(apiKey) => setConfig((prev) => ({ ...prev, apiKey }))}
-            />
+            {pending ? <Text role="status" className="text-sm text-secondary">正在处理本机配置…</Text>
+              : saved || unreadable ? (
+                <>
+                  {unreadable ? (
+                    <Text role="alert" className="text-sm text-danger">读取失败，请重新打开本页，或移除本机配置后重新填写。</Text>
+                  ) : (
+                    <>
+                      <Text className="font-medium">{config.apiModel}</Text>
+                      <Text className="text-sm text-secondary">{config.apiBaseUrl}</Text>
+                      <Text className="text-xs text-muted">密钥已安全保存在本机，不同步到其他设备。</Text>
+                    </>
+                  )}
+                  <Button variant="secondary" size="sm" disabled={busy} onPress={changeKey}>
+                    <Text>移除本机配置</Text>
+                  </Button>
+                </>
+              ) : (
+                <>
+                  <Input
+                    accessibilityLabel="服务地址"
+                    placeholder="Base URL"
+                    value={config.apiBaseUrl}
+                    autoCapitalize="none"
+                    autoCorrect={false}
+                    onChangeText={(apiBaseUrl) => setConfig(prev => ({ ...prev, apiBaseUrl, apiKey: '' }))}
+                  />
+                  <Input
+                    accessibilityLabel="模型"
+                    placeholder="模型"
+                    autoCapitalize="none"
+                    autoCorrect={false}
+                    value={config.apiModel}
+                    onChangeText={(apiModel) => setConfig(prev => ({ ...prev, apiModel }))}
+                  />
+                  <Input
+                    accessibilityLabel="API Key"
+                    placeholder="API Key"
+                    secureTextEntry
+                    autoCapitalize="none"
+                    autoCorrect={false}
+                    value={config.apiKey}
+                    onChangeText={(apiKey) => setConfig(prev => ({ ...prev, apiKey }))}
+                  />
+                  <Button variant="secondary" size="sm" disabled={busy || !config.apiKey.trim()} onPress={changeKey}>
+                    <Text>安全保存到本机</Text>
+                  </Button>
+                </>
+              )}
           </Card>
         ) : (
           <Card>
@@ -137,7 +216,7 @@ export default function LocalAssistantChatScreen() {
         ))}
 
         <Textarea placeholder="仅在本机提问…" value={draft} onChangeText={setDraft} editable={!busy} />
-        <Button disabled={busy || !draft.trim()} onPress={() => void onSend()}>
+        <Button disabled={busy || pending || !draft.trim() || (config.mode === 'local_api_key' && !saved && !config.apiKey.trim())} onPress={() => void onSend()}>
           <Text>{busy ? '等待回复…' : '发送'}</Text>
         </Button>
       </ScrollView>
