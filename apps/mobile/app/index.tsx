@@ -102,21 +102,24 @@ export default function BotsHomeScreen() {
             const id = bot.bot_id
             const thread = state.threads[id]?.thread
             const last = thread?.messages.at(-1)
+            const stale = thread && bot.updated_at_ms > Math.max(thread.bot?.updated_at_ms ?? 0, last?.created_at_ms ?? 0)
+            const thinking = !stale && state.connected && state.selectedBotId === id && thread?.pending
             const draft = state.composers[id]
             const preview = draft?.uncertain ? '发送结果待确认'
               : draft?.sending ? '正在发送…'
               : draft?.text.trim() ? '草稿：' + draft.text.trim()
-              : thread?.pending ? '正在思考…'
+              : stale ? '轻点查看最新对话'
+              : thinking ? '正在思考…'
               : last ? (last.role === 'user' ? '你：' : '') + last.content
               : thread ? '还没有消息' : bot.project || '轻点继续对话'
             return (
               <Pressable accessibilityRole="button" onPress={() => router.push({ pathname: '/bot/[botId]', params: { botId: id } })}
                 className="min-h-16 flex-row items-center gap-3 rounded-control px-4 py-4 active:bg-surface-muted">
-                <BotFace bot={{ bot_id: id, avatar: null }} mood={thread?.pending ? 'thinking' : 'idle'} size={44} still={!visible.has(id)} />
+                <BotFace bot={{ bot_id: id, avatar: null }} mood={thinking ? 'thinking' : 'idle'} size={44} still={!visible.has(id)} />
                 <View className="min-w-0 flex-1 gap-1">
                   <View className="flex-row items-center gap-2">
                     <Text numberOfLines={1} className="min-w-0 flex-1 font-medium">{bot.name}</Text>
-                    <Text className="text-xs text-muted">{listTime(last?.created_at_ms ?? bot.updated_at_ms, now)}</Text>
+                    <Text className="text-xs text-muted">{listTime(Math.max(last?.created_at_ms ?? 0, bot.updated_at_ms), now)}</Text>
                   </View>
                   <Text numberOfLines={2} className="text-sm text-secondary">{preview}</Text>
                 </View>

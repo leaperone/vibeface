@@ -45,3 +45,18 @@ test('untrusted addresses and incomplete edits cannot replace a saved assistant'
   await assert.rejects(keys.saveAssistantKey({ ...settings, apiModel: '' }))
   assert.deepEqual({ ...await keys.loadAssistantKey() }, settings)
 })
+
+test('direct requests validate even after a failed save and never reuse a key at a different endpoint', async () => {
+  const keys = fixture()
+  const config = { ...settings, mode: 'local_api_key' as const, includeRecentTickets: false }
+  const insecure = { ...config, apiBaseUrl: 'http://example.com/v1' }
+  await assert.rejects(keys.saveAssistantKey(insecure))
+  await assert.rejects(keys.assistantRequest(insecure, false))
+  await keys.saveAssistantKey(config)
+  const blank = { ...config, apiKey: '' }
+  assert.equal((await keys.assistantRequest(blank, true)).apiKey, settings.apiKey)
+  await assert.rejects(keys.assistantRequest({ ...blank, apiBaseUrl: 'https://elsewhere.example/v1' }, true))
+  assert.equal((await keys.assistantRequest({ ...config, mode: 'node_agent' }, true)).apiKey, '')
+  await keys.removeAssistantKey()
+  await assert.rejects(keys.assistantRequest(blank, true))
+})

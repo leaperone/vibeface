@@ -71,3 +71,14 @@ test('draft and pending delivery previews take precedence over the last reply', 
     assert.ok(!row.some(item => item.props.children === '旧消息'))
   }
 })
+
+test('an outdated conversation does not show an old reply or an unverified live status', () => {
+  const bot = { bot_id: 'a', name: '林间', updated_at_ms: 300 }
+  const threads = { a: { thread: { bot: { updated_at_ms: 100 }, pending: 'turn', messages: [
+    { role: 'user', content: '旧消息', created_at_ms: 200 },
+  ] } } }
+  const { list } = inbox({ bots: [bot], threads, selectedBotId: 'b' })
+  const row = elements(list.renderItem({ item: bot }))
+  assert.ok(row.some(item => item.props.children === '轻点查看最新对话'))
+  assert.ok(!row.some(item => item.props.children === '正在思考…'))
+})

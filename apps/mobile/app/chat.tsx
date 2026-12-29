@@ -12,7 +12,7 @@ import {
   type ChatMessage,
 } from '@vibeface/client/assistant-chat.ts'
 import { useDevice } from '@vibeface/client/identity/context.tsx'
-import { loadAssistantKey, removeAssistantKey, saveAssistantKey } from '@/platform/assistant-key'
+import { assistantRequest, loadAssistantKey, removeAssistantKey, saveAssistantKey } from '@/platform/assistant-key'
 import { useCallback, useEffect, useState } from 'react'
 import { ScrollView, View } from 'react-native'
 import { SafeAreaView } from 'react-native-safe-area-context'
@@ -84,15 +84,7 @@ export default function LocalAssistantChatScreen() {
     setBusy(true)
     setError(null)
     try {
-      let request = config
-      if (config.mode === 'local_api_key' && saved) {
-        const value = await loadAssistantKey().catch(() => null)
-        if (!value || value.apiBaseUrl !== config.apiBaseUrl || value.apiModel !== config.apiModel) {
-          setError('本机配置已变化，请重新打开本地助手。')
-          return
-        }
-        request = { ...config, apiKey: value.apiKey }
-      }
+      const request = await assistantRequest(config, saved)
       const reply = await sendAssistantMessage(request, next, ready ? rpc : undefined)
       setMessages([...next, { role: 'assistant', content: reply }])
       setDraft('')

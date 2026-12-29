@@ -6,9 +6,11 @@ const storageKey = 'vibeface.local-assistant'
 type Credentials = Pick<AssistantConfig, 'apiBaseUrl' | 'apiModel' | 'apiKey'>
 
 function validated({ apiBaseUrl, apiModel, apiKey }: Credentials): Credentials {
-  const url = new URL(apiBaseUrl.trim())
+  let url: URL
+  try { url = new URL(apiBaseUrl.trim()) }
+  catch { throw new Error('请填写完整的 HTTPS 服务地址。') }
   if (url.protocol !== 'https:' || url.username || url.password || url.search || url.hash ||
-    !apiModel.trim() || !apiKey.trim()) throw new Error('Invalid local assistant settings')
+    !apiModel.trim() || !apiKey.trim()) throw new Error('请检查 HTTPS 服务地址、模型和密钥。')
   return { apiBaseUrl: url.href.replace(/\/+$/, ''), apiModel: apiModel.trim(), apiKey: apiKey.trim() }
 }
 
@@ -27,4 +29,14 @@ export async function loadAssistantKey() {
 
 export function removeAssistantKey() {
   return SecureStore.deleteItemAsync(storageKey)
+}
+
+export async function assistantRequest(config: AssistantConfig, saved: boolean): Promise<AssistantConfig> {
+  if (config.mode !== 'local_api_key') return { ...config, apiKey: '' }
+  if (!saved) return { ...config, ...validated(config) }
+  const value = await loadAssistantKey().catch(() => null)
+  if (!value || value.apiBaseUrl !== config.apiBaseUrl || value.apiModel !== config.apiModel) {
+    throw new Error('本机配置已变化，请重新打开本地助手。')
+  }
+  return { ...config, apiKey: value.apiKey }
 }
