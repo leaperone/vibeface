@@ -167,6 +167,15 @@ echo "iOS pods: $((SECONDS - phase_start))s"
 phase_start=$SECONDS
 mkdir -p "$(dirname "$archive")"
 rm -rf "$archive"
+cache_args=()
+cache_path="${IOS_COMPILATION_CACHE_CAS_PATH:-}"
+if [[ "$cache_path" == /* && -d "$cache_path" && ! -L "$cache_path" ]]; then
+  cache_args=(
+    COMPILATION_CACHE_ENABLE_CACHING=YES
+    "COMPILATION_CACHE_CAS_PATH=$cache_path"
+    COMPILATION_CACHE_ENABLE_DIAGNOSTIC_REMARKS=YES
+  )
+fi
 signing_args=()
 if (( configured == 0 )); then
   signing_args=(CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY='')
@@ -179,6 +188,7 @@ xcodebuild \
   -archivePath "$archive" \
   -showBuildTimingSummary \
   ARCHS=arm64 \
+  ${cache_args[@]+"${cache_args[@]}"} \
   ${signing_args[@]+"${signing_args[@]}"} \
   archive
 echo "iOS device archive: $((SECONDS - phase_start))s"

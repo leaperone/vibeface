@@ -33,7 +33,7 @@ description: 查看 Vibeface CI 如何按改动范围选择检查。
 | `npm-publish.yml` | Release / npm | CLI 发布调用、手动 | 核对原始 CLI npm artifact；stable、rc、hourly 分别使用 latest、rc、hourly；手动默认只验证 |
 | `prewarm-core.yml` | Cache / Core release dependencies | 依赖相关路径的 main push、每日定时 | 预热 Linux、Windows、macOS 的 Core 依赖和 macOS 的 CLI 依赖，Tag 发布读取 main 的缓存 |
 | `prewarm-desktop-windows.yml` | Cache / Desktop release dependencies | 相关路径的 main push、每日定时 | 预热 Windows 与 macOS Desktop 依赖 |
-| `prewarm-mobile.yml` | Cache / Mobile release dependencies | 相关路径的 main push | 预热 Android 和 iOS 原生依赖、Gradle 和 CocoaPods 下载 |
+| `prewarm-mobile.yml` | Cache / Mobile release dependencies | 相关路径的 main push | 预热 Android 和 iOS 原生依赖、Gradle、CocoaPods 下载及 iOS Pods 编译缓存 |
 | `deploy-node.yml`、`deploy-app.yml`、`deploy-www.yml` | Deploy / Node、Web App、Website | 自动派发或手动 | 分别消费 Core、App、www 的精确已发布 Tag；手动 `apply=false` 默认构建验证与排练 |
 
 `_ci-crypto.yml` 与 `_ci-web.yml` 仅供复用，不是手动入口。发布入口复用 `release-collect.yml`、`release-publish.yml` 和 `release-deploy.yml`，制品按不可变 artifact ID 传递。手动发布默认只构建，真正发布要求现存精确 Tag 和显式 `publish=true`。部署入口统一调用 `deploy-services.yml`，由它持有全局部署锁。`ci.yml` 的 `package_policy` 仅供复用调用，允许 `standard` 或 `linux-native`；公开手动 Core 入口没有模式参数。
@@ -304,7 +304,9 @@ Rust 缓存命中不表示当前 workspace 无需编译。每次仍由 Cargo 核
 
 当前 pinned `rust-cache` 主要保存第三方依赖，未启用 `cache-workspace-crates`。单独打开该选项仍不能保证新 checkout 复用本项目产物：Cargo 会因源码文件时间更新而重编，而且精确命中的不可变缓存不会追加保存。这里保留现有配置，不通过改写源码时间绕过 Cargo 的失效检查。
 
-发布机器人自动启动的 Hourly 构建使用 GitHub 托管的 `macos-15`（iOS 为 `macos-26`）；人工触发的构建与 Stable/RC 运行在 Hayabuild，PR 不使用 Hayabuild。判断依据是 `github.triggering_actor` 以 `[bot]` 结尾且版本带 `-hourly.`，因此人工重跑这些 run 的失败任务也会改在 Hayabuild 上执行；GitHub 托管的 macOS 发布任务读取 main 写入的缓存。未命中时照常编译。CLI 组包和 Desktop 在缺少 gh 的 macOS ARM64 运行器上下载固定版本并核对 SHA256。iOS 的 Rust xcframework 用 `/usr/bin/xcodebuild` 生成，因为 Hayabuild 的 xcodebuild shim 会给 `-create-xcframework` 加上 `-derivedDataPath`；archive 仍经 shim 使用其 DerivedData 缓存。Hayabuild 的 job 在一次性 VM 中运行，`$CI_CACHE_DIR` 是账号专属、按仓库区分、跨 job 保留的本地 APFS 缓存盘。`hayabuild-cargo-cache` 动作在 setup-rust 之前把 `CARGO_HOME`、`RUSTUP_HOME` 放到该盘，并把仓库的 `target` 链接到盘上按构建类型命名的目录，工具链、依赖和产物都直接复用；所有构建类型的产物合计超过 40 GB 时整体清空重建，工具链与依赖目录不设上限。本仓库任何在 Hayabuild 上运行的 job 都会写该盘，且 `cargo-home/bin` 位于 PATH 最前，签名发布因此信任同仓库分支。Hayabuild 上不使用 rust-cache。缓存按 Mac 各存一份，同一账号并发的第二个 job 也用另一块盘，这两种情况首次冷构建。
+发布机器人自动启动的 Hourly 构建使用 GitHub 托管的 `macos-15`（iOS 为 `macos-26`）；手动发布默认使用 Hayabuild，也可通过 `macos_mode` 选择 GitHub 托管、本机 runner 或本机上传。PR 不使用 Hayabuild。判断依据是 `github.triggering_actor` 以 `[bot]` 结尾且版本带 `-hourly.`，因此人工重跑这些 run 的失败任务也会改在 Hayabuild 上执行；GitHub 托管的 macOS 发布任务读取 main 写入的缓存。未命中时照常编译。CLI 组包和 Desktop 在缺少 gh 的 macOS ARM64 运行器上下载固定版本并核对 SHA256。iOS 的 Rust xcframework 用 `/usr/bin/xcodebuild` 生成，因为 Hayabuild 的 xcodebuild shim 会给 `-create-xcframework` 加上 `-derivedDataPath`；archive 仍经 shim 使用其 DerivedData 缓存。Hayabuild 的 job 在一次性 VM 中运行，`$CI_CACHE_DIR` 是账号专属、按仓库区分、跨 job 保留的本地 APFS 缓存盘。`hayabuild-cargo-cache` 动作在 setup-rust 之前把 `CARGO_HOME`、`RUSTUP_HOME` 放到该盘，并把仓库的 `target` 链接到盘上按构建类型命名的目录，工具链、依赖和产物都直接复用；所有构建类型的产物合计超过 40 GB 时整体清空重建，工具链与依赖目录不设上限。本仓库任何在 Hayabuild 上运行的 job 都会写该盘，且 `cargo-home/bin` 位于 PATH 最前，签名发布因此信任同仓库分支。Hayabuild 上不使用 rust-cache。缓存按 Mac 各存一份，同一账号并发的第二个 job 也用另一块盘，这两种情况首次冷构建。
+
+GitHub 托管的 iOS 发布任务只读取 main 预热的 Xcode 编译缓存。预热任务在新缓存键首次出现时归档 `Pods-Vibeface`，仅保存编译缓存目录。缓存键区分 Xcode 构建版本、runner 架构及移动端依赖。只有精确命中时才启用复用，Xcode 仍按每个编译任务的实际输入判断能否复用。未命中时按原流程归档。发布时检查缓存恢复耗时、Xcode 的 `cacheable tasks` 命中统计和 `iOS device archive` 耗时。主 App、分享扩展、签名与归档校验保持原流程。
 
 Android 使用官方 Gradle 缓存动作和 Gradle build cache，保留 `arm64-v8a` 与 `x86_64` 的 release 构建。Gradle 缓存由默认分支预热，Tag 只读。iOS 分开记录原生库、Expo 预构建、Pods 和设备归档耗时。缓存命中仍需执行原构建和制品检查，不能替代本次提交的验收。
 

@@ -1,0 +1,30 @@
+name: Compute iOS compilation cache key
+description: >-
+  Resolve the exact Xcode compilation cache key and isolated CAS path shared by
+  GitHub-hosted iOS prewarm and release jobs.
+outputs:
+  key:
+    description: Exact GitHub Actions cache key for the Xcode compilation cache
+    value: ${{ steps.cache-key.outputs.key }}
+  path:
+    description: Isolated COMPILATION_CACHE_CAS_PATH directory under runner.temp
+    value: ${{ steps.cache-key.outputs.path }}
+runs:
+  using: composite
+  steps:
+    - name: Compute exact Xcode compilation cache key and CAS path
+      id: cache-key
+      shell: bash
+      env:
+        TARGET_ARCH: ${{ runner.arch }}
+        DEPS_HASH: ${{ hashFiles('pnpm-lock.yaml', 'apps/mobile/package.json') }}
+        CAS_PATH: ${{ runner.temp }}/xcode-compilation-cache
+      run: |
+        set -euo pipefail
+        xcode_build="$(/usr/bin/xcodebuild -version | awk '/^Build version / { print $3; exit }')"
+        [[ "$xcode_build" =~ ^[A-Za-z0-9]+$ && "$DEPS_HASH" =~ ^[0-9a-f]{64}$ ]] || {
+          echo 'Cannot identify the Xcode build or iOS dependency hash' >&2
+          exit 1
+        }
+        echo "key=ios-xcode-cas-v1-$xcode_build-$TARGET_ARCH-$DEPS_HASH" >> "$GITHUB_OUTPUT"
+        echo "path=$CAS_PATH" >> "$GITHUB_OUTPUT"

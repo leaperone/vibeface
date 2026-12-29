@@ -7,6 +7,7 @@ on:
       - apps/mobile/package.json
       - apps/mobile/plugins/**
       - packages/secure-native/**
+      - .github/actions/ios-compilation-cache-key/action.yml
       - .github/actions/setup-js/action.yml
       - .github/actions/setup-rust/action.yml
       - Cargo.lock
@@ -46,7 +47,7 @@ jobs:
           bash "$GITHUB_WORKSPACE/scripts/build-mobile-gradle.sh" :app:checkReleaseAarMetadata --build-cache -PreactNativeArchitectures=arm64-v8a,x86_64
   ios:
     runs-on: macos-26
-    timeout-minutes: 40
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with: {persist-credentials: false}
@@ -60,6 +61,14 @@ jobs:
         with:
           key: ios-pods-v1-${{ runner.arch }}-${{ hashFiles('pnpm-lock.yaml', 'apps/mobile/package.json') }}
           path: ~/Library/Caches/CocoaPods/Pods
+      - uses: ./.github/actions/ios-compilation-cache-key
+        id: xcode-cas-key
+      - uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25
+        id: xcode-cas-lookup
+        with:
+          key: ${{ steps.xcode-cas-key.outputs.key }}
+          path: ${{ steps.xcode-cas-key.outputs.path }}
+          lookup-only: true
       - name: Prepare iOS libraries and CocoaPods downloads
         run: |
           pnpm install --frozen-lockfile
@@ -68,3 +77,33 @@ jobs:
           npx expo prebuild --platform ios --no-install
           cd ios
           pod install
+      - name: Prewarm Xcode compilation cache for iOS Pods
+        if: steps.xcode-cas-lookup.outputs.cache-hit != 'true'
+        env:
+          CAS_PATH: ${{ steps.xcode-cas-key.outputs.path }}
+          TEMP_ARCHIVE_PATH: ${{ runner.temp }}/ios-pods-prewarm.xcarchive
+        run: |
+          set -euo pipefail
+          mkdir -p "$CAS_PATH"
+          cd apps/mobile
+          xcodebuild \
+            -workspace ios/Vibeface.xcworkspace \
+            -scheme Pods-Vibeface \
+            -configuration Release \
+            -destination 'generic/platform=iOS' \
+            -archivePath "$TEMP_ARCHIVE_PATH" \
+            -showBuildTimingSummary \
+            ARCHS=arm64 \
+            COMPILATION_CACHE_ENABLE_CACHING=YES \
+            "COMPILATION_CACHE_CAS_PATH=$CAS_PATH" \
+            COMPILATION_CACHE_ENABLE_DIAGNOSTIC_REMARKS=YES \
+            archive
+          if [[ -z "$(find "$CAS_PATH" -type f -size +0c -print -quit)" ]]; then
+            echo 'Xcode compilation cache directory is empty after Pods prewarm' >&2
+            exit 1
+          fi
+      - uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25
+        if: steps.xcode-cas-lookup.outputs.cache-hit != 'true'
+        with:
+          key: ${{ steps.xcode-cas-key.outputs.key }}
+          path: ${{ steps.xcode-cas-key.outputs.path }}
