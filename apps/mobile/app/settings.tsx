@@ -15,14 +15,14 @@ export default function SettingsScreen() {
           <Text role="heading" className="text-2xl font-medium text-foreground">
             设置
           </Text>
-          <Text className="text-sm text-secondary">管理当前个人网络和可执行设备。</Text>
+          <Text className="text-sm text-secondary">查看网络连接和已加入的设备。</Text>
         </View>
 
         <SettingsSection title="网络">
           <Card>
             <View className="flex-row items-center justify-between gap-3">
               <View className="min-w-0 flex-1 gap-1">
-                <Text className="text-sm font-medium text-foreground">当前个人网络</Text>
+                <Text className="text-sm font-medium text-foreground">当前网络</Text>
                 <Text className="text-xs text-secondary">
                   {ready ? `网络 ID · ${ready.principal.network_id.slice(0, 12)}…` : '尚未连接到网络'}
                 </Text>

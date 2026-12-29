@@ -92,7 +92,7 @@ export default function BotsHomeScreen() {
 
         <Card className="gap-3">
           <View className="flex-row items-center justify-between gap-2">
-            <Text className="text-sm font-medium text-foreground">工作台</Text>
+            <Text className="text-sm font-medium text-foreground">概览</Text>
             <Text className={`text-xs font-medium ${state.connected ? 'text-success' : 'text-warning'}`}>
               {state.connected ? '已连接' : '等待连接'}
             </Text>
