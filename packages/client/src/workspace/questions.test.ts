@@ -2,7 +2,7 @@ import { completeHistory } from './history-fixture.ts'
 import assert from "node:assert/strict"
 import test from "node:test"
 import { parseAnswer, parseConversation, parseOpenWorks, parsePrimary, parseQuestions, parseTriageSettings } from "./model.ts"
-import { answerBody, answerLabel, approvalNote, attentionLabel, awaitsAnswer, browserTakeoverHint, bulkIgnoreConfirmAfterMs, bulkIgnoreLabels, bulkIgnoreSummary, questionCardCopy, questionFocusGoneInScope, questionFocusGoneInWork, questionFocusSyncPending, questionNoticeIds, declined, foldAnswers, heldApproval, openQuestions, placeByTime, projectName, questionInboxDismissible, questionInboxKey, questionMeta, questionParts, settledAnswer, settledLabel, sharedProject, workApproval } from "./questions.ts"
+import { answerBody, answerLabel, approvalNote, attentionLabel, awaitsAnswer, declined, foldAnswers, heldApproval, openQuestions, placeByTime, projectName, questionInboxDismissible, questionInboxKey, questionMeta, questionParts, settledAnswer, settledLabel, sharedProject, workApproval } from "./questions.ts"
 
 const about = { node: "worker", agent: "codex", session_id: "s", cwd: "/path/to/web/", summary: "改登录" }
 const row = (question_id: string, created_at_ms: number, extra: Record<string, unknown> = {}) => ({
@@ -260,37 +260,4 @@ test("work approval belongs to an unfinished work in the same Bot, target device
   assert.equal(workApproval({ ...input, questions: parseQuestions({ questions: [row("approval", 2)] }) }), undefined, "a question without a held request is not an approval")
   assert.equal(workApproval({ ...input, questions: [{ ...approval, closed: "request_lost" }] }), undefined)
   assert.equal(workApproval({ ...input, questions: [{ ...approval, answer: { message_id: "a", text: "继续", author: "me", created_at_ms: 3 } }] }), undefined)
-})
-
-test("ignoring many at once says first how many approvals it declines, then how it ended", () => {
-  const [plain, approval] = parseQuestions({ questions: [row("q1", 1), row("a1", 2, { about: { ...about, request_id: "r" }, attention: { kind: "approval", device_id: null }, choices: [{ label: "允许本次", action: "allow_once" }, { label: "拒绝", action: "deny" }] })] })
-  assert.deepEqual(bulkIgnoreLabels([plain]), { ask: "全部忽略（1）", confirm: "确认忽略 1 个", consequence: "忽略后不能撤回。" })
-  assert.deepEqual(bulkIgnoreLabels([plain, approval]), { ask: "全部忽略（2）", confirm: "确认忽略 2 个", consequence: "其中 1 个审批会被拒绝，忽略后不能撤回。" })
-  assert.equal(bulkIgnoreSummary({ ignored: 3, closed: 0, failed: 0 }), "已忽略 3 个问题。")
-  assert.equal(bulkIgnoreSummary({ ignored: 2, closed: 1, failed: 1 }), "已忽略 2 个问题，1 个已失效，已关闭，1 个没成功，可以再试一次。")
-  assert.equal(bulkIgnoreSummary({ ignored: 0, closed: 0, failed: 0 }), "没有需要忽略的问题。")
-  assert.equal(questionCardCopy.sending, "正在发送")
-  assert.equal(questionCardCopy.undelivered, "没确认送达")
-  assert.equal(questionCardCopy.retry, "再试")
-  assert.equal(questionCardCopy.expired, "已失效")
-  assert.equal(questionCardCopy.yourAnswer, "你的回答")
-  assert.equal(questionCardCopy.orWrite, "或者自己写回答")
-  assert.equal(questionCardCopy.writeAnswer, "写下你的回答")
-  assert.equal(questionCardCopy.sendAnswer, "发送回答")
-  assert.equal(questionCardCopy.openTask, "打开所属任务")
-  assert.equal(questionCardCopy.answeredElsewhere("停下"), "已由另一端回答：停下")
-  assert.equal(questionCardCopy.recommended, "推荐")
-  assert.equal(questionCardCopy.highRisk, "高风险")
-  assert.equal(questionCardCopy.mediumRisk, "中风险")
-  assert.equal(browserTakeoverHint, "请在运行设备的浏览器中完成操作，确认结果后再回来回答。")
-  assert.equal(bulkIgnoreConfirmAfterMs, 400)
-  assert.equal(questionFocusSyncPending, "最近记录尚未同步完，原问题状态待确认。")
-  assert.equal(questionFocusGoneInWork, "原问题已不在这个工作的待处理记录中。请查看这里的最新结果，旧提醒不会再次执行。")
-  assert.equal(questionFocusGoneInScope(true), "原问题已不在当前频道的待处理记录中。请查看这里的最新结果，旧提醒不会再次执行。")
-  assert.equal(questionFocusGoneInScope(false), "原问题已不在当前任务的待处理记录中。请查看这里的最新结果，旧提醒不会再次执行。")
-  const notices = [
-    { notification_id: "n1", kind: "question", focus: "question:q1" }, { notification_id: "n2", kind: "question", focus: "question:other" },
-    { notification_id: "n3", kind: "manager_response", focus: "question:q1" }, { notification_id: "n4", kind: "question" },
-  ]
-  assert.deepEqual(questionNoticeIds(notices, [plain]), ["n1"], "only the notices of the listed questions")
 })

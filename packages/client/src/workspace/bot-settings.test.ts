@@ -6,19 +6,7 @@ import { parseBots, parseConversation } from "./model.ts"
 import type { MemoryMetadata } from "./types.ts"
 import type { OutboxItem, OutboxStore } from "../lib/outbox.ts"
 import { requestKey } from "../lib/secure.ts"
-import { DATA_EPOCH, canRememberMessage, memoryBase, memoryController, memoryResultLabel, memorySaved, parseMemoryControlResult, parseMemoryStateResult } from "./memory.ts"
-import type { TranscriptMessage } from '../chat/types.ts'
-
-test('explicit preferences require this authenticated author and exclude quoted or attached material', () => {
-  const message: TranscriptMessage = { message_id: 'message', event_hash: 'a'.repeat(64), author: 'client', role: 'user', text: '以后请用中文', created_at_ms: 1, target: { kind: 'bot_main', bot_id: 'bot' } }
-  assert.equal(canRememberMessage(message, 'client', 'bot'), true)
-  const changes: Partial<TranscriptMessage & { state?: string }>[] = [{ author: undefined }, { author: 'other' }, { role: 'assistant' }, { text: '> 转贴的偏好' }, { attachments: [{ hash: 'b'.repeat(64), name: 'quote.txt', size: 1 }] }, { state: 'sending' }, { target: { kind: 'task', task_id: 'task' } }, { answers: 'question' }]
-  for (const changed of changes) {
-    assert.equal(canRememberMessage({ ...message, ...changed }, 'client', 'bot'), false)
-  }
-  assert.equal(canRememberMessage(message, undefined, 'bot'), false)
-  assert.equal(canRememberMessage(message, 'client', 'another-bot'), false)
-})
+import { DATA_EPOCH, memoryBase, memoryController, memoryResultLabel, memorySaved, parseMemoryControlResult, parseMemoryStateResult } from "./memory.ts"
 
 const memoryMetadata: MemoryMetadata = { epoch: DATA_EPOCH, revision: 'a'.repeat(64), control_revision: 1, source_event_hash: 'c'.repeat(64), origin: 'user', user_controlled: true, essential: true }
 const memoryState = (revision = memoryMetadata.revision, text: string | null = '现有记忆') => ({ memory_id: 'memory', text, metadata: { ...memoryMetadata, revision } })

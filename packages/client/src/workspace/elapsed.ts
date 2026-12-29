@@ -9,24 +9,6 @@ export function elapsedLabel(ms: number): string {
   return `${Math.floor(minutes / 60)} 小时 ${minutes % 60} 分`
 }
 
-/**
- * How long a task has run, from its dispatch to its result, or to now while `active`; null without a dispatch time,
- * or when it ended without a result time.
- */
-export function useElapsed(start: number | null | undefined, end: number | null | undefined, active: boolean): string | null {
-  const running = start != null && end == null && active
-  const [now, setNow] = useState(Date.now)
-  useEffect(() => {
-    if (!running) return
-    setNow(Date.now())
-    const timer = setInterval(() => setNow(Date.now()), 1000)
-    return () => clearInterval(timer)
-  }, [running])
-  if (start == null) return null
-  if (end != null) return elapsedLabel(end - start)
-  return running ? elapsedLabel(now - start) : null
-}
-
 /** The current time by this device's clock, refreshed every `everyMs` while `active`. */
 export function useNow(everyMs: number, active: boolean): number {
   const [now, setNow] = useState(Date.now)
