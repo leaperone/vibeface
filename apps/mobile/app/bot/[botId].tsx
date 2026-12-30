@@ -135,7 +135,7 @@ export default function BotThreadScreen() {
 
   const handleLayout = useCallback((event: LayoutChangeEvent) => {
     const height = event.nativeEvent.layout.height
-    if (layoutHeightRef.current && height < layoutHeightRef.current && nearBottomRef.current) {
+    if (layoutHeightRef.current && height < layoutHeightRef.current && nearBottomRef.current && input.current?.isFocused()) {
       scrollRef.current?.scrollToEnd({ animated: false })
     }
     layoutHeightRef.current = height
@@ -345,7 +345,9 @@ export default function BotThreadScreen() {
               onRefreshNodes={() => void store.refreshNodes()}
             />
           </ScrollView>
-        ) : (
+        ) : null}
+        {/* Keep proposal edits and scroll position mounted while settings cover the conversation. */}
+        <View style={{ flex: 1, display: editing && activeBot ? 'none' : 'flex' }}>
           <ScreenFaces>
             <View className="relative flex-1">
               <ScrollView
@@ -601,7 +603,7 @@ export default function BotThreadScreen() {
               </View>
             ) : null}
           </ScreenFaces>
-        )}
+        </View>
       </ChatLayout>
     </SafeAreaView>
   )
