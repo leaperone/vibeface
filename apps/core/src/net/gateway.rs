@@ -53,6 +53,7 @@ const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const INBOUND_PEER_TIMEOUT: Duration = Duration::from_secs(30);
 const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(25);
 const IDLE_TIMEOUT: Duration = Duration::from_secs(75);
+const WS_SEND_TIMEOUT: Duration = Duration::from_secs(30);
 const DISCOVER_INTERVAL: Duration = Duration::from_secs(60);
 const DISCOVER_MIN_GAP: Duration = Duration::from_secs(2);
 const CLOCK_SKEW_MS: u64 = 300_000;
@@ -296,8 +297,20 @@ impl Drop for GatewayClientStream {
     }
 }
 
+struct AbortOnDrop(tokio::task::JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
 enum HubRoute {
-    LocalClient(mpsc::Sender<Option<Vec<u8>>>),
+    LocalClient {
+        tx: mpsc::Sender<Option<Vec<u8>>>,
+        #[allow(dead_code)]
+        permit: tokio::sync::OwnedSemaphorePermit,
+    },
     Peer {
         peer: Weak<AttachedPeer>,
         peer_tx: mpsc::Sender<Vec<u8>>,
@@ -349,7 +362,7 @@ impl AttachedPeer {
         let routes = std::mem::take(&mut *self.streams.lock().expect("streams"));
         for (_, route) in routes {
             match route {
-                HubRoute::LocalClient(tx) => {
+                HubRoute::LocalClient { tx, .. } => {
                     let _ = tx.try_send(None);
                 }
                 HubRoute::Peer {
@@ -537,6 +550,11 @@ impl GatewayHub {
             .get(target)
             .cloned()
             .context("target node is not attached")?;
+        let permit = self
+            .active_streams
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| anyhow!("gateway stream capacity reached"))?;
         let stream_id = peer.alloc_stream_id();
         let (in_tx, in_rx) = mpsc::channel(STREAM_QUEUE_DEPTH);
         {
@@ -545,7 +563,7 @@ impl GatewayHub {
                 streams.len() < MAX_STREAMS_PER_NODE,
                 "target node has too many relayed streams"
             );
-            streams.insert(stream_id, HubRoute::LocalClient(in_tx));
+            streams.insert(stream_id, HubRoute::LocalClient { tx: in_tx, permit });
         }
         let frame = encode_frame(KIND_OPEN_CLIENT, stream_id, b"")?;
         if peer.tx.send(frame).await.is_err() {
@@ -671,7 +689,7 @@ impl GatewayHub {
             .context("registered ack send timed out")??;
         tracing::info!(event = "gateway.node_attached", peer = %device_id);
 
-        let writer = tokio::spawn(async move {
+        let _writer = AbortOnDrop(tokio::spawn(async move {
             let mut ping = tokio::time::interval(KEEPALIVE_INTERVAL);
             ping.tick().await;
             loop {
@@ -679,23 +697,41 @@ impl GatewayHub {
                     biased;
                     frame = out_rx.recv() => match frame {
                         Some(bytes) => {
-                            if ws_tx.send(AxumMessage::Binary(bytes.into())).await.is_err() {
+                            if !matches!(
+                                tokio::time::timeout(
+                                    WS_SEND_TIMEOUT,
+                                    ws_tx.send(AxumMessage::Binary(bytes.into())),
+                                )
+                                .await,
+                                Ok(Ok(()))
+                            ) {
                                 return;
                             }
                         }
                         None => {
-                            let _ = ws_tx.send(AxumMessage::Close(None)).await;
+                            let _ = tokio::time::timeout(
+                                WS_SEND_TIMEOUT,
+                                ws_tx.send(AxumMessage::Close(None)),
+                            )
+                            .await;
                             return;
                         }
                     },
                     _ = ping.tick() => {
-                        if ws_tx.send(AxumMessage::Ping(Vec::new().into())).await.is_err() {
+                        if !matches!(
+                            tokio::time::timeout(
+                                WS_SEND_TIMEOUT,
+                                ws_tx.send(AxumMessage::Ping(Vec::new().into())),
+                            )
+                            .await,
+                            Ok(Ok(()))
+                        ) {
                             return;
                         }
                     }
                 }
             }
-        });
+        }));
 
         let result: Result<()> = loop {
             tokio::select! {
@@ -720,7 +756,7 @@ impl GatewayHub {
             }
         };
 
-        writer.abort();
+        drop(_writer);
         peer.fail_all();
         result
     }
@@ -749,7 +785,7 @@ impl GatewayHub {
                 let route = {
                     let streams = source.streams.lock().expect("streams");
                     match streams.get(&stream_id) {
-                        Some(HubRoute::LocalClient(tx)) => Some((Some(tx.clone()), None)),
+                        Some(HubRoute::LocalClient { tx, .. }) => Some((Some(tx.clone()), None)),
                         Some(HubRoute::Peer {
                             peer,
                             peer_tx,
@@ -792,7 +828,7 @@ impl GatewayHub {
                 let removed = source.streams.lock().expect("streams").remove(&stream_id);
                 if let Some(route) = removed {
                     match route {
-                        HubRoute::LocalClient(tx) => {
+                        HubRoute::LocalClient { tx, .. } => {
                             let _ = tx.try_send(None);
                         }
                         HubRoute::Peer {
@@ -1319,7 +1355,7 @@ impl GatewayClient {
         tracing::info!(event = "gateway.attached", url = %ws_url, gateway = %challenge.gateway_id);
         node.wake_sync_all();
 
-        let writer = tokio::spawn(async move {
+        let _writer = AbortOnDrop(tokio::spawn(async move {
             let mut ping = tokio::time::interval(KEEPALIVE_INTERVAL);
             ping.tick().await;
             loop {
@@ -1327,27 +1363,45 @@ impl GatewayClient {
                     biased;
                     frame = out_rx.recv() => match frame {
                         Some(bytes) => {
-                            if ws_tx.send(TungMessage::Binary(bytes.into())).await.is_err() {
+                            if !matches!(
+                                tokio::time::timeout(
+                                    WS_SEND_TIMEOUT,
+                                    ws_tx.send(TungMessage::Binary(bytes.into())),
+                                )
+                                .await,
+                                Ok(Ok(()))
+                            ) {
                                 return;
                             }
                         }
                         None => {
-                            let _ = ws_tx.send(TungMessage::Close(None)).await;
+                            let _ = tokio::time::timeout(
+                                WS_SEND_TIMEOUT,
+                                ws_tx.send(TungMessage::Close(None)),
+                            )
+                            .await;
                             return;
                         }
                     },
                     _ = ping.tick() => {
-                        if ws_tx.send(TungMessage::Ping(Vec::new().into())).await.is_err() {
+                        if !matches!(
+                            tokio::time::timeout(
+                                WS_SEND_TIMEOUT,
+                                ws_tx.send(TungMessage::Ping(Vec::new().into())),
+                            )
+                            .await,
+                            Ok(Ok(()))
+                        ) {
                             return;
                         }
                     }
                 }
             }
-        });
+        }));
 
         let discover_node = node.clone();
         let discover_conn = conn.clone();
-        let discover_task = tokio::spawn(async move {
+        let _discover_task = AbortOnDrop(tokio::spawn(async move {
             let mut tick = tokio::time::interval(DISCOVER_INTERVAL);
             loop {
                 tick.tick().await;
@@ -1363,7 +1417,7 @@ impl GatewayClient {
                     return;
                 }
             }
-        });
+        }));
 
         let result: Result<()> = loop {
             match tokio::time::timeout(IDLE_TIMEOUT, ws_rx.next()).await {
@@ -1381,8 +1435,8 @@ impl GatewayClient {
             }
         };
 
-        discover_task.abort();
-        writer.abort();
+        drop(_discover_task);
+        drop(_writer);
         conn.fail_all();
         *self.conn.write().expect("conn") = None;
         result

@@ -647,7 +647,7 @@ async fn run_cli(cli: Cli) -> Result<()> {
     }
 }
 
-#[cfg(any(target_os = "macos", test))]
+#[cfg(target_os = "macos")]
 fn choose_core_app_dir(
     no_web: bool,
     explicit_app_dir: Option<&Path>,

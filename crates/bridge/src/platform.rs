@@ -11,6 +11,7 @@ pub mod account;
 pub mod clock;
 pub mod discovery;
 pub mod ipc;
+pub mod memory;
 pub mod privatefs;
 pub mod program;
 pub mod secret;

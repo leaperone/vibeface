@@ -851,6 +851,27 @@ impl RelaySet {
 
 type ConnectionKey = (EndpointId, &'static [u8]);
 type ConnectionCache = Arc<Mutex<HashMap<ConnectionKey, Connection>>>;
+type DialInFlight = Arc<Mutex<HashMap<ConnectionKey, Arc<tokio::sync::Notify>>>>;
+
+struct DialGuard {
+    dialing: DialInFlight,
+    key: ConnectionKey,
+    notify: Arc<tokio::sync::Notify>,
+}
+
+impl Drop for DialGuard {
+    fn drop(&mut self) {
+        let mut dialing = self.dialing.lock().expect("connection dialing");
+        if dialing
+            .get(&self.key)
+            .is_some_and(|current| Arc::ptr_eq(current, &self.notify))
+        {
+            dialing.remove(&self.key);
+        }
+        drop(dialing);
+        self.notify.notify_waiters();
+    }
+}
 
 #[derive(Default)]
 struct AddressBook {
@@ -926,6 +947,7 @@ pub struct Net {
     /// Open relays the mesh announces, adopted while they rank among the best.
     adopted: tokio::sync::Mutex<HashSet<RelayUrl>>,
     connections: ConnectionCache,
+    dialing: DialInFlight,
     /// Path switches and closed connections per peer since this process started.
     links: Arc<Mutex<HashMap<EndpointId, LinkCounts>>>,
     /// `network.mesh.advertise`, listed first in the node link.
@@ -1031,6 +1053,7 @@ impl Net {
             bootstrap: Default::default(),
             adopted: Default::default(),
             connections: Arc::new(Mutex::new(HashMap::new())),
+            dialing: Arc::new(Mutex::new(HashMap::new())),
             links: Default::default(),
             advertise: config.mesh.advertise.clone(),
             changes: tokio::sync::watch::Sender::new(None),
@@ -1441,19 +1464,42 @@ impl Net {
     pub async fn connect(&self, device_id: &str, alpn: &'static [u8]) -> Result<Connection> {
         let id = endpoint_id(device_id)?;
         ensure!(id != self.endpoint.id(), "a Node does not dial itself");
-        {
-            let mut connections = self.connections.lock().expect("connection cache");
-            connections.retain(|_, connection| connection.close_reason().is_none());
-            if let Some(connection) = connections.get(&(id, alpn)) {
-                return Ok(connection.clone());
-            }
-        }
-        let connection = self.dial(id, device_id, alpn).await?;
         let key = (id, alpn);
+        let _dial_guard = loop {
+            {
+                let mut connections = self.connections.lock().expect("connection cache");
+                connections.retain(|_, connection| connection.close_reason().is_none());
+                if let Some(connection) = connections.get(&key) {
+                    return Ok(connection.clone());
+                }
+            }
+            let waiter = {
+                let mut dialing = self.dialing.lock().expect("connection dialing");
+                if let Some(existing) = dialing.get(&key) {
+                    Some(existing.clone().notified_owned())
+                } else {
+                    let notify = Arc::new(tokio::sync::Notify::new());
+                    dialing.insert(key, notify.clone());
+                    break DialGuard {
+                        dialing: self.dialing.clone(),
+                        key,
+                        notify,
+                    };
+                }
+            };
+            if let Some(notified) = waiter {
+                notified.await;
+            }
+        };
+        let connection = self.dial(id, device_id, alpn).await?;
         let stable_id = connection.stable_id();
         {
             let mut connections = self.connections.lock().expect("connection cache");
             connections.retain(|_, cached| cached.close_reason().is_none());
+            if let Some(existing) = connections.get(&key) {
+                connection.close(0u32.into(), b"duplicate");
+                return Ok(existing.clone());
+            }
             connections.insert(key, connection.clone());
         }
         self.reap_on_close(key, stable_id, &connection);

@@ -21,6 +21,8 @@ use vibeface_bridge::platform::tree::Tree;
 mod tests;
 
 const MAX_OUTPUT_BYTES: usize = MAX_TICKET_RESULT_BYTES;
+const MAX_RUNNER_LINE_BYTES: usize = 1024 * 1024;
+const MAX_STDERR_TAIL_BYTES: usize = 4096;
 const MAX_EFFORT_BYTES: usize = 64;
 const MAX_CHAT_PERMISSION_DENIALS: usize = 16;
 const DEFAULT_CHAT_TIMEOUT: Duration = Duration::from_secs(120);
@@ -293,6 +295,105 @@ fn spawn_tree(
         error
     })?;
     Ok((KillTreeOnDrop(tree), child))
+}
+
+struct AbortTaskOnDrop(Option<tokio::task::JoinHandle<String>>);
+
+impl AbortTaskOnDrop {
+    async fn join(mut self) -> String {
+        match self.0.take() {
+            Some(handle) => handle.await.unwrap_or_default(),
+            None => String::new(),
+        }
+    }
+}
+
+impl Drop for AbortTaskOnDrop {
+    fn drop(&mut self) {
+        if let Some(handle) = self.0.take() {
+            handle.abort();
+        }
+    }
+}
+
+/// Reads one newline-delimited line up to `MAX_RUNNER_LINE_BYTES`, discarding any excess bytes
+/// until the next `\n` so huge single-line child outputs cannot allocate gigabytes.
+async fn read_bounded_line<R: tokio::io::AsyncBufRead + Unpin>(
+    reader: &mut R,
+    buf: &mut Vec<u8>,
+) -> std::io::Result<Option<String>> {
+    buf.clear();
+    let mut overflowed = false;
+    loop {
+        let available = reader.fill_buf().await?;
+        if available.is_empty() {
+            if buf.is_empty() && !overflowed {
+                return Ok(None);
+            }
+            break;
+        }
+        let (consume, found_newline) = match available.iter().position(|&b| b == b'\n') {
+            Some(pos) => (pos + 1, true),
+            None => (available.len(), false),
+        };
+        if !overflowed {
+            let chunk = &available[..consume];
+            let remaining = MAX_RUNNER_LINE_BYTES.saturating_sub(buf.len());
+            if chunk.len() <= remaining {
+                buf.extend_from_slice(chunk);
+            } else {
+                buf.extend_from_slice(&chunk[..remaining]);
+                overflowed = true;
+            }
+        }
+        reader.consume(consume);
+        if found_newline {
+            break;
+        }
+    }
+    if buf.last() == Some(&b'\n') {
+        buf.pop();
+    }
+    if buf.last() == Some(&b'\r') {
+        buf.pop();
+    }
+    Ok(Some(String::from_utf8_lossy(buf).into_owned()))
+}
+
+fn append_stderr_tail(tail: &mut String, line: &str) {
+    if tail.len() >= MAX_STDERR_TAIL_BYTES {
+        return;
+    }
+    let remain = MAX_STDERR_TAIL_BYTES - tail.len();
+    if line.len() < remain {
+        tail.push_str(line);
+        tail.push('\n');
+    } else {
+        let mut end = remain;
+        while !line.is_char_boundary(end) {
+            end -= 1;
+        }
+        tail.push_str(&line[..end]);
+    }
+}
+
+fn spawn_stderr_collector(
+    stderr: tokio::process::ChildStderr,
+    log_err: Option<TicketLogContext>,
+    err_secrets: Vec<String>,
+) -> AbortTaskOnDrop {
+    AbortTaskOnDrop(Some(tokio::spawn(async move {
+        let mut reader = BufReader::new(stderr);
+        let mut raw = Vec::new();
+        let mut tail = String::new();
+        while let Ok(Some(line)) = read_bounded_line(&mut reader, &mut raw).await {
+            if let Some(ctx) = &log_err {
+                ctx.log("stderr", &line);
+            }
+            append_stderr_tail(&mut tail, &line);
+        }
+        redact_output(&tail, &err_secrets)
+    })))
 }
 
 fn push_bounded(target: &mut String, chunk: &str) {
@@ -600,24 +701,10 @@ async fn run_codex(req: ValidatedRequest) -> Result<RunnerResult> {
     }
     let stdout = child.stdout.take().context("missing codex stdout")?;
     let stderr = child.stderr.take().context("missing codex stderr")?;
-    let log_err = req.log_ctx.clone();
-    let err_secrets = req.secrets.clone();
-    let stderr_task = tokio::spawn(async move {
-        let mut reader = BufReader::new(stderr).lines();
-        let mut tail = String::new();
-        while let Ok(Some(line)) = reader.next_line().await {
-            if let Some(ctx) = &log_err {
-                ctx.log("stderr", &line);
-            }
-            if tail.len() < 4096 {
-                tail.push_str(&line);
-                tail.push('\n');
-            }
-        }
-        redact_output(&tail, &err_secrets)
-    });
+    let stderr_task = spawn_stderr_collector(stderr, req.log_ctx.clone(), req.secrets.clone());
 
-    let mut lines = BufReader::new(stdout).lines();
+    let mut reader = BufReader::new(stdout);
+    let mut line_buf = Vec::new();
     let mut cancel = req.cancel;
     let mut final_text = String::new();
     let mut error_msg: Option<String> = None;
@@ -635,7 +722,7 @@ async fn run_codex(req: ValidatedRequest) -> Result<RunnerResult> {
                     break;
                 }
             }
-            line = lines.next_line() => {
+            line = read_bounded_line(&mut reader, &mut line_buf) => {
                 let Ok(Some(line)) = line else {
                     break;
                 };
@@ -679,7 +766,7 @@ async fn run_codex(req: ValidatedRequest) -> Result<RunnerResult> {
     }
 
     let status = child.wait().await?;
-    let stderr_tail = stderr_task.await.unwrap_or_default();
+    let stderr_tail = stderr_task.join().await;
     let text = redact_reply(&final_text, req.purpose, &req.secrets);
     if cancelled {
         return Ok(RunnerResult {
@@ -742,24 +829,10 @@ async fn run_claude(req: ValidatedRequest) -> Result<RunnerResult> {
     }
     let stdout = child.stdout.take().context("missing claude stdout")?;
     let stderr = child.stderr.take().context("missing claude stderr")?;
-    let log_err = req.log_ctx.clone();
-    let err_secrets = req.secrets.clone();
-    let stderr_task = tokio::spawn(async move {
-        let mut reader = BufReader::new(stderr).lines();
-        let mut tail = String::new();
-        while let Ok(Some(line)) = reader.next_line().await {
-            if let Some(ctx) = &log_err {
-                ctx.log("stderr", &line);
-            }
-            if tail.len() < 4096 {
-                tail.push_str(&line);
-                tail.push('\n');
-            }
-        }
-        redact_output(&tail, &err_secrets)
-    });
+    let stderr_task = spawn_stderr_collector(stderr, req.log_ctx.clone(), req.secrets.clone());
 
-    let mut lines = BufReader::new(stdout).lines();
+    let mut reader = BufReader::new(stdout);
+    let mut line_buf = Vec::new();
     let mut cancel = req.cancel;
     let mut final_text = String::new();
     let mut is_error = false;
@@ -776,7 +849,7 @@ async fn run_claude(req: ValidatedRequest) -> Result<RunnerResult> {
                     break;
                 }
             }
-            line = lines.next_line() => {
+            line = read_bounded_line(&mut reader, &mut line_buf) => {
                 let Ok(Some(line)) = line else {
                     break;
                 };
@@ -816,7 +889,7 @@ async fn run_claude(req: ValidatedRequest) -> Result<RunnerResult> {
     }
 
     let status = child.wait().await?;
-    let stderr_tail = stderr_task.await.unwrap_or_default();
+    let stderr_tail = stderr_task.join().await;
     let text = redact_reply(&final_text, req.purpose, &req.secrets);
     if cancelled {
         return Ok(RunnerResult {
@@ -870,22 +943,7 @@ async fn run_antigravity(req: ValidatedRequest) -> Result<RunnerResult> {
     let mut stdin = child.stdin.take().context("missing agy stdin")?;
     let stdout = child.stdout.take().context("missing agy stdout")?;
     let stderr = child.stderr.take().context("missing agy stderr")?;
-    let log_err = req.log_ctx.clone();
-    let err_secrets = req.secrets.clone();
-    let stderr_task = tokio::spawn(async move {
-        let mut reader = BufReader::new(stderr).lines();
-        let mut tail = String::new();
-        while let Ok(Some(line)) = reader.next_line().await {
-            if let Some(ctx) = &log_err {
-                ctx.log("stderr", &line);
-            }
-            if tail.len() < 4096 {
-                tail.push_str(&line);
-                tail.push('\n');
-            }
-        }
-        redact_output(&tail, &err_secrets)
-    });
+    let stderr_task = spawn_stderr_collector(stderr, req.log_ctx.clone(), req.secrets.clone());
 
     async fn send_rpc(stdin: &mut tokio::process::ChildStdin, msg: &Value) -> Result<bool> {
         let mut bytes = serde_json::to_vec(msg)?;
@@ -902,7 +960,8 @@ async fn run_antigravity(req: ValidatedRequest) -> Result<RunnerResult> {
         }
     }
 
-    let mut lines = BufReader::new(stdout).lines();
+    let mut reader = BufReader::new(stdout);
+    let mut line_buf = Vec::new();
     let mut cancel = req.cancel;
     let client_capabilities = match req.purpose {
         ExecutionPurpose::ConversationalChat => json!({
@@ -948,7 +1007,7 @@ async fn run_antigravity(req: ValidatedRequest) -> Result<RunnerResult> {
                         break;
                     }
                 }
-                line = lines.next_line() => {
+                line = read_bounded_line(&mut reader, &mut line_buf) => {
                     let Ok(Some(line)) = line else {
                         break;
                     };
@@ -1224,7 +1283,7 @@ async fn run_antigravity(req: ValidatedRequest) -> Result<RunnerResult> {
         tree.kill();
         status
     };
-    let stderr_tail = stderr_task.await.unwrap_or_default();
+    let stderr_tail = stderr_task.join().await;
     let text = redact_reply(&text, req.purpose, &req.secrets);
     if cancelled {
         return Ok(RunnerResult {

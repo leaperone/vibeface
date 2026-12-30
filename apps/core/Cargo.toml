@@ -23,7 +23,7 @@ hyper-util = { version = "0.1", features = ["tokio"] }
 libc = "0.2"
 k256 = { version = "0.13", features = ["ecdsa"] }
 iroh.workspace = true
-iroh-gossip = "0.102.0"
+iroh-gossip = "0.103.0"
 iroh-relay.workspace = true
 netdev = "0.46"
 mdns-sd = { version = "=0.21.6", default-features = false, features = ["async"] }

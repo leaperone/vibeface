@@ -892,3 +892,42 @@ fn chat_draft_keeps_registered_project_path_but_masks_credentials() {
     assert!(!clean.contains(secret));
     assert!(!crate::logging::redact(path, &[]).contains(path));
 }
+
+#[test]
+fn append_stderr_tail_truncates_oversized_single_line() {
+    let mut tail = String::new();
+    let giant = "é".repeat(MAX_STDERR_TAIL_BYTES);
+    append_stderr_tail(&mut tail, &giant);
+    assert!(tail.len() <= MAX_STDERR_TAIL_BYTES);
+    assert!(!tail.is_empty());
+    append_stderr_tail(&mut tail, "ignored after cap");
+    assert!(tail.len() <= MAX_STDERR_TAIL_BYTES);
+}
+
+#[tokio::test]
+async fn read_bounded_line_caps_oversized_line_and_advances() {
+    let mut input = vec![b'x'; MAX_RUNNER_LINE_BYTES + 4096];
+    input.push(b'\n');
+    input.extend_from_slice(b"next-line\r\n");
+    let mut reader = tokio::io::BufReader::new(std::io::Cursor::new(input));
+    let mut buf = Vec::new();
+
+    let first = read_bounded_line(&mut reader, &mut buf)
+        .await
+        .unwrap()
+        .expect("first line");
+    assert_eq!(first.len(), MAX_RUNNER_LINE_BYTES);
+
+    let second = read_bounded_line(&mut reader, &mut buf)
+        .await
+        .unwrap()
+        .expect("second line");
+    assert_eq!(second, "next-line");
+
+    assert!(
+        read_bounded_line(&mut reader, &mut buf)
+            .await
+            .unwrap()
+            .is_none()
+    );
+}

@@ -850,6 +850,8 @@ fn record_panics() {
             .map(|at| format!("{}:{}", at.file(), at.line()))
             .unwrap_or_default();
         tracing::error!(event = "node.panic", location, "{message}");
+        flush();
+        crate::memory_guard::note_panic();
         RECORDING.set(false);
         previous(info);
     }));
