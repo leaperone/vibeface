@@ -2,7 +2,7 @@ import type { PhoneHistory } from '@vibeface/client/bot-history.ts'
 import type { Link } from '@vibeface/client/lib/link.ts'
 import type { Connection } from '@/data/types'
 
-const paths = { lan: '局域网直连', direct: '外网直连', relay: '经网关转发' }
+const paths = { lan: '局域网直连', direct: '外网直连', relay: '其他设备转发' }
 
 // Only these facts can appear in a draft. Never copy raw logs, addresses or device identifiers.
 export function diagnosticSummary(input: {
@@ -19,7 +19,7 @@ export function diagnosticSummary(input: {
     if (link.attempt) lines.push(`已尝试连接 ${link.attempt} 次。`)
     if (link.kind === 'connecting') lines.push('正在连接节点。')
   }
-  if (queued) lines.push(`网关排队第 ${queued} 位。`)
+  if (queued) lines.push(`当前排在第 ${queued} 位。`)
   const delay = connection.retryAt && Math.ceil((connection.retryAt - (input.now ?? Date.now())) / 1000)
   if (delay && delay > 0) lines.push(`约 ${delay} 秒后自动重试。`)
   return lines.join('')
@@ -30,7 +30,7 @@ type Diagnosis =
   | { kind: 'advice'; botId?: string; advice: string }
 
 export function prepareConnectionDiagnosis(history: PhoneHistory | undefined, summary: string, preferred?: string): Diagnosis {
-  const hint = '确认电脑已开机并运行 Vibeface 节点。同一 Wi-Fi 下请检查局域网权限，使用蜂窝网络时请检查外网入口。'
+  const hint = '确认电脑已开机并运行 Vibeface 节点。同一 Wi-Fi 下请检查局域网权限，使用蜂窝网络时请确认电脑可以从外网访问。'
   const advice = (reason: string, botId?: string): Diagnosis => ({
     kind: 'advice', botId, advice: [summary, reason, hint].join('\n\n'),
   })

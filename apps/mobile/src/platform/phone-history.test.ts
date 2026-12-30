@@ -506,12 +506,10 @@ test('opening the bot list skips mass synchronous loading of recent snapshots an
     startup.needsSync(item.bot_id)
     assert.equal(startup.lastActivity(item.bot_id), bots.find(b => b.bot_id === item.bot_id)!.updated_at_ms + 99)
   }
-  assert.deepEqual(recentReads, [], 'startup list inspection must not mass-read recent:* snapshots')
+  assert.equal(recentReads.length, 0, 'startup list inspection must not mass-read recent:* snapshots')
 
-  // When a live thread is already provided, view() does not need to read recent:* either.
-  const liveView = startup.view('bot-0', { bot: bots[0], messages: thread.messages })
-  assert.equal(liveView.model?.apiModel, model.apiModel)
-  assert.deepEqual(recentReads, [])
+  assert.equal(startup.modelFor('bot-0')?.apiModel, model.apiModel)
+  assert.equal(recentReads.length, 0)
 
   // Viewing a single cached bot while offline loads ONLY that bot's recent snapshot on demand.
   const cachedView = startup.view('bot-2')
@@ -519,4 +517,24 @@ test('opening the bot list skips mass synchronous loading of recent snapshots an
   assert.equal(recentReads.length, 1)
   assert.ok(recentReads[0].endsWith(':recent:bot-2'))
   assert.equal(startup.view('bot-2', { bot: bots[2], messages: [] }).messages.at(-1)?.content, 'reply-bot-2')
+})
+
+test('a lagging sliding window retains the last saved turns in the open chat, phone prompt and next startup', async () => {
+  const { history, reopen } = fixture()
+  const turns = Array.from({ length: 26 }, (_, i) => ({
+    role: i % 2 ? 'assistant' as const : 'user' as const, content: 'turn ' + i, message_id: 'turn-' + i,
+    created_at_ms: 100 - i, proposals: [], call_ref: null,
+  }))
+  history.remember([bot], { bot, messages: turns.slice(2) })
+  const older = { bot, messages: turns.slice(0, 24) }
+  const phone = reopen()
+  assert.deepEqual(phone.view(id, older).messages, turns)
+  phone.remember([bot], older)
+  assert.deepEqual(reopen().view(id).messages, turns.slice(2))
+  let last = ''
+  assert.ok(await phone.send(bot, older, async (_, context) => {
+    last = context.at(-2)?.content ?? ''
+    return 'done'
+  }))
+  assert.equal(last, 'turn 25')
 })

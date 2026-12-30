@@ -166,6 +166,7 @@ test('Device preserves the active route subtree across offline/live transitions 
   assert.equal(liveScoped.type, offlineScoped.type)
   assert.equal(liveScoped.key, offlineScoped.key)
   assert.ok(findSharedWorkspace(liveTree))
+  assert.notEqual(findSharedWorkspace(liveTree)?.key, liveScoped.key)
 
   // Publish live state while remaining in the same network.
   const bridge = elements(liveTree).find(element => element.type === app.live.LiveBridge)!
@@ -196,7 +197,8 @@ test('Device preserves the active route subtree across offline/live transitions 
   app.device.displayScope = { network_id: 'other-network', device_id: 'phone', entry_device_id: 'computer' }
   const switchedNet = app.layout('active-bot-route')
   assert.equal(findRoutes(switchedNet)?.key, 'other-network:phone')
-  assert.equal(findSharedWorkspace(switchedNet)?.key, 'other-network:phone')
+  assert.equal(findSharedWorkspace(switchedNet)?.key, 'live:other-network:phone')
+  assert.notEqual(findSharedWorkspace(switchedNet)?.key, findSharedWorkspace(liveTree)?.key)
   assert.equal(switchedNet.props.value, null, 'must never leak previous network Shared into new network')
 
   // Switch device identity: Routes key changes again.

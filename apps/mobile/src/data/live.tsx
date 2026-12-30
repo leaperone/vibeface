@@ -147,7 +147,7 @@ function Device({ children }: { children: ReactNode }) {
 
   // Publishing a snapshot must not render its producer again. Only the connection owns that subtree.
   const source = useMemo(() => ready && (
-    <SharedWorkspace key={scopeKey} platform={mobilePlatform} connection={ready} tabs={localTabs} openConversation={openConversation}>
+    <SharedWorkspace key={`live:${scopeKey}`} platform={mobilePlatform} connection={ready} tabs={localTabs} openConversation={openConversation}>
       <LiveBridge ready={ready} onPublish={publish} />
     </SharedWorkspace>
   ), [ready, scopeKey, openConversation])

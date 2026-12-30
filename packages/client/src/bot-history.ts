@@ -73,13 +73,15 @@ function fresherBot(prev: BotProfile, next: BotProfile): BotProfile {
   return next
 }
 
-// A replica behind the phone may return only a prefix. Device clocks cannot order concurrent turns.
-function missingTail(saved: BotMessage[], incoming: BotMessage[]) {
-  if (!saved.length) return false
+// A lagging replica can have an earlier page of the same conversation. Compare IDs, not device clocks.
+function withSavedTail(saved: BotMessage[], incoming: BotMessage[]) {
   const tail = incoming.at(-1)
-  return !tail || (tail.message_id !== saved.at(-1)?.message_id &&
-    saved.some(m => m.message_id === tail.message_id) &&
-    incoming.every(m => saved.some(prev => prev.message_id === m.message_id)))
+  if (!tail) return saved
+  if (tail.role === 'error' || tail.message_id === saved.at(-1)?.message_id) return incoming
+  const overlap = saved.findIndex(message => message.message_id === tail.message_id)
+  if (overlap < 0) return incoming
+  const ids = new Set(incoming.map(m => m.message_id))
+  return [...incoming, ...saved.slice(overlap + 1).filter(m => !ids.has(m.message_id))]
 }
 
 export function phoneContext(bot: BotProfile, messages: BotMessage[], content: string): ChatMessage[] {
@@ -235,7 +237,7 @@ export class PhoneHistory {
     const recent: BotThread = prevRecent
       ? {
           bot: fresherBot(prevRecent.bot, candidate.bot),
-          messages: missingTail(prevRecent.messages, candidate.messages) ? prevRecent.messages : candidate.messages,
+          messages: withSavedTail(prevRecent.messages, candidate.messages).slice(-24),
         }
       : candidate
     if (JSON.stringify(recent) !== JSON.stringify(prevRecent)) this.change(id, { recent })
@@ -266,8 +268,9 @@ export class PhoneHistory {
 
   view(id: string, live?: BotThread | null) {
     const data = this.read(id)
-    const base = live?.messages.length ? live : this.readRecent(id) ?? live
-    const messages = [...(base?.messages ?? [])]
+    const saved = this.readRecent(id)
+    const base = live ?? saved
+    const messages = [...(live && saved ? withSavedTail(saved.messages, live.messages) : base?.messages ?? [])]
     const unsaved = this.unsaved.get(id)
     for (const pair of unsaved ? [...data.queue, unsaved] : data.queue) {
       if (received(messages, pair)) continue
@@ -348,7 +351,8 @@ export class PhoneHistory {
       this.notify()
       return false
     }
-    const context = phoneContext(bot, this.view(id, live).messages, content)
+    const cached = this.bots.find(item => item.bot_id === id)
+    const context = phoneContext(cached ? fresherBot(cached, bot) : bot, this.view(id, live).messages, content)
     const call_ref = 'phone-' + crypto.randomUUID()
     this.sending.add(id)
     this.errors.delete(id)

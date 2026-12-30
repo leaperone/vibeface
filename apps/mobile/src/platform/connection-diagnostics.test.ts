@@ -50,7 +50,7 @@ test('diagnosis selects only safe facts and never sends a message or overwrites 
     network: 'Wi-Fi', connection: { path: 'relay', retryAt: 15_000 }, queued: 2, now: 10_000,
     link: { kind: 'offline', attempt: 3, retryInMs: 5000, reason: 'failed to connect to private-host with private-identifier' },
   })
-  assert.match(summary, /Wi-Fi.*网关转发.*3 次.*第 2 位.*5 秒/)
+  assert.match(summary, /Wi-Fi.*其他设备转发.*3 次.*第 2 位.*5 秒/)
   assert.doesNotMatch(summary, /private|failed/)
   const { reopen } = createFixture()
   const history = reopen()
