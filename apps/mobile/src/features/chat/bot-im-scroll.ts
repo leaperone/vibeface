@@ -19,6 +19,7 @@ export interface BotScrollState extends Metrics {
   tail: Message | undefined
   unreadCount: number
   orderedMessageIds: string[]
+  awaitingPageSize: boolean
   rows: Map<string, Row>
   target: Destination | null
   pendingJump: { messageId: string; offsetInViewport: number; animated: boolean } | null
@@ -36,7 +37,7 @@ export function createBotScrollState(scopeKey: string | null): BotScrollState {
   return {
     scopeKey, hidden: false, positioned: false, hasContent: false, mode: 'following',
     userDragging: false, userScrolling: false, offsetY: 0, contentHeight: 0, layoutHeight: 0,
-    headId: null, tail: undefined, unreadCount: 0, orderedMessageIds: [], rows: new Map(),
+    headId: null, tail: undefined, unreadCount: 0, orderedMessageIds: [], awaitingPageSize: false, rows: new Map(),
     target: null, pendingJump: null, returnAnchor: null, prependAnchor: null,
   }
 }
@@ -96,6 +97,7 @@ export function applyMessagesChanged(s: BotScrollState, input: {
 
   const state = {
     ...s, orderedMessageIds: ids, headId: ids[0] ?? null, hasContent: hasThread || ids.length > 0, tail,
+    awaitingPageSize: s.awaitingPageSize || (s.headId !== null && ids[0] !== s.headId && ids.includes(s.headId)),
     unreadCount: follows(s) ? 0 : s.unreadCount + added,
   }
   if (!s.positioned && state.hasContent && s.contentHeight > 0) return applyContentSizeChange(state, s.contentHeight)
@@ -104,7 +106,7 @@ export function applyMessagesChanged(s: BotScrollState, input: {
 
 export function applyContentSizeChange(s: BotScrollState, contentHeight: number): ScrollTransition {
   if (s.hidden || contentHeight <= 0) return { state: s, command: null }
-  const state = { ...s, contentHeight, positioned: Boolean(s.scopeKey && s.hasContent) }
+  const state = { ...s, contentHeight, awaitingPageSize: false, positioned: Boolean(s.scopeKey && s.hasContent) }
   if (s.pendingJump && s.rows.has(s.pendingJump.messageId)) {
     const { messageId, offsetInViewport, animated } = s.pendingJump
     return jump(state, { kind: 'message', messageId, offsetInViewport }, animated, false)
@@ -186,7 +188,7 @@ function destinationY(s: BotScrollState, target: Destination) {
   if (target.kind === 'offset') return target.y
   const row = s.rows.get(target.messageId)
   // A prepended row can be measured before the ScrollView reports the enlarged content.
-  if (!row || row.y + row.height > s.contentHeight + 1) return
+  if (!row || s.awaitingPageSize || row.y + row.height > s.contentHeight + 1) return
   return Math.min(end, Math.max(0, row.y - target.offsetInViewport))
 }
 

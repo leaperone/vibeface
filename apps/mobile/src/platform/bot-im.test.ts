@@ -561,3 +561,20 @@ test('an iOS status bar tap suspends following without a drag event', () => {
   assert.equal(selectScrollControls(state).showJumpLatest, true)
   assert.equal(applyContentSizeChange(state, 1800).command, null)
 })
+
+test('a new page cannot clamp the target against the previous bottom even when it fits the old bounds', () => {
+  for (const animated of [true, false]) {
+    for (const rowFirst of [true, false]) {
+      let state = applyMessagesChanged(longThread(), {
+        hasThread: true, messages: [msg('pin'), msg('first'), msg('last')],
+      }).state
+      state = applyJumpToMessage(state, { messageId: 'pin', animated }).state
+      const row = { y: 1250, height: 100 }
+      const first = rowFirst ? applyRowLayout(state, 'pin', row) : applyContentSizeChange(state, 4500)
+      assert.equal(first.command, null)
+      const second = rowFirst ? applyContentSizeChange(first.state, 4500) : applyRowLayout(first.state, 'pin', row)
+      assert.deepEqual(second.command, { type: 'scrollTo', y: 1226, animated })
+      assert.equal(second.highlightMessageId, 'pin')
+    }
+  }
+})
