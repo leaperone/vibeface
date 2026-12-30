@@ -1,7 +1,7 @@
 import { Button } from '@/components/arc/button'
 import { Skeleton } from '@/components/arc/feedback'
 import { Icon } from '@/components/arc/icon'
-import { Input } from '@/components/arc/input'
+import { ChatComposer, ChatLayout, ChatMessageRow, ConversationTitle } from '@/features/chat/conversation'
 import { AlertPanel } from '@/components/arc/surface'
 import { Text } from '@/components/arc/text'
 import { BotFace, ScreenFaces } from '@/components/bot-face'
@@ -23,19 +23,17 @@ import { useDevice } from '@vibeface/client/identity/context.tsx'
 import { Stack, useFocusEffect, useLocalSearchParams, useRouter } from 'expo-router'
 import {
   ArrowDown,
-  ArrowUp,
-  CircleX,
-  ListChecks,
-  LoaderCircle,
+  Ellipsis,
   ScrollText,
-  Settings,
   X,
 } from 'lucide-react-native'
 import { useCallback, useEffect, useRef, useState, type ComponentRef } from 'react'
 import {
-  KeyboardAvoidingView,
+  ActionSheetIOS,
+  Alert,
+  Keyboard,
   Platform,
-  Pressable,
+  type TextInput,
   RefreshControl,
   ScrollView,
   View,
@@ -43,18 +41,18 @@ import {
   type NativeScrollEvent,
   type NativeSyntheticEvent,
 } from 'react-native'
-import { SafeAreaView, useSafeAreaFrame } from 'react-native-safe-area-context'
+import { SafeAreaView } from 'react-native-safe-area-context'
 
 const NEAR_BOTTOM_THRESHOLD_PX = 96
 
 const QUICK_PROMPTS = {
   project: [
-    '只读排查这个项目的关键流程，给出问题和依据，先别改代码',
-    '整理这个项目最近的改动，写成可复制的发布说明',
+    '帮我检查项目，先别改代码',
+    '整理最近的改动',
   ],
   general: [
-    '帮我梳理接下来的工作重点，列出待办和优先级',
-    '把我提供的会议记录整理成决定和待办',
+    '帮我梳理今天的安排',
+    '一起想个新点子',
   ],
 } as const
 
@@ -64,11 +62,7 @@ export default function BotThreadScreen() {
   const { ready } = useDevice()
   const { state, store } = useBots()
   const [editing, setEditing] = useState(false)
-  const [composerFocused, setComposerFocused] = useState(false)
-
-  const ios = Platform.OS === 'ios'
-  const frameWidth = useSafeAreaFrame().width
-  const titleWidth = ios ? Math.max(100, frameWidth - 240) : undefined
+  const input = useRef<ComponentRef<typeof TextInput>>(null)
 
   // Long chat scroll management state & refs.
   const scrollRef = useRef<ComponentRef<typeof ScrollView> | null>(null)
@@ -98,7 +92,6 @@ export default function BotThreadScreen() {
 
   useEffect(() => {
     setEditing(false)
-    setComposerFocused(false)
     positionedScopeRef.current = null
     prependAnchorRef.current = null
     nearBottomRef.current = true
@@ -141,7 +134,11 @@ export default function BotThreadScreen() {
   }, [])
 
   const handleLayout = useCallback((event: LayoutChangeEvent) => {
-    layoutHeightRef.current = event.nativeEvent.layout.height
+    const height = event.nativeEvent.layout.height
+    if (layoutHeightRef.current && height < layoutHeightRef.current && nearBottomRef.current) {
+      scrollRef.current?.scrollToEnd({ animated: false })
+    }
+    layoutHeightRef.current = height
   }, [])
 
   const handleScroll = useCallback((event: NativeSyntheticEvent<NativeScrollEvent>) => {
@@ -258,6 +255,24 @@ export default function BotThreadScreen() {
     if (!botId || composerLocked) return
     if (composer.intent !== 'chat' || composer.text.trim().length > 0) return
     store.setDraftText(botId, prompt)
+    input.current?.focus()
+  }
+
+  function openOptions() {
+    Keyboard.dismiss()
+    const options = [
+      ...(activeBot ? [{ text: 'Bot 设置', onPress: () => {
+        store.resetUpdateError(activeBot.bot_id)
+        setEditing(true)
+      } }] : []),
+      { text: '查看工单', onPress: () => router.push('/tickets') },
+      { text: '取消', style: 'cancel' as const, onPress: () => {} },
+    ]
+    if (Platform.OS === 'ios') {
+      ActionSheetIOS.showActionSheetWithOptions({
+        options: options.map(item => item.text), cancelButtonIndex: options.length - 1,
+      }, index => options[index]?.onPress())
+    } else Alert.alert('对话选项', undefined, options)
   }
 
   const now = Date.now()
@@ -289,82 +304,22 @@ export default function BotThreadScreen() {
         options={{
           title: activeBot?.name ?? 'Bot 对话',
           headerTransparent: false,
-          headerTitle: activeBot
-            ? () => (
-                <ScreenFaces>
-                  <Pressable
-                    accessibilityRole="button"
-                    accessibilityLabel={`${activeBot.name}，${editing ? '返回对话' : '打开 Bot 设置'}`}
-                    onPress={() => {
-                      store.resetUpdateError(activeBot.bot_id)
-                      setEditing((v) => !v)
-                    }}
-                    className={
-                      ios
-                        ? 'min-h-11 shrink flex-row items-center gap-2 rounded-pill px-2 active:bg-surface-muted/50'
-                        : '-mx-2 min-h-12 shrink flex-row items-center gap-2 self-start rounded-control px-2 active:bg-surface-muted'
-                    }
-                    style={titleWidth ? { maxWidth: titleWidth } : undefined}
-                  >
-                    <BotFace
-                      bot={{ bot_id: activeBot.bot_id, avatar: null }}
-                      mood={mood}
-                      size={ios ? 24 : 28}
-                    />
-                    <Text numberOfLines={1} className="shrink font-medium">
-                      {activeBot.name}
-                    </Text>
-                  </Pressable>
-                </ScreenFaces>
-              )
-            : undefined,
-          headerRight: () => (
-            <View className="flex-row items-center">
-              <Button
-                variant="ghost"
-                iconOnly
-                accessibilityLabel="工单"
-                onPress={() => router.push('/tickets')}
-              >
-                <Icon as={ListChecks} className="size-5" />
-              </Button>
-              {activeBot ? (
-                editing ? (
-                  <Button
-                    variant="ghost"
-                    size="sm"
-                    accessibilityLabel="完成 Bot 设置"
-                    onPress={() => {
-                      store.resetUpdateError(activeBot.bot_id)
-                      setEditing(false)
-                    }}
-                  >
-                    <Text>完成</Text>
-                  </Button>
-                ) : (
-                  <Button
-                    variant="ghost"
-                    iconOnly
-                    accessibilityLabel={`${activeBot.name} 设置`}
-                    onPress={() => {
-                      store.resetUpdateError(activeBot.bot_id)
-                      setEditing(true)
-                    }}
-                  >
-                    <Icon as={Settings} className="size-5" />
-                  </Button>
-                )
-              ) : null}
-            </View>
+          headerTitle: editing ? 'Bot 设置' : () => (
+            <ConversationTitle botId={botId} name={activeBot?.name ?? 'Bot 对话'} mood={mood} />
+          ),
+          headerRight: () => editing ? (
+            <Button variant="ghost" accessibilityLabel="完成 Bot 设置" onPress={() => setEditing(false)}>
+              <Text>完成</Text>
+            </Button>
+          ) : (
+            <Button variant="ghost" iconOnly accessibilityLabel="对话选项" onPress={openOptions}>
+              <Icon as={Ellipsis} className="size-5" />
+            </Button>
           ),
         }}
       />
 
-      <KeyboardAvoidingView
-        className="flex-1"
-        behavior={ios ? 'padding' : undefined}
-        keyboardVerticalOffset={ios ? 88 : 0}
-      >
+      <ChatLayout>
         {editing && activeBot ? (
           <ScrollView
             className="flex-1"
@@ -397,7 +352,7 @@ export default function BotThreadScreen() {
                 ref={scrollRef}
                 className="flex-1"
                 contentContainerClassName={cn(
-                  'w-full max-w-3xl self-center gap-5 px-4 pb-6 pt-3',
+                  'w-full max-w-3xl self-center gap-4 px-4 pb-5 pt-4',
                   showEmpty && 'grow justify-center',
                 )}
                 keyboardDismissMode="interactive"
@@ -476,7 +431,7 @@ export default function BotThreadScreen() {
                       </Text>
                       <Text className="text-center text-sm text-secondary">
                         {state.connected
-                          ? showQuickPrompts ? '可以从下面的话题开始。' : '发一条消息开始对话。'
+                          ? composer.intent === 'ticket' ? '写下想交给设备的任务。' : '今天想聊点什么？'
                           : '当前离线，连上设备后即可继续对话。'}
                       </Text>
                     </View>
@@ -497,57 +452,10 @@ export default function BotThreadScreen() {
                   </View>
                 ) : (
                   messages.map((message) => {
-                    const isUser = message.role === 'user'
-                    const isError = message.role === 'error'
-                    const timeLabel = listTime(message.created_at_ms, now)
-
                     return (
                       <View key={message.message_id} className="gap-3">
-                        {isUser ? (
-                          <View className="max-w-[85%] items-end gap-1 self-end">
-                            <View className="rounded-[20px] bg-surface-muted px-4 py-3">
-                              <Text selectable className="text-base leading-6 text-foreground">
-                                {message.content}
-                              </Text>
-                            </View>
-                            <Text
-                              className="px-1 text-xs text-muted"
-                              style={{ fontVariant: ['tabular-nums'] }}
-                            >
-                              {timeLabel}
-                            </Text>
-                          </View>
-                        ) : isError ? (
-                          <View className="max-w-[92%] items-start gap-1">
-                            <View className="gap-1.5 rounded-[20px] border border-danger-border bg-danger-subtle px-4 py-3">
-                              <View className="flex-row items-center gap-1.5">
-                                <Icon as={CircleX} className="size-4 text-danger" />
-                                <Text className="text-xs font-medium text-danger">回复异常</Text>
-                              </View>
-                              <Text selectable className="text-sm leading-5 text-danger">
-                                {message.content}
-                              </Text>
-                            </View>
-                            <Text
-                              className="px-1 text-xs text-muted"
-                              style={{ fontVariant: ['tabular-nums'] }}
-                            >
-                              {timeLabel}
-                            </Text>
-                          </View>
-                        ) : (
-                          <View className="w-full items-start gap-1">
-                            <Text selectable className="text-base leading-6 text-foreground">
-                              {message.content}
-                            </Text>
-                            <Text
-                              className="text-xs text-muted"
-                              style={{ fontVariant: ['tabular-nums'] }}
-                            >
-                              {timeLabel}
-                            </Text>
-                          </View>
-                        )}
+                        <ChatMessageRow role={message.role} content={message.content} time={listTime(message.created_at_ms, now)}
+                          avatar={<BotFace bot={{ bot_id: botId, avatar: null }} mood="idle" size={28} still />} />
 
                         {message.proposals.map((proposal) => {
                           const key = `${botId}:${proposal.proposal_id}`
@@ -663,107 +571,38 @@ export default function BotThreadScreen() {
                     </AlertPanel>
                   ) : null}
 
-                  <View
-                    className={cn(
-                      'gap-1 rounded-panel border bg-surface p-1.5',
-                      composerFocused ? 'border-strong' : 'border-border',
-                    )}
-                  >
-                    {composer.intent === 'ticket' ? (
-                      <View className="flex-row items-center justify-between gap-2 px-2.5 pt-0.5">
-                        <View className="min-w-0 flex-1 flex-row items-center gap-1.5">
-                          <Icon as={ScrollText} className="size-3.5 text-secondary" />
-                          <Text numberOfLines={1} className="shrink text-xs font-medium text-secondary">
-                            工单草稿 · 确认后才会派发
-                          </Text>
-                        </View>
-                        <Button
-                          variant="ghost"
-                          size="sm"
-                          iconOnly
-                          accessibilityLabel="退出工单草稿模式"
-                          disabled={composerLocked}
-                          onPress={() => store.setDraftIntent(botId, 'chat')}
-                        >
-                          <Icon as={X} className="size-3.5 text-muted" />
-                        </Button>
+                  <ChatComposer
+                    inputRef={input}
+                    value={composer.text}
+                    onChangeText={text => store.setDraftText(botId, text)}
+                    locked={composerLocked}
+                    sending={composer.sending}
+                    canSend={canSendNow}
+                    inputLabel={composer.intent === 'ticket' ? '工单草稿内容' : '消息内容'}
+                    placeholder={!state.connected ? '离线中，连接后可发送…' : composer.intent === 'ticket' ? '描述任务…' : `发给 ${activeBot?.name ?? 'Bot'}…`}
+                    sendLabel={composer.uncertain ? '重试发送' : composer.intent === 'ticket' ? '生成工单草稿' : '发送'}
+                    onSend={() => void handleSend()}
+                    banner={composer.intent === 'ticket' ? (
+                      <View className="flex-row items-center gap-2 ps-3">
+                        <Icon as={ScrollText} className="size-4 text-secondary" />
+                        <Text className="flex-1 text-sm text-secondary">工单草稿 · 确认后才会派发</Text>
+                        <Button variant="ghost" iconOnly accessibilityLabel="退出工单草稿模式" disabled={composerLocked}
+                          onPress={() => store.setDraftIntent(botId, 'chat')}><Icon as={X} /></Button>
                       </View>
                     ) : null}
-
-                    <View className="flex-row items-end gap-1">
-                      <Button
-                        variant={composer.intent === 'ticket' ? 'secondary' : 'ghost'}
-                        size="sm"
-                        iconOnly
-                        className="rounded-pill"
-                        accessibilityLabel={
-                          composer.intent === 'ticket' ? '切换为普通对话模式' : '切换为工单草稿模式'
-                        }
-                        accessibilityState={{ selected: composer.intent === 'ticket' }}
-                        disabled={composerLocked}
-                        onPress={() => {
-                          if (!composerLocked) {
-                            store.setDraftIntent(botId, composer.intent === 'ticket' ? 'chat' : 'ticket')
-                          }
-                        }}
-                      >
-                        <Icon
-                          as={ScrollText}
-                          className={
-                            composer.intent === 'ticket'
-                              ? 'size-4 text-foreground'
-                              : 'size-4 text-secondary'
-                          }
-                        />
+                    leading={composer.intent === 'chat' ? (
+                      <Button variant="ghost" iconOnly accessibilityLabel="切换为工单草稿模式" disabled={composerLocked}
+                        onPress={() => { store.setDraftIntent(botId, 'ticket'); input.current?.focus() }}>
+                        <Icon as={ScrollText} className="size-5" />
                       </Button>
-
-                      <Input
-                        multiline
-                        maxFontSizeMultiplier={2}
-                        textAlignVertical="center"
-                        accessibilityLabel={composer.intent === 'ticket' ? '工单草稿内容' : '消息内容'}
-                        placeholder={
-                          !state.connected
-                            ? '离线中，连接后可发送…'
-                            : composer.intent === 'ticket'
-                              ? '描述需要执行的任务，将整理为工单草稿…'
-                              : `发给 ${activeBot?.name ?? 'Bot'}…`
-                        }
-                        value={composer.text}
-                        onChangeText={(text) => store.setDraftText(botId, text)}
-                        onFocus={() => setComposerFocused(true)}
-                        onBlur={() => setComposerFocused(false)}
-                        editable={!composerLocked}
-                        className="max-h-36 min-h-11 flex-1 border-0 bg-transparent px-2 py-2.5 text-base leading-6"
-                      />
-
-                      <Button
-                        iconOnly
-                        size="sm"
-                        className="rounded-pill"
-                        accessibilityLabel={
-                          composer.sending
-                            ? '发送中'
-                            : composer.uncertain
-                              ? '重试发送'
-                              : composer.intent === 'ticket'
-                                ? '生成工单草稿'
-                                : '发送'
-                        }
-                        accessibilityState={{ busy: composer.sending }}
-                        disabled={!canSendNow}
-                        onPress={() => void handleSend()}
-                      >
-                        <Icon as={composer.sending ? LoaderCircle : ArrowUp} />
-                      </Button>
-                    </View>
-                  </View>
+                    ) : null}
+                  />
                 </View>
               </View>
             ) : null}
           </ScreenFaces>
         )}
-      </KeyboardAvoidingView>
+      </ChatLayout>
     </SafeAreaView>
   )
 }

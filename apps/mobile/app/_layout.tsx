@@ -25,6 +25,7 @@ import { Icon } from '@/components/arc/icon'
 import { Text } from '@/components/arc/text'
 import { useWorkspace } from '@/data/context'
 import { LiveWorkspace, useSettingsAttention } from '@/data/live'
+import { LocalSessionProvider } from '@/features/chat/local-session'
 import { IncomingShareEntry } from '@/features/share/incoming'
 import { openedLink } from '@/lib/join-link'
 
@@ -59,7 +60,9 @@ export default function RootLayout() {
         <LiveWorkspace>
           <BotsProvider>
             <MobileBotsForegroundSync />
-            <Screens />
+            <LocalSessionProvider>
+              <Screens />
+            </LocalSessionProvider>
           </BotsProvider>
         </LiveWorkspace>
       </KeyboardProvider>
@@ -134,7 +137,7 @@ function Screens() {
             <Stack.Screen name="bot/[botId]" options={{ title: 'Bot 对话', headerStyle: { backgroundColor: background } }} />
             <Stack.Screen name="tickets" options={{ title: '工单' }} />
             <Stack.Screen name="devices" options={{ title: '设备' }} />
-            <Stack.Screen name="chat" options={{ title: '本地助手' }} />
+            <Stack.Screen name="chat" options={{ title: '本地助手', headerStyle: { backgroundColor: background } }} />
             <Stack.Screen name="ticket/[ticketId]" options={{ title: '工单详情' }} />
             <Stack.Screen name="settings" options={(props) => ({ title: '设置', ...viaTab(props) })} />
             <Stack.Screen name="logs" options={{ title: '日志' }} />

@@ -5,26 +5,31 @@ import { Text } from '@/components/arc/text'
 import { BotFace, ScreenFaces } from '@/components/bot-face'
 import { ConnectionMenu, OfflineBar } from '@/components/connection-pill'
 import { useWorkspace } from '@/data/context'
+import { LocalFace } from '@/features/chat/conversation'
+import { useLocalSession } from '@/features/chat/local-session'
 import { listTime } from '@/lib/time'
 import { useBots } from '@vibeface/client/bots-context.tsx'
 import { router, Stack, useFocusEffect } from 'expo-router'
-import { ChevronRight, Plus, Sparkles } from 'lucide-react-native'
+import { Plus } from 'lucide-react-native'
 import { useCallback, useState } from 'react'
 import { Alert, FlatList, Pressable, View, type ListViewToken } from 'react-native'
 import { SafeAreaView } from 'react-native-safe-area-context'
 
 function LocalAssistant() {
+  const [{ messages, draft, pending, error }] = useLocalSession()
+  const last = messages.at(-1)
+  const preview = pending ? '正在思考…' : error ? '发送失败，草稿已保留' : draft.trim() ? '有未发送的草稿' : last ? '继续本机对话' : '临时对话，不同步到其他设备'
   return (
     <Pressable accessibilityRole="button" onPress={() => router.push('/chat')}
-      className="min-h-16 flex-row items-center gap-3 rounded-control px-4 py-3 active:bg-surface-muted">
-      <View className="size-11 items-center justify-center rounded-pill bg-surface-muted">
-        <Icon as={Sparkles} className="size-5" />
-      </View>
+      className="min-h-16 flex-row items-center gap-3 rounded-control px-3 py-3 active:bg-surface-muted">
+      <LocalFace large />
       <View className="min-w-0 flex-1 gap-1">
-        <Text className="font-medium">本地助手</Text>
-        <Text className="text-sm text-secondary">仅在本机对话，不同步到其他设备</Text>
+        <View className="flex-row items-center gap-2">
+          <Text className="flex-1 font-medium">本地助手</Text>
+          {last ? <Text className="text-xs text-muted">{listTime(last.at, Date.now())}</Text> : null}
+        </View>
+        <Text numberOfLines={1} className="text-sm text-secondary">{preview}</Text>
       </View>
-      <Icon as={ChevronRight} className="size-4 text-muted" />
     </Pressable>
   )
 }
@@ -94,7 +99,8 @@ export default function BotsHomeScreen() {
             <View className="items-center gap-3 px-5 py-8">
               <BotFace bot={{ bot_id: 'welcome', avatar: null }} mood="idle" size={72} />
               <Text role="heading" className="text-lg font-medium">还没有 Bot</Text>
-              <Text className="text-center text-sm text-secondary">轻点右上角的加号，开始第一段对话。</Text>
+              <Text className="text-center text-sm text-secondary">创建一个 Bot，或直接和本地助手聊聊。</Text>
+              <Button onPress={newBot}><Icon as={Plus} /><Text>新建 Bot</Text></Button>
             </View>
           ) : undefined}
           ItemSeparatorComponent={() => <View className="ms-[72px] h-px bg-border-subtle" />}
@@ -114,19 +120,22 @@ export default function BotsHomeScreen() {
               : thread ? '还没有消息' : bot.project || '轻点继续对话'
             return (
               <Pressable accessibilityRole="button" onPress={() => router.push({ pathname: '/bot/[botId]', params: { botId: id } })}
-                className="min-h-16 flex-row items-center gap-3 rounded-control px-4 py-4 active:bg-surface-muted">
-                <BotFace bot={{ bot_id: id, avatar: null }} mood={thinking ? 'thinking' : 'idle'} size={44} still={!visible.has(id)} />
+                className="min-h-16 flex-row items-center gap-3 rounded-control px-3 py-3 active:bg-surface-muted">
+                <BotFace bot={{ bot_id: id, avatar: null }} mood={thinking ? 'thinking' : 'idle'} size={48} still={!visible.has(id)} />
                 <View className="min-w-0 flex-1 gap-1">
                   <View className="flex-row items-center gap-2">
                     <Text numberOfLines={1} className="min-w-0 flex-1 font-medium">{bot.name}</Text>
                     <Text className="text-xs text-muted">{listTime(Math.max(last?.created_at_ms ?? 0, bot.updated_at_ms), now)}</Text>
                   </View>
-                  <Text numberOfLines={2} className="text-sm text-secondary">{preview}</Text>
+                  <Text numberOfLines={1} className="text-sm text-secondary">{preview}</Text>
                 </View>
               </Pressable>
             )
           }}
-          ListFooterComponent={<LocalAssistant />}
+          ListFooterComponent={<>
+            {state.bots.length ? <View className="ms-[72px] h-px bg-border-subtle" /> : null}
+            <LocalAssistant />
+          </>}
         />
       </ScreenFaces>
     </SafeAreaView>

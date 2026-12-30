@@ -20,7 +20,7 @@ The native app keeps Bot conversations, device identity, and delivery state conn
 
 ## Operating Context
 
-People use the mobile app one-handed and while switching between a Bot conversation, task details, device setup, and recovery. The home list, chat composer, workspace screens, sheets, and native navigation are the primary operating surfaces. The root tabs are 消息 and 设置. The inbox opens Bot conversations and the local assistant. People can review a proposed ticket in a conversation, or open the ticket list from Settings. Settings also holds device management.
+People use the mobile app one-handed and while switching between a Bot conversation, task details, device setup, and recovery. The home list, chat composer, workspace screens, sheets, and native navigation are the primary operating surfaces. The root tabs are 消息 and 设置. The inbox opens Bot conversations and the local assistant. Tap the conversation title to switch chats. Local assistant drafts and messages live in memory within the current device and network. Changing the service requires starting a new conversation before sending. People can review a proposed ticket in a conversation, or open the ticket list from Settings. Settings also holds device management.
 
 ## Capabilities and Constraints
 
