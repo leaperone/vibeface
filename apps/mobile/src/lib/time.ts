@@ -12,3 +12,13 @@ export function listTime(at: number, now: number): string {
   }
   return `${year}/${date.getMonth() + 1}/${date.getDate()}`
 }
+
+/** End a short group with one timestamp. Always show errors and the newest message time. */
+export function showMessageTime(messages: readonly { created_at_ms: number; role: string }[], index: number) {
+  const current = messages[index]
+  const next = messages[index + 1]
+  if (!next || current.role === 'error') return true
+  const gap = next.created_at_ms - current.created_at_ms
+  return gap < 0 || gap >= 5 * 60_000 ||
+    new Date(current.created_at_ms).getDate() !== new Date(next.created_at_ms).getDate()
+}

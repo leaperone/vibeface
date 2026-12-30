@@ -1,10 +1,10 @@
 import { Button } from '@/components/arc/button'
 import { Input } from '@/components/arc/input'
 import { Text } from '@/components/arc/text'
-import { loadAssistantKey, removeAssistantKey, saveAssistantKey } from '@/platform/assistant-key'
+import { checkAssistantConnection, loadAssistantKey, removeAssistantKey, saveAssistantKey } from '@/platform/assistant-key'
 import { usePhoneBots } from '@/features/bots/phone-context'
 import { router, useLocalSearchParams } from 'expo-router'
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { Alert, View } from 'react-native'
 import { KeyboardAwareScrollView } from 'react-native-keyboard-controller'
 import { SafeAreaView } from 'react-native-safe-area-context'
@@ -19,25 +19,72 @@ export default function PhoneApiSettings() {
   const [state, setState] = useState<'loading' | 'saved' | 'edit' | 'unreadable'>('loading')
   const [error, setError] = useState('')
 
+  const [saved, setSaved] = useState<{ apiBaseUrl: string; apiModel: string } | null>(null)
+  const [checking, setChecking] = useState(false)
+  const [result, setResult] = useState('')
+  const [reload, setReload] = useState(0)
+  const running = useRef(false)
+  const sameUrl = saved?.apiBaseUrl === apiBaseUrl.trim()
+  const changed = saved && (!sameUrl || apiModel.trim() !== saved.apiModel)
+  const complete = Boolean(apiBaseUrl.trim() && apiModel.trim() && (apiKey.trim() || sameUrl))
+  const linked = phone?.history.bots.filter(item => phone.history.view(item.bot_id).model) ?? []
+  const input = { apiBaseUrl, apiModel, apiKey }
+
+  function resetFeedback() {
+    setResult('')
+    setError('')
+  }
+
+  async function check() {
+    if (running.current || !complete) return
+    running.current = true
+    setChecking(true)
+    resetFeedback()
+    try {
+      const outcome = await checkAssistantConnection(input, sameUrl)
+      if (outcome === 'listed') setResult('已连接，服务列出了这个模型。')
+      else if (outcome === 'unlisted') setError('已连接，但模型列表中没有这个名称。')
+      else if (outcome === 'denied') setError('服务拒绝了访问，请检查密钥和权限。')
+      else setError('无法获取模型列表，请检查地址或确认服务支持查询模型。')
+    } catch {
+      setError('连接失败，请检查网络、HTTPS 地址和密钥。')
+    } finally {
+      running.current = false
+      setChecking(false)
+    }
+  }
+
   useEffect(() => {
     let current = true
     void loadAssistantKey().then(value => {
       if (!current) return
       if (value) {
+        setSaved({ apiBaseUrl: value.apiBaseUrl, apiModel: value.apiModel })
         setUrl(value.apiBaseUrl)
         setModel(value.apiModel)
       }
       setState(value ? 'saved' : 'edit')
     }).catch(() => { if (current) setState('unreadable') })
     return () => { current = false }
-  }, [])
+  }, [reload])
+
+  function confirmSave() {
+    if (changed && linked.length) {
+      Alert.alert('更换回复服务或模型？', '保存后，请为使用手机 API 的 Bot 重新选择回复方式。聊天记录会保留。', [
+        { text: '取消', style: 'cancel' }, { text: '确认更换', onPress: () => void save() },
+      ])
+    } else void save()
+  }
 
   async function save() {
-    if (state !== 'edit') return
+    if (state !== 'edit' || running.current || !complete) return
+    running.current = true
+    resetFeedback()
     setState('loading')
-    setError('')
     try {
-      const model = await saveAssistantKey({ apiBaseUrl, apiModel, apiKey })
+      const model = await saveAssistantKey(input, sameUrl)
+      if (changed) phone?.history.clearModels()
+      setSaved(model)
       setKey('')
       setUrl(model.apiBaseUrl)
       setModel(model.apiModel)
@@ -49,6 +96,8 @@ export default function PhoneApiSettings() {
     } catch {
       setState('edit')
       setError('保存失败，请检查 HTTPS 地址、模型和密钥。')
+    } finally {
+      running.current = false
     }
   }
 
@@ -57,6 +106,8 @@ export default function PhoneApiSettings() {
     setError('')
     try {
       await removeAssistantKey()
+      setSaved(null)
+      resetFeedback()
       phone?.history.clearModels()
       setKey('')
       setState('edit')
@@ -71,28 +122,36 @@ export default function PhoneApiSettings() {
       <KeyboardAwareScrollView contentInsetAdjustmentBehavior="automatic" keyboardShouldPersistTaps="handled"
         bottomOffset={24} contentContainerClassName="w-full max-w-3xl self-center gap-5 px-5 py-4">
         <Text className="text-sm leading-5 text-secondary">
-          {bot ? `${mode === 'auto' ? '节点离线时，' : ''}${bot.name} 会把名称、指令、记忆、项目背景和最近对话发给此服务。重连后同步问答。`
+          {bot ? `${mode === 'auto' ? '节点无法回复时，' : ''}${bot.name} 会把名称、指令、记忆、项目背景和最近对话发给此服务。重连后同步问答。`
             : '在对话顶部点 Bot 名字，选择哪些 Bot 可以使用手机 API。密钥只保存在这台设备上。'}
         </Text>
-        {state === 'loading' ? <Text role="status">正在读取配置…</Text> : state === 'edit' ? (
+        {state === 'loading' ? <Text role="status">正在处理配置…</Text> : state === 'edit' ? (
           <>
             <View className="gap-2">
               <Text className="font-medium">服务地址</Text>
-              <Input accessibilityLabel="服务地址" placeholder="https://…/v1" value={apiBaseUrl} keyboardType="url"
-                autoCorrect={false} autoCapitalize="none" onChangeText={url => { setUrl(url); setKey('') }} />
+              <Input accessibilityLabel="服务地址" placeholder="https://…/v1" editable={!checking} value={apiBaseUrl} keyboardType="url"
+                autoCorrect={false} autoCapitalize="none" onChangeText={url => { resetFeedback(); setUrl(url); setKey('') }} />
             </View>
             <View className="gap-2">
               <Text className="font-medium">模型</Text>
-              <Input accessibilityLabel="模型" placeholder="模型名称" value={apiModel} onChangeText={setModel} autoCorrect={false} autoCapitalize="none" />
+              <Input accessibilityLabel="模型" placeholder="模型名称" editable={!checking} value={apiModel} onChangeText={text => { resetFeedback(); setModel(text) }} autoCorrect={false} autoCapitalize="none" />
             </View>
             <View className="gap-2">
               <Text className="font-medium">API Key</Text>
-              <Input accessibilityLabel="API Key" placeholder="粘贴密钥" secureTextEntry value={apiKey} onChangeText={setKey}
+              <Input accessibilityLabel="API Key" placeholder={sameUrl ? '留空继续使用已保存的密钥' : '粘贴密钥'} editable={!checking}
+                secureTextEntry value={apiKey} onChangeText={text => { resetFeedback(); setKey(text) }}
                 autoCorrect={false} autoCapitalize="none" />
             </View>
-            <Button onPress={() => void save()} disabled={!apiBaseUrl.trim() || !apiModel.trim() || !apiKey.trim()}>
+            <Button onPress={confirmSave} disabled={checking || !complete}>
               <Text>{bot ? mode === 'phone' ? '保存并使用手机 API' : '保存并允许自动切换' : '保存到本机'}</Text>
             </Button>
+            {saved ? <Button variant="ghost" disabled={checking} onPress={() => {
+              resetFeedback()
+              setKey('')
+              setModel(saved.apiModel)
+              setUrl(saved.apiBaseUrl)
+              setState('saved')
+            }}><Text>取消编辑</Text></Button> : null}
           </>
         ) : (
           <>
@@ -100,15 +159,32 @@ export default function PhoneApiSettings() {
               <View className="gap-2">
                 <Text className="font-medium">{apiModel}</Text>
                 <Text className="text-sm text-secondary">{apiBaseUrl}</Text>
-                <Text className="text-sm text-secondary">API Key 已保存在本机。</Text>
+                <Text className="text-sm text-secondary">{linked.length ? '已启用 · ' + linked.map(item => item.name).join('、') : '还没有 Bot 使用此配置'}</Text>
+                <Button disabled={checking} onPress={() => { resetFeedback(); setState('edit') }}><Text>编辑配置</Text></Button>
               </View>
             )}
-            <Button variant="danger" onPress={() => Alert.alert('移除手机 API？', '本机的 Bot 将改用节点回复。聊天记录会保留。', [
-              { text: '取消', style: 'cancel' }, { text: '移除', style: 'destructive', onPress: () => void remove() },
-            ])}><Text>移除本机配置</Text></Button>
           </>
         )}
+        {state === 'saved' || state === 'edit' ? (
+          <View className="gap-2">
+            <Button variant="secondary" disabled={!complete || checking} onPress={() => void check()}>
+              <Text>{checking ? '正在连接…' : '测试连接'}</Text>
+            </Button>
+            <Text className="text-xs text-secondary">只查询模型列表，不发送对话。</Text>
+          </View>
+        ) : null}
+        {state === 'unreadable' ? <Button variant="secondary" onPress={() => {
+          resetFeedback()
+          setState('loading')
+          setReload(value => value + 1)
+        }}><Text>重新读取</Text></Button> : null}
+        {result ? <Text role="status" className="text-sm text-success">{result}</Text> : null}
         {error ? <Text role="alert" className="text-sm text-danger">{error}</Text> : null}
+        {state === 'saved' ? (
+          <Button variant="danger" disabled={checking} onPress={() => Alert.alert('移除手机 API？', '本机的 Bot 将改用节点回复。聊天记录会保留。', [
+              { text: '取消', style: 'cancel' }, { text: '移除', style: 'destructive', onPress: () => void remove() },
+            ])}><Text>移除本机配置</Text></Button>
+        ) : null}
       </KeyboardAwareScrollView>
     </SafeAreaView>
   )

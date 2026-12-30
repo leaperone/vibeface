@@ -5,7 +5,6 @@ import { Text } from '@/components/arc/text'
 import { BotFace, ScreenFaces } from '@/components/bot-face'
 import { ConnectionMenu, OfflineBar } from '@/components/connection-pill'
 import { useWorkspace } from '@/data/context'
-import { phoneReplies } from '@/features/bots/phone-history'
 import { usePhoneBots } from '@/features/bots/phone-context'
 import { listTime } from '@/lib/time'
 import { useBots } from '@vibeface/client/bots-context.tsx'
@@ -18,7 +17,13 @@ import { SafeAreaView } from 'react-native-safe-area-context'
 export default function BotsHomeScreen() {
   const { state, store } = useBots()
   const phone = usePhoneBots()
-  const bots = phone?.history.list(state.bots) ?? state.bots
+  const available = phone?.history.list(state.bots) ?? state.bots
+  const bots = available.map(bot => {
+    const id = bot.bot_id
+    const thread = state.threads[id]?.thread
+    const timestamp = phone?.history.lastActivity(id) ?? 0
+    return { ...bot, activity: Math.max(bot.updated_at_ms, timestamp, thread?.messages.at(-1)?.created_at_ms ?? 0) }
+  }).sort((a, b) => b.activity - a.activity)
   const { connection } = useWorkspace()
   const [visible, setVisible] = useState(new Set<string>())
   const onViewableItemsChanged = useCallback(({ viewableItems }: { viewableItems: ListViewToken[] }) => {
@@ -96,10 +101,12 @@ export default function BotsHomeScreen() {
             const thinking = !stale && state.connected && state.selectedBotId === id && thread?.pending
             const draft = state.composers[id]
             const preview = local?.busy ? '正在思考…'
-              : local?.model && local.draft ? '草稿：' + local.draft
               : draft?.uncertain ? '发送结果待确认'
               : draft?.sending ? '正在发送…'
-              : draft?.text.trim() ? '草稿：' + draft.text.trim()
+              : local?.draft.trim() ? '草稿：' + local.draft.trim()
+              : draft?.intent === 'ticket' && draft.text.trim() ? '工单草稿：' + draft.text.trim()
+              : local?.ticketDraft?.trim() ? '工单草稿：' + local.ticketDraft.trim()
+              : !local && draft?.text.trim() ? '草稿：' + draft.text.trim()
               : stale && !local?.pending ? '轻点查看最新对话'
               : thinking ? '正在思考…'
               : last ? (last.role === 'user' ? '你：' : '') + last.content
@@ -111,8 +118,10 @@ export default function BotsHomeScreen() {
                 <View className="min-w-0 flex-1 gap-1">
                   <View className="flex-row items-center gap-2">
                     <Text numberOfLines={1} className="min-w-0 flex-1 font-medium">{bot.name}</Text>
-                    {phoneReplies(local, state.connected) ? <Text className="text-xs text-secondary">手机 API</Text> : null}
-                    <Text className="text-xs text-muted">{listTime(Math.max(last?.created_at_ms ?? 0, bot.updated_at_ms), now)}</Text>
+                    {local?.unsaved || local?.pending ? (
+                      <Text className="text-xs text-secondary">{local.unsaved ? '待保存' : local.syncing ? '同步中' : '待同步'}</Text>
+                    ) : null}
+                    <Text className="text-xs text-muted">{listTime(bot.activity ?? bot.updated_at_ms, now)}</Text>
                   </View>
                   <Text numberOfLines={1} className="text-sm text-secondary">{preview}</Text>
                 </View>

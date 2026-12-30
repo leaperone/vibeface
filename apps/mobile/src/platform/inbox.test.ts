@@ -3,7 +3,7 @@ import test from 'node:test'
 import { fileURLToPath } from 'node:url'
 import { createContext } from 'node:vm'
 import { hookHarness, moduleLoader } from '../../../app/src/lib/test-harness.ts'
-import { listTime } from '../lib/time.ts'
+import { listTime, showMessageTime } from '../lib/time.ts'
 
 type Element = { type: string; props: Record<string, any> }
 const jsx = (type: string, props: Element['props']): Element => ({ type, props })
@@ -24,8 +24,8 @@ function inbox(overrides: Record<string, unknown> = {}) {
     if (name === 'react/jsx-runtime') return { jsx, jsxs: jsx }
     if (name === 'expo-router') return { Stack: { Screen: 'Screen' }, useFocusEffect() {}, router: { push: (path: unknown) => paths.push(path) } }
     if (name === '@/data/context') return { useWorkspace: () => ({ connection: {} }) }
-    if (name === '@/features/bots/phone-history') return { phoneReplies: () => false }
-    if (name === '@/features/bots/phone-context') return { usePhoneBots: () => null }
+    if (name === '@vibeface/client/bot-history.ts') return { phoneReplies: () => false }
+    if (name === '@/features/bots/phone-context') return { usePhoneBots: () => overrides.phone ?? null }
     if (name === '@/lib/time') return { listTime }
     if (name === '@vibeface/client/bots-context.tsx') return { useBots: () => ({ state, store: { resetCreateError() {} } }) }
     return ui
@@ -83,4 +83,29 @@ test('an outdated conversation does not show an old reply or an unverified live 
   const row = elements(list.renderItem({ item: bot }))
   assert.ok(row.some(item => item.props.children === '轻点查看最新对话'))
   assert.ok(!row.some(item => item.props.children === '正在思考…'))
+})
+
+test('a conversation continued on the phone rises to the top and shows its pending status', () => {
+  const bots = [{ bot_id: 'b', name: 'Bot B', updated_at_ms: 200 }, { bot_id: 'a', name: 'Bot A', updated_at_ms: 100 }]
+  const phone = { history: {
+    list: () => bots,
+    lastActivity: (id: string) => id === 'a' ? 300 : 0,
+    view: (id: string) => id === 'a' ? {
+      messages: [{ role: 'assistant', created_at_ms: 300, content: '最新回复' }], pending: 1, draft: '',
+    } : undefined,
+  } }
+  const { list } = inbox({ bots, phone, connected: false })
+  assert.equal(list.data[0].bot_id, 'a')
+  assert.equal(bots[0].bot_id, 'b')
+  const row = elements(list.renderItem({ item: list.data[0] }))
+  assert.ok(row.some(item => item.props.children === '待同步'))
+  assert.ok(row.some(item => item.props.children === '最新回复'))
+})
+
+test('a short exchange has one timestamp, with gaps and errors still visible', () => {
+  const base = new Date(2026, 5, 1, 10, 0).getTime()
+  const messages = [0, 1, 9, 10].map((minutes, i) => ({
+    created_at_ms: base + minutes * 60_000, role: i === 2 ? 'error' : 'assistant',
+  }))
+  assert.deepEqual(messages.map((_, i) => showMessageTime(messages, i)), [false, true, true, true])
 })

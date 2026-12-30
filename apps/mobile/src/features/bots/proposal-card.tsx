@@ -95,6 +95,7 @@ export function MobileProposalCard({
     agent: proposal.draft.agent,
     model: proposal.draft.model ?? null,
   }))
+  const [editingDraft, setEditingDraft] = useState(false)
   const initialDraft = useRef(localDraft)
   const hasEdits = (Object.keys(initialDraft.current) as (keyof TicketDraft)[]).some(
     field => initialDraft.current[field] !== localDraft[field],
@@ -523,98 +524,107 @@ export function MobileProposalCard({
   return (
     <ApprovalPanel>
       <View className="flex-row items-center justify-between gap-2">
-        <Text className="text-sm font-medium text-foreground">待确认工单草稿</Text>
+        <Text className="text-sm font-medium text-foreground">工单草稿</Text>
         <Text className={`text-xs font-medium ${decisionState.uncertain ? 'text-warning' : 'text-info'}`}>
           {decisionState.uncertain ? '确认中' : '待确认'}
         </Text>
       </View>
 
-      <View className="gap-2">
-        <Text className="text-xs text-secondary">标题</Text>
-        <Input
-          value={draft.title}
-          onChangeText={(title) => {
-            if (fieldsLocked) return
-            setValidationError(null)
-            setDraft((prev) => ({ ...prev, title }))
-          }}
-          editable={!fieldsLocked}
-        />
-      </View>
+      {editingDraft && !fieldsLocked ? (
+        <>
+          <View className="gap-2">
+            <Text className="text-xs text-secondary">标题</Text>
+            <Input accessibilityLabel="工单标题"
+              value={draft.title}
+              onChangeText={(title) => {
+                if (fieldsLocked) return
+                setValidationError(null)
+                setDraft((prev) => ({ ...prev, title }))
+              }}
+              editable={!fieldsLocked}
+            />
+          </View>
 
-      <NodePicker
-        label="目标节点"
-        nodes={nodes}
-        value={draft.target_node ?? null}
-        onChange={(target_node) => {
-          if (fieldsLocked) return
-          setValidationError(null)
-          setDraft((prev) => ({ ...prev, target_node }))
-        }}
-        disabled={fieldsLocked}
-        refreshing={nodesLoading}
-        nodesError={nodesError}
-        onRefreshNodes={onRefreshNodes}
-      />
+          <NodePicker
+            label="目标节点"
+            nodes={nodes}
+            value={draft.target_node ?? null}
+            onChange={(target_node) => {
+              if (fieldsLocked) return
+              setValidationError(null)
+              setDraft((prev) => ({ ...prev, target_node }))
+            }}
+            disabled={fieldsLocked}
+            refreshing={nodesLoading}
+            nodesError={nodesError}
+            onRefreshNodes={onRefreshNodes}
+          />
 
-      <View className="gap-2">
-        <Text className="text-xs text-secondary">执行代理</Text>
-        <Segmented
-          options={agentOptions}
-          value={draft.agent}
-          onChange={(agent) => {
-            if (fieldsLocked) return
-            setValidationError(null)
-            setDraft((prev) => ({ ...prev, agent }))
-          }}
-          disabled={fieldsLocked}
-        />
-        {!isBotAgent(draft.agent.trim()) ? (
-          <Text className="text-xs text-danger">
-            当前代理「{draft.agent || '未设置'}」不受支持，请改选 Codex、Claude Code 或 Antigravity。
-          </Text>
-        ) : null}
-      </View>
+          <View className="gap-2">
+            <Text className="text-xs text-secondary">执行代理</Text>
+            <Segmented
+              options={agentOptions}
+              value={draft.agent}
+              onChange={(agent) => {
+                if (fieldsLocked) return
+                setValidationError(null)
+                setDraft((prev) => ({ ...prev, agent }))
+              }}
+              disabled={fieldsLocked}
+            />
+            {!isBotAgent(draft.agent.trim()) ? (
+              <Text className="text-xs text-danger">
+                当前代理「{draft.agent || '未设置'}」不受支持，请改选 Codex、Claude Code 或 Antigravity。
+              </Text>
+            ) : null}
+          </View>
 
-      <View className="gap-2">
-        <Text className="text-xs text-secondary">工作目录（绝对路径）</Text>
-        <Input
-          placeholder="/Users/name/project 或 C:\\work\\project"
-          value={draft.cwd}
-          onChangeText={(cwd) => {
-            if (fieldsLocked) return
-            setValidationError(null)
-            setDraft((prev) => ({ ...prev, cwd }))
-          }}
-          editable={!fieldsLocked}
-        />
-      </View>
+          <View className="gap-2">
+            <Text className="text-xs text-secondary">工作目录（绝对路径）</Text>
+            <Input accessibilityLabel="工作目录"
+              placeholder="/Users/name/project 或 C:\\work\\project"
+              value={draft.cwd}
+              onChangeText={(cwd) => {
+                if (fieldsLocked) return
+                setValidationError(null)
+                setDraft((prev) => ({ ...prev, cwd }))
+              }}
+              editable={!fieldsLocked}
+            />
+          </View>
 
-      <View className="gap-2">
-        <Text className="text-xs text-secondary">模型（可选，留空用节点默认）</Text>
-        <Input
-          placeholder="留空用节点默认"
-          value={draft.model ?? ''}
-          onChangeText={(text) => {
-            if (fieldsLocked) return
-            setDraft((prev) => ({ ...prev, model: text.trim() || null }))
-          }}
-          editable={!fieldsLocked}
-        />
-      </View>
+          <View className="gap-2">
+            <Text className="text-xs text-secondary">模型（可选，留空用节点默认）</Text>
+            <Input
+              placeholder="留空用节点默认"
+              value={draft.model ?? ''}
+              onChangeText={(text) => {
+                if (fieldsLocked) return
+                setDraft((prev) => ({ ...prev, model: text.trim() || null }))
+              }}
+              editable={!fieldsLocked}
+            />
+          </View>
 
-      <View className="gap-2">
-        <Text className="text-xs text-secondary">任务说明</Text>
-        <Textarea
-          value={draft.prompt}
-          onChangeText={(prompt) => {
-            if (fieldsLocked) return
-            setValidationError(null)
-            setDraft((prev) => ({ ...prev, prompt }))
-          }}
-          editable={!fieldsLocked}
-        />
-      </View>
+          <View className="gap-2">
+            <Text className="text-xs text-secondary">任务说明</Text>
+            <Textarea accessibilityLabel="任务说明"
+              value={draft.prompt}
+              onChangeText={(prompt) => {
+                if (fieldsLocked) return
+                setValidationError(null)
+                setDraft((prev) => ({ ...prev, prompt }))
+              }}
+              editable={!fieldsLocked}
+            />
+          </View>
+        </>
+      ) : (
+        <View className="gap-1">
+          <Text className="font-medium">{draft.title || '未填写标题'}</Text>
+          <Text selectable className="text-sm">{draft.prompt || '未填写任务说明'}</Text>
+        </View>
+      )}
 
       <View className="gap-1 rounded-control border border-border bg-surface-muted p-3">
         <Text className="text-xs text-secondary">
@@ -633,6 +643,12 @@ export function MobileProposalCard({
           <Text className="text-xs text-warning">所选节点当前离线，派发后需等节点上线或可能被拒绝。</Text>
         ) : null}
       </View>
+
+      {!fieldsLocked ? (
+        <Button variant="secondary" accessibilityState={{ expanded: editingDraft }} onPress={() => setEditingDraft(value => !value)}>
+          <Text>{editingDraft ? '收起编辑' : blocker ? '补全工单' : '编辑工单'}</Text>
+        </Button>
+      ) : null}
 
       {validationError ? (
         <AlertPanel>

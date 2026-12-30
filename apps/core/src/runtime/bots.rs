@@ -6,7 +6,38 @@ use crate::model::{bots::*, *};
 use anyhow::{Context as _, Result, bail, ensure};
 use serde_json::{Value, json};
 use std::{sync::Arc, time::Duration};
-use vibeface_protocol::{bots::*, tickets::NodeChatRequest};
+use vibeface_protocol::{
+    bots::*,
+    tickets::{NodeChatRequest, NodeChatResponse},
+};
+
+// Only a definite provider refusal may move an unanswered chat to another route.
+// A broken stream or timeout can still have completed remotely.
+fn route_failure(error: &anyhow::Error) -> Option<FailureKind> {
+    let kind = error
+        .downcast_ref::<vibeface_bridge::failure::ExecFailure>()?
+        .kind;
+    matches!(
+        kind,
+        FailureKind::NoModel
+            | FailureKind::ExecutionDisabled
+            | FailureKind::MissingBinary
+            | FailureKind::MissingKey
+            | FailureKind::AuthFailed
+            | FailureKind::Quota
+    )
+    .then_some(kind)
+}
+
+fn alternate_chat_node<'a>(nodes: &'a [Value], local: &str, agent: &str) -> Option<&'a str> {
+    nodes.iter().find_map(|node| {
+        let id = node["device_id"].as_str()?;
+        (id != local
+            && node["online"] == true
+            && node["agents"].as_array()?.iter().any(|a| a == agent))
+        .then_some(id)
+    })
+}
 
 impl Runtime {
     pub(super) async fn bot_rpc(
@@ -338,8 +369,10 @@ impl Runtime {
             .collect();
         let (system, messages) = prompt::context(thread, &nodes, &results);
         let reply = self
-            .infer_chat(
+            .answer_with_fallback(
                 network,
+                &local,
+                &nodes,
                 NodeChatRequest {
                     target_node: None,
                     agent: Some(thread.bot.agent.clone()),
@@ -357,6 +390,70 @@ impl Runtime {
             &reply.text,
             &nodes,
         ))
+    }
+
+    async fn answer_with_fallback(
+        &self,
+        network: &str,
+        local: &str,
+        nodes: &[Value],
+        mut request: NodeChatRequest,
+    ) -> Result<NodeChatResponse> {
+        let mut result = self.infer_chat(network, request.clone()).await;
+        if request.model.is_some()
+            && result.as_ref().err().and_then(route_failure) == Some(FailureKind::NoModel)
+        {
+            let agent = request.agent.as_deref().unwrap_or_default();
+            let same_default =
+                self.providers()
+                    .switches
+                    .execution_models
+                    .iter()
+                    .any(|(provider, model)| {
+                        provider.name() == agent && Some(model) == request.model.as_ref()
+                    });
+            if !same_default {
+                request.model = None;
+                result = self.infer_chat(network, request.clone()).await;
+            }
+        }
+        let Err(error) = result else { return result };
+        let Some(kind) = route_failure(&error) else {
+            return Err(error);
+        };
+        let agent = request.agent.as_deref().unwrap_or_default();
+        let mut peer = alternate_chat_node(nodes, local, agent);
+        if peer.is_none() {
+            // The directory can predate a provider change. Probe capabilities without sending
+            // any conversation content before selecting a peer for the single inference.
+            peer = tokio::time::timeout(Duration::from_secs(3), async {
+                for node in nodes {
+                    let Some(id) = node["device_id"].as_str() else {
+                        continue;
+                    };
+                    if id == local || node["online"] != true {
+                        continue;
+                    }
+                    let mut probe = json!({"type": "capabilities"});
+                    if let Ok(caps) = self.peer_rpc_readonly(network, id, &mut probe).await
+                        && caps["execution"]
+                            .as_array()
+                            .is_some_and(|agents| agents.iter().any(|a| a == agent))
+                    {
+                        return Some(id);
+                    }
+                }
+                None
+            })
+            .await
+            .unwrap_or_default();
+        }
+        let Some(peer) = peer else { return Err(error) };
+        if kind == FailureKind::NoModel {
+            request.model = None;
+        }
+        request.target_node = Some(peer.to_owned());
+        self.node_chat(network, request).await
     }
 
     async fn proposal_issuer(&self, network: &str, req: &BotDecideRequest) -> Result<String> {
@@ -494,4 +591,43 @@ fn truncate(mut text: String, limit: usize) -> String {
         text.truncate(cut);
     }
     text
+}
+
+#[cfg(test)]
+mod routing_tests {
+    use super::*;
+    use vibeface_bridge::failure::ExecFailure;
+
+    #[test]
+    fn bot_alternate_is_online_and_uses_the_same_provider() {
+        let nodes = [
+            json!({"device_id":"local","online":true,"agents":["codex"]}),
+            json!({"device_id":"down","online":false,"agents":["codex"]}),
+            json!({"device_id":"other","online":true,"agents":["claude"]}),
+            json!({"device_id":"peer","online":true,"agents":["codex"]}),
+        ];
+        assert_eq!(alternate_chat_node(&nodes, "local", "codex"), Some("peer"));
+        assert_eq!(alternate_chat_node(&nodes[..3], "local", "codex"), None);
+    }
+
+    #[test]
+    fn bot_never_retries_ambiguous_or_tool_failures() {
+        for kind in [
+            FailureKind::TimedOut,
+            FailureKind::Transport,
+            FailureKind::Lost,
+            FailureKind::Rejected,
+            FailureKind::Unknown,
+        ] {
+            assert_eq!(
+                route_failure(&ExecFailure::new(kind, "not logged in").into()),
+                None
+            );
+        }
+        assert_eq!(
+            route_failure(&ExecFailure::upstream("unknown model", FailureKind::Unknown).into()),
+            Some(FailureKind::NoModel)
+        );
+        assert_eq!(route_failure(&anyhow::anyhow!("unknown model")), None);
+    }
 }

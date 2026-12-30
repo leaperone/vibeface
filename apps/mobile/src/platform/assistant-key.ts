@@ -14,8 +14,35 @@ function validated({ apiBaseUrl, apiModel, apiKey }: Credentials): Credentials {
   return { apiBaseUrl: url.href.replace(/\/+$/, ''), apiModel: apiModel.trim(), apiKey: apiKey.trim() }
 }
 
-export async function saveAssistantKey(input: Credentials) {
-  const credentials = validated(input)
+// A blank edit may reuse the saved key only at its original endpoint.
+async function resolveInput(input: Credentials, reuse: boolean) {
+  if (input.apiKey.trim() || !reuse) return validated(input)
+  const saved = await loadAssistantKey()
+  if (!saved || saved.apiBaseUrl !== input.apiBaseUrl.trim()) throw new Error('服务地址变化后请重新填写密钥。')
+  return validated({ ...input, apiKey: saved.apiKey })
+}
+
+export async function checkAssistantConnection(input: Credentials, reuse = false) {
+  const { apiBaseUrl, apiModel, apiKey } = await resolveInput(input, reuse)
+  const controller = new AbortController()
+  const timer = setTimeout(() => controller.abort(), 12000)
+  try {
+    const response = await fetch(apiBaseUrl + '/models', {
+      headers: { authorization: 'Bearer ' + apiKey },
+      signal: controller.signal, redirect: 'error', credentials: 'omit',
+    })
+    if (response.status === 401 || response.status === 403) return 'denied'
+    if (!response.ok) return 'unavailable'
+    const body = await response.json()
+    if (!Array.isArray(body?.data)) return 'unavailable'
+    return body.data.some((item: { id?: string }) => item?.id === apiModel) ? 'listed' : 'unlisted'
+  } finally {
+    clearTimeout(timer)
+  }
+}
+
+export async function saveAssistantKey(input: Credentials, reuse = false) {
+  const credentials = await resolveInput(input, reuse)
   await privateFiles.run(() => SecureStore.setItemAsync(storageKey, JSON.stringify(credentials), {
     keychainAccessible: SecureStore.WHEN_UNLOCKED_THIS_DEVICE_ONLY,
   }))

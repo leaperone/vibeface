@@ -1,20 +1,23 @@
 import { Button } from '@/components/arc/button'
 import { Skeleton } from '@/components/arc/feedback'
 import { Icon } from '@/components/arc/icon'
-import { ChatComposer, ChatLayout, ChatMessageRow, ConversationTitle } from '@/features/chat/conversation'
+import { PopoverPanel } from '@/components/arc/popover'
+import { ChatComposer, ChatLayout, ChatMessageRow, ConversationTitle, requestPhoneModeConsent } from '@/features/chat/conversation'
 import { AlertPanel } from '@/components/arc/surface'
 import { Text } from '@/components/arc/text'
 import { BotFace, ScreenFaces } from '@/components/bot-face'
+import { useWorkspace } from '@/data/context'
 import { OfflineBar } from '@/components/connection-pill'
-import { phoneReplies } from '@/features/bots/phone-history'
+import { botSettingsExitAction, ticketDraftAvailability } from '@/features/bots/bot-settings-state'
+import { activeDraftTarget, draftNeedsConfirmation, nodeCanReply, phoneReplies, sameDraftTarget, type DraftTarget } from '@vibeface/client/bot-history.ts'
 import { askPhone, usePhoneBots } from '@/features/bots/phone-context'
-import { MobileBotForm, type MobileBotFormValues } from '@/features/bots/bot-form'
+import { MobileBotForm, type MobileBotFormHandle, type MobileBotFormStatus, type MobileBotFormValues } from '@/features/bots/bot-form'
 import { MobileProposalCard } from '@/features/bots/proposal-card'
-import { listTime } from '@/lib/time'
+import { listTime, showMessageTime } from '@/lib/time'
 import { cn } from '@/lib/utils'
 import type { Mood } from '@vibeface/client/avatar/face.ts'
 import { moodOf } from '@vibeface/client/avatar/mood.ts'
-import type { TicketDraft } from '@vibeface/client/bots.ts'
+import { BOT_AGENT_LABELS, isBotAgent, type TicketDraft } from '@vibeface/client/bots.ts'
 import { useBots } from '@vibeface/client/bots-context.tsx'
 import {
   emptyComposerState,
@@ -22,10 +25,12 @@ import {
   emptyThreadState,
 } from '@vibeface/client/bots-store.ts'
 import { useDevice } from '@vibeface/client/identity/context.tsx'
-import { Stack, useFocusEffect, useLocalSearchParams, useRouter } from 'expo-router'
+import { Stack, useFocusEffect, useLocalSearchParams, usePreventRemove, useRouter } from 'expo-router'
 import {
   ArrowDown,
+  ClipboardList,
   Ellipsis,
+  Plus,
   ScrollText,
   X,
 } from 'lucide-react-native'
@@ -33,8 +38,11 @@ import { useCallback, useEffect, useRef, useState, type ComponentRef } from 'rea
 import {
   ActionSheetIOS,
   Alert,
+  BackHandler,
   Keyboard,
+  Modal,
   Platform,
+  Pressable,
   type TextInput,
   RefreshControl,
   ScrollView,
@@ -43,7 +51,8 @@ import {
   type NativeScrollEvent,
   type NativeSyntheticEvent,
 } from 'react-native'
-import { SafeAreaView } from 'react-native-safe-area-context'
+import { useReducedMotion } from 'react-native-reanimated'
+import { SafeAreaView, useSafeAreaInsets } from 'react-native-safe-area-context'
 
 const NEAR_BOTTOM_THRESHOLD_PX = 96
 
@@ -60,11 +69,24 @@ const QUICK_PROMPTS = {
 
 export default function BotThreadScreen() {
   const router = useRouter()
+  const workspace = useWorkspace()
+  const insets = useSafeAreaInsets()
+  const reduced = useReducedMotion()
   const { botId } = useLocalSearchParams<{ botId: string }>()
   const { ready } = useDevice()
   const { state, store } = useBots()
   const phone = usePhoneBots()
   const [editing, setEditing] = useState(false)
+  const [plusOpen, setPlusOpen] = useState(false)
+  const [formStatus, setFormStatus] = useState<MobileBotFormStatus>({
+    dirty: false,
+    busy: false,
+    reconciling: false,
+    uncertain: false,
+    reconciled: false,
+    canSubmit: false,
+  })
+  const formRef = useRef<MobileBotFormHandle | null>(null)
   const input = useRef<ComponentRef<typeof TextInput>>(null)
 
   // Long chat scroll management state & refs.
@@ -86,7 +108,7 @@ export default function BotThreadScreen() {
   const [isNearBottom, setIsNearBottom] = useState(true)
   const [hasUnreadBelow, setHasUnreadBelow] = useState(false)
 
-  const scopeKey = botId ? `${state.networkId ?? 'offline'}:${botId}` : null
+  const scopeKey = botId ? JSON.stringify([workspace.networkId, workspace.deviceId, botId]) : null
 
   const rpc = useCallback(
     (method: string, params: Record<string, unknown>) => ready!.rpc(method, params),
@@ -95,6 +117,7 @@ export default function BotThreadScreen() {
 
   useEffect(() => {
     setEditing(false)
+    setPlusOpen(false)
     positionedScopeRef.current = null
     prependAnchorRef.current = null
     nearBottomRef.current = true
@@ -118,19 +141,59 @@ export default function BotThreadScreen() {
     }, [botId, state.connected, store]),
   )
 
+  const requestCloseSettings = useCallback(() => {
+    const action = botSettingsExitAction(formStatus)
+    if (action === 'blocked') return
+    if (action === 'confirm') {
+      Alert.alert(
+        '放弃未保存的修改？',
+        formStatus.uncertain
+          ? '上次保存结果待确认，离开前建议先刷新状态。确定要离开吗？'
+          : '你对 Bot 设置的修改尚未保存。',
+        [
+          { text: '继续编辑', style: 'cancel' },
+          { text: '放弃修改', style: 'destructive', onPress: () => setEditing(false) },
+        ],
+      )
+      return
+    }
+    setEditing(false)
+  }, [formStatus])
+
+  useEffect(() => {
+    if (!editing) return
+    const sub = BackHandler.addEventListener('hardwareBackPress', () => {
+      requestCloseSettings()
+      return true
+    })
+    return () => sub.remove()
+  }, [editing, requestCloseSettings])
+
+  usePreventRemove(editing, requestCloseSettings)
+
   const threadState = botId ? (state.threads[botId] ?? emptyThreadState()) : emptyThreadState()
   const thread =
     threadState.thread && botId && threadState.thread.bot.bot_id === botId ? threadState.thread : null
   const local = botId ? phone?.history.view(botId, thread) : undefined
   const activeBot = thread?.bot ?? state.bots.find(b => b.bot_id === botId) ?? phone?.history.bots.find(b => b.bot_id === botId) ?? local?.bot ?? null
   const nodeDraft = state.composers[botId] ?? emptyComposerState()
-  const direct = Boolean(phoneReplies(local, state.connected) && nodeDraft.intent === 'chat' && !nodeDraft.uncertain && !nodeDraft.sending && !nodeDraft.reconciling)
-  const composer = direct && local
-    ? { ...emptyComposerState(), text: local.busy ? '' : local.draft, sending: local.busy, error: local.error ?? null }
+  const nodeWriteLocked = Boolean(nodeDraft.uncertain || nodeDraft.sending || nodeDraft.reconciling)
+  const ticketMode = nodeDraft.intent === 'ticket'
+  const nodeAvailable = nodeCanReply(state.connected, state.nodes, activeBot?.agent)
+  const direct = Boolean(phoneReplies(local, nodeAvailable) && !ticketMode && !nodeWriteLocked)
+  const useDurableChatDraft = Boolean(phone && local && !ticketMode && !nodeWriteLocked)
+  const composer = useDurableChatDraft && local
+    ? { ...emptyComposerState(), text: local.busy ? '' : local.draft, sending: local.busy, error: local.error ?? nodeDraft.error ?? null }
     : nodeDraft
   function setText(text: string) {
-    if (direct) phone?.history.draft(botId, text)
-    else store.setDraftText(botId, text)
+    if (!botId) return
+    if (ticketMode || nodeWriteLocked || !phone) {
+      if (ticketMode) phone?.history.saveTicketDraft(botId, text)
+      store.setDraftText(botId, text)
+      return
+    }
+    if (nodeDraft.error) store.clearSendError(botId)
+    phone.history.draft(botId, text, activeDraftTarget(local, nodeAvailable))
   }
   const updateState = botId ? state.updateStateByBot[botId] : undefined
 
@@ -231,7 +294,7 @@ export default function BotThreadScreen() {
   }
 
   async function handleUpdate(values: MobileBotFormValues, revision?: string) {
-    if (!activeBot) return
+    if (!activeBot || !state.connected) return
     const updated = await store.updateBot({
       bot_id: activeBot.bot_id,
       // Strictly forward the form's original base revision — never substitute latest remote revision.
@@ -248,21 +311,108 @@ export default function BotThreadScreen() {
     if (updated) setEditing(false)
   }
 
-  async function handleSend() {
+  function targetLabel(target: DraftTarget | undefined) {
+    if (target?.kind === 'phone') return `手机 API（${new URL(target.apiBaseUrl).host} · ${target.apiModel}）`
+    const agent = activeBot && isBotAgent(activeBot.agent) ? BOT_AGENT_LABELS[activeBot.agent] : activeBot?.agent
+    return `节点（${agent ?? '节点服务'}）`
+  }
+
+  async function executeSend(confirmedTarget?: DraftTarget) {
     if (local?.unsaved || !botId || sendInFlightRef.current || composer.sending || composer.reconciling) return
     if (composer.uncertain && !composer.reconciled) return
     if (!composer.uncertain && !composer.text.trim()) return
+    if (confirmedTarget && phone) {
+      const current = store.getState()
+      const currentTarget = activeDraftTarget(phone.history.view(botId, current.threads[botId]?.thread),
+        nodeCanReply(current.connected, current.nodes, activeBot?.agent))
+      if (!sameDraftTarget(confirmedTarget, currentTarget)) return
+      if (!phone.history.confirmDraftTarget(botId, confirmedTarget)) return
+    }
     sendInFlightRef.current = true
     try {
-      const sent = direct
-        ? activeBot && await phone?.history.send(activeBot, thread, askPhone)
-        : !local?.pending && await store.sendMessage(botId)
+      if (direct) {
+        const sent = activeBot ? await phone?.history.send(activeBot, thread, askPhone) : false
+        if (sent) scrollToLatest(true)
+        return
+      }
+      if (local?.pending) return
+      if (ticketMode) {
+        if (!nodeDraft.uncertain && phone && !phone.history.saveTicketDraft(botId, '')) return
+        const sent = await store.sendMessage(botId)
+        if (sent) {
+          store.setDraftIntent(botId, 'chat')
+          scrollToLatest(true)
+        } else if (store.getState().composers[botId]?.text === composer.text && !store.getState().composers[botId]?.uncertain) {
+          phone?.history.saveTicketDraft(botId, composer.text)
+        }
+        return
+      }
+      // Hand off once. Only the Node store owns an in-flight or unconfirmed write.
+      if (!nodeDraft.uncertain) {
+        if (phone && !phone.history.clearDraft(botId)) return
+        store.setDraftText(botId, composer.text)
+      }
+      const sent = await store.sendMessage(botId)
+      const after = store.getState()
+      const result = after.composers[botId]
+      if (!sent && phone && after.networkId === state.networkId && !result?.uncertain && result?.text === composer.text) {
+        phone.history.draft(botId, composer.text, { kind: 'node' })
+      }
       if (sent) {
         scrollToLatest(true)
       }
     } finally {
       sendInFlightRef.current = false
     }
+  }
+
+  async function handleSend() {
+    if (local?.unsaved || !botId || sendInFlightRef.current || composer.sending || composer.reconciling) return
+    if (composer.uncertain && !composer.reconciled) return
+    if (!composer.uncertain && !composer.text.trim()) return
+    if (useDurableChatDraft && draftNeedsConfirmation(local, nodeAvailable)) {
+      const nextTarget = activeDraftTarget(local, nodeAvailable)
+      Alert.alert(
+        nextTarget.kind === 'phone' ? '改用手机 API 发送？' : '改用节点发送？',
+        `这条草稿原本准备发给${targetLabel(local?.draftTarget)}，当前回复服务已切换为${targetLabel(nextTarget)}。草稿已保留，确认后再发送。`,
+        [
+          { text: '取消', style: 'cancel' },
+          { text: '继续发送', onPress: () => void executeSend(nextTarget) },
+        ],
+      )
+      return
+    }
+    await executeSend()
+  }
+
+  async function continueOnPhone() {
+    if (!phone || !botId || !activeBot) return
+    if (local?.unsaved || local?.busy || nodeWriteLocked || ticketMode) return
+    await requestPhoneModeConsent({
+      botName: activeBot.name,
+      mode: 'phone',
+      onConfigure: (mode) => router.push({ pathname: '/phone-api', params: { botId, mode } }),
+      onConfirm: (model) => {
+        if (!phone.history.choose(botId, model, 'phone')) {
+          Alert.alert('切换失败', '无法保存回复方式，请检查手机存储。')
+        }
+      },
+    })
+  }
+
+  function enterTicketMode() {
+    if (!botId || !ticketAction.available) return
+    setPlusOpen(false)
+    store.setDraftIntent(botId, 'ticket')
+    if (local) store.setDraftText(botId, local.ticketDraft)
+    input.current?.focus()
+  }
+
+  function exitTicketMode() {
+    if (!botId || composerLocked) return
+    if (phone && !phone.history.saveTicketDraft(botId, nodeDraft.text)) return
+    store.setDraftIntent(botId, 'chat')
+    if (phone) store.setDraftText(botId, '')
   }
 
   function handleQuickPrompt(prompt: string) {
@@ -291,6 +441,15 @@ export default function BotThreadScreen() {
 
   const now = Date.now()
   const composerLocked = Boolean(local?.unsaved) || composer.sending || composer.uncertain || composer.reconciling
+  const ticketAction = ticketDraftAvailability({
+    connected: state.connected,
+    unsaved: Boolean(local?.unsaved),
+    busy: Boolean(local?.busy),
+    sending: composer.sending,
+    reconciling: composer.reconciling,
+    uncertain: composer.uncertain,
+    pendingPhoneSync: Boolean(local?.pending),
+  })
   const canSendNow =
     !local?.unsaved &&
     (direct ? Boolean(activeBot) : state.connected && !local?.pending) &&
@@ -319,12 +478,31 @@ export default function BotThreadScreen() {
         options={{
           title: activeBot?.name ?? 'Bot 对话',
           headerTransparent: false,
+          headerBackVisible: !editing,
+          gestureEnabled: !editing,
           headerTitle: editing ? 'Bot 设置' : () => (
             <ConversationTitle botId={botId} name={activeBot?.name ?? 'Bot 对话'} mood={mood} />
           ),
+          headerLeft: editing ? () => (
+            <Button
+              variant="ghost"
+              accessibilityLabel="取消 Bot 设置"
+              disabled={formStatus.busy || formStatus.reconciling}
+              onPress={requestCloseSettings}
+            >
+              <Text>取消</Text>
+            </Button>
+          ) : undefined,
           headerRight: () => editing ? (
-            <Button variant="ghost" accessibilityLabel="完成 Bot 设置" onPress={() => setEditing(false)}>
-              <Text>完成</Text>
+            <Button
+              variant="ghost"
+              accessibilityLabel={formStatus.busy ? '保存中' : formStatus.uncertain ? '重试保存 Bot 设置' : '保存 Bot 设置'}
+              disabled={!state.connected || !formStatus.canSubmit || (!formStatus.dirty && !formStatus.uncertain)}
+              onPress={() => formRef.current?.submit()}
+            >
+              <Text className="font-medium text-foreground">
+                {formStatus.busy ? '保存中…' : formStatus.uncertain ? '重试保存' : '保存'}
+              </Text>
             </Button>
           ) : (
             <Button variant="ghost" iconOnly accessibilityLabel="对话选项" onPress={openOptions}>
@@ -342,7 +520,7 @@ export default function BotThreadScreen() {
             keyboardShouldPersistTaps="handled"
           >
             <MobileBotForm
-              key={`${state.networkId ?? 'offline'}:${activeBot.bot_id}`}
+              key={scopeKey}
               mode="edit"
               bot={activeBot}
               nodes={state.nodes}
@@ -350,12 +528,15 @@ export default function BotThreadScreen() {
               nodesError={state.nodesError}
               pendingRequest={updateState?.pendingRequest}
               busy={Boolean(updateState?.busy)}
-              error={updateState?.error ?? null}
+              error={state.connected ? updateState?.error ?? null : '节点离线，重新连接后可以保存。'}
               uncertain={Boolean(updateState?.uncertain)}
               reconciled={Boolean(updateState?.reconciled)}
               reconciling={Boolean(updateState?.reconciling)}
+              hideActions
+              formRef={formRef}
+              onStatusChange={setFormStatus}
               onSubmit={handleUpdate}
-              onCancel={() => setEditing(false)}
+              onCancel={requestCloseSettings}
               onRefresh={() => void store.reconcileUpdate(activeBot.bot_id)}
               onRefreshNodes={() => void store.refreshNodes()}
             />
@@ -468,10 +649,10 @@ export default function BotThreadScreen() {
                     ) : null}
                   </View>
                 ) : (
-                  messages.map((message) => {
+                  messages.map((message, index) => {
                     return (
                       <View key={message.message_id} className="gap-3">
-                        <ChatMessageRow role={message.role} content={message.content} time={listTime(message.created_at_ms, now)}
+                        <ChatMessageRow role={message.role} content={message.content} time={showMessageTime(messages, index) ? listTime(message.created_at_ms, now) : undefined}
                           avatar={<BotFace bot={{ bot_id: botId, avatar: null }} mood="idle" size={28} still />} />
 
                         {message.proposals.map((proposal) => {
@@ -559,14 +740,22 @@ export default function BotThreadScreen() {
               <View className="gap-2 bg-background px-4 pb-3 pt-2">
                 <View className="w-full max-w-3xl gap-2 self-center">
                   {!state.connected && !direct ? <OfflineBar chat className="self-center" /> : null}
+                  {direct && state.connected && local?.mode === 'auto' && !local.pending && (!nodeAvailable || messages.at(-1)?.role === 'error') ? (
+                    <Text role="status" className="text-xs text-secondary">节点暂时无法回复，下一条将使用手机 API。</Text>
+                  ) : null}
                   {direct && !state.connected && !local?.pending ? (
                     <Text role="status" className="text-xs text-secondary">正在用手机 API 聊天，节点恢复后自动同步。</Text>
                   ) : null}
                   {local?.pending ? (
-                    <View className="flex-row items-center gap-2">
-                      <Text role="status" className="flex-1 text-xs text-secondary">
+                    <View className="flex-row flex-wrap items-center gap-2">
+                      <Text role="status" className="min-w-0 flex-1 text-xs text-secondary">
                         {local.syncError ?? (local.syncing ? '正在同步…' : '已存本机，连上节点后同步')} · {local.pending} 轮
                       </Text>
+                      {!direct && phone && activeBot ? (
+                        <Button variant="secondary" size="sm" disabled={composerLocked || ticketMode} onPress={() => void continueOnPhone()}>
+                          <Text>改用手机继续</Text>
+                        </Button>
+                      ) : null}
                       {local.syncError && phone?.link ? (
                         <Button variant="ghost" size="sm" onPress={() => phone.history.sync(botId, phone.link!)}>
                           <Text>重试同步</Text>
@@ -627,16 +816,54 @@ export default function BotThreadScreen() {
                         <Icon as={ScrollText} className="size-4 text-secondary" />
                         <Text className="flex-1 text-sm text-secondary">工单草稿 · 确认后才会派发</Text>
                         <Button variant="ghost" iconOnly accessibilityLabel="退出工单草稿模式" disabled={composerLocked}
-                          onPress={() => store.setDraftIntent(botId, 'chat')}><Icon as={X} /></Button>
+                          onPress={exitTicketMode}><Icon as={X} /></Button>
                       </View>
                     ) : null}
                     leading={composer.intent === 'chat' ? (
-                      <Button variant="ghost" iconOnly accessibilityLabel="切换为工单草稿模式" disabled={composerLocked || !state.connected || Boolean(local?.pending)}
-                        onPress={() => { store.setDraftIntent(botId, 'ticket'); input.current?.focus() }}>
-                        <Icon as={ScrollText} className="size-5" />
+                      <Button variant="ghost" iconOnly accessibilityLabel="更多操作"
+                        onPress={() => { Keyboard.dismiss(); setPlusOpen(true) }}>
+                        <Icon as={Plus} className="size-5" />
                       </Button>
                     ) : null}
                   />
+                  <Modal transparent visible={plusOpen} animationType={reduced ? 'none' : 'fade'} onRequestClose={() => setPlusOpen(false)}>
+                    <View className="flex-1 justify-end bg-foreground/20 px-3" style={{ paddingBottom: insets.bottom + 8 }}>
+                      <Pressable className="absolute inset-0" accessibilityRole="button" accessibilityLabel="关闭更多操作" onPress={() => setPlusOpen(false)} />
+                      <PopoverPanel className="w-full max-w-3xl self-center gap-1">
+                        <View className="flex-row items-center justify-between ps-3">
+                          <Text role="heading" className="font-medium">更多操作</Text>
+                          <Button iconOnly variant="ghost" accessibilityLabel="关闭" onPress={() => setPlusOpen(false)}><Icon as={X} /></Button>
+                        </View>
+                        <Pressable
+                          accessibilityRole="button"
+                          accessibilityState={{ disabled: !ticketAction.available }}
+                          disabled={!ticketAction.available}
+                          onPress={enterTicketMode}
+                          className={cn(
+                            'min-h-14 flex-row items-center gap-3 rounded-control px-3 py-2.5',
+                            ticketAction.available ? 'active:bg-surface-muted' : 'opacity-50',
+                          )}
+                        >
+                          <Icon as={ScrollText} className="size-5 text-foreground" />
+                          <View className="min-w-0 flex-1 gap-0.5">
+                            <Text className="text-base font-medium text-foreground">生成工单草稿</Text>
+                            <Text className="text-xs text-secondary">{ticketAction.reason}</Text>
+                          </View>
+                        </Pressable>
+                        <Pressable
+                          accessibilityRole="button"
+                          onPress={() => { setPlusOpen(false); router.push('/tickets') }}
+                          className="min-h-14 flex-row items-center gap-3 rounded-control px-3 py-2.5 active:bg-surface-muted"
+                        >
+                          <Icon as={ClipboardList} className="size-5 text-foreground" />
+                          <View className="min-w-0 flex-1 gap-0.5">
+                            <Text className="text-base font-medium text-foreground">查看工单</Text>
+                            <Text className="text-xs text-secondary">查看所有工单状态与结果</Text>
+                          </View>
+                        </Pressable>
+                      </PopoverPanel>
+                    </View>
+                  </Modal>
                 </View>
               </View>
             ) : null}

@@ -5,9 +5,9 @@ import { createContext } from 'node:vm'
 import { moduleLoader } from '../../../app/src/lib/test-harness.ts'
 import type * as AssistantKeys from './assistant-key.ts'
 
-function fixture() {
+function fixture(request?: typeof fetch) {
   const values = new Map<string, string>()
-  const load = moduleLoader(createContext({ URL }), name => {
+  const load = moduleLoader(createContext({ URL, fetch: request, AbortController, setTimeout, clearTimeout }), name => {
     if (name === './files') return { privateFiles: { run: (work: () => unknown) => work() } }
     if (name === 'expo-secure-store') return {
       WHEN_UNLOCKED_THIS_DEVICE_ONLY: 17,
@@ -57,4 +57,33 @@ test('direct requests validate even after a failed save and never reuse a key at
   await assert.rejects(keys.assistantRequest({ ...model, apiModel: 'other' }))
   await keys.removeAssistantKey()
   await assert.rejects(keys.assistantRequest(model))
+})
+
+test('editing the model keeps the key at its own service and probing never overwrites it or sends a chat', async () => {
+  const targets: string[] = []
+  const keys = fixture(async (url, options) => {
+    targets.push(String(url))
+    assert.equal(options?.body, undefined)
+    assert.equal(options?.redirect, 'error')
+    assert.equal(new Headers(options?.headers).get('authorization'), 'Bearer ' + settings.apiKey)
+    return Response.json({ data: [{ id: 'model2' }] })
+  })
+  const previous = await keys.saveAssistantKey(settings)
+  const change = { ...previous, apiModel: 'model2', apiKey: '' }
+  const redirected = { ...change, apiBaseUrl: 'https://other.example/v1' }
+  await assert.rejects(keys.checkAssistantConnection(redirected, true))
+  await assert.rejects(keys.saveAssistantKey(redirected, true))
+  assert.equal(await keys.checkAssistantConnection(change, true), 'listed')
+  assert.equal((await keys.loadAssistantKey())?.apiModel, 'model')
+  assert.deepEqual(targets, [settings.apiBaseUrl + '/models'])
+  await keys.saveAssistantKey(change, true)
+  assert.deepEqual({ ...await keys.loadAssistantKey() }, { ...settings, apiModel: 'model2' })
+})
+
+test('an unsuccessful connection check never reports a model as available', async () => {
+  const keys = fixture(async () => new Response('', { status: 401 }))
+  assert.equal(await keys.checkAssistantConnection(settings), 'denied')
+  assert.equal(await keys.loadAssistantKey(), null)
+  const empty = fixture(async () => Response.json({ data: [] }))
+  assert.equal(await empty.checkAssistantConnection(settings), 'unlisted')
 })

@@ -1,7 +1,15 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import type { BotProfile, BotThread } from '@vibeface/client/bots.ts'
-import { PhoneHistory, phoneReplies, type PhoneLink } from '../features/bots/phone-history.ts'
+import {
+  PhoneHistory,
+  activeDraftTarget,
+  nodeCanReply,
+  draftNeedsConfirmation,
+  phoneReplies,
+  replyModeOf,
+  type PhoneLink,
+} from '@vibeface/client/bot-history.ts'
 
 const bot: BotProfile = {
   bot_id: 'bot-1', name: 'Example', agent: 'antigravity', revision: 'one', revision_order: '1',
@@ -214,4 +222,183 @@ test('switching identities while loading credentials invalidates the outgoing re
   history.dispose()
   assert.equal(await sent, false)
   assert.equal(allowed, false)
+})
+
+test('node chat draft survives disconnect in auto mode, requires confirmation before sending on phone, and never resurrects after sync', async () => {
+  const { history, reopen } = fixture()
+  history.draft(id, '')
+  history.choose(id, model, 'auto')
+  assert.equal(replyModeOf(history.view(id)), 'auto')
+  assert.equal(phoneReplies(history.view(id), true), false)
+
+  // Typed while connected on node.
+  history.draft(id, 'typed on node', activeDraftTarget(history.view(id), true))
+  assert.equal(history.view(id).draft, 'typed on node')
+  assert.deepEqual(history.view(id).draftTarget, { kind: 'node' })
+  assert.equal(phoneReplies(history.view(id), true), false)
+  assert.equal(draftNeedsConfirmation(history.view(id), true), false)
+
+  // Node disconnects: draft stays visible, active target switches to phone, confirmation is required.
+  const afterDisconnect = reopen().view(id)
+  assert.equal(afterDisconnect.draft, 'typed on node')
+  assert.equal(phoneReplies(afterDisconnect, false), true)
+  assert.equal(draftNeedsConfirmation(afterDisconnect, false), true)
+
+  // Unconfirmed send on phone is blocked (no accidental sending to a changed recipient).
+  let sentCount = 0
+  assert.equal(await history.send(bot, thread, async () => { sentCount++; return 'nope' }), false)
+  assert.equal(sentCount, 0)
+  assert.equal(history.view(id).draft, 'typed on node')
+
+  // Editing existing draft before confirming keeps the original target locked.
+  history.draft(id, 'typed on node edited', activeDraftTarget(history.view(id), false))
+  assert.equal(draftNeedsConfirmation(history.view(id), false), true)
+
+  // Explicit confirmation adopts phone target, sends once, clears draft, and does not resurrect after sync.
+  assert.equal(history.confirmDraftTarget(id, activeDraftTarget(history.view(id), false)), true)
+  assert.equal(draftNeedsConfirmation(history.view(id), false), false)
+  assert.equal(await history.send(bot, thread, async () => { sentCount++; return 'phone reply' }), true)
+  assert.equal(sentCount, 1)
+  assert.equal(reopen().view(id).draft, '')
+  assert.equal(reopen().view(id).draftTarget, undefined)
+
+  await history.sync(id, {
+    node: 'one', current: () => true, rpc: async (_, pair) => ({ ...pair, stored: true }), refresh: async () => {},
+  })
+  const synced = reopen().view(id)
+  assert.equal(synced.pending, 0)
+  assert.equal(synced.draft, '')
+  assert.equal(phoneReplies(synced, true), false)
+})
+
+test('switching providers or phone models preserves draft text, requires confirmation, and isolates identities', async () => {
+  const { history, reopen } = fixture()
+  assert.equal(replyModeOf(history.view(id)), 'phone')
+  assert.equal(history.view(id).draft, 'question')
+
+  // Switch from phone to node: draft stays visible and requires confirmation before sending to node.
+  assert.equal(history.choose(id), true)
+  assert.equal(replyModeOf(history.view(id)), 'node')
+  assert.equal(history.view(id).draft, 'question')
+  assert.equal(draftNeedsConfirmation(history.view(id), true), true)
+
+  // Switch to a different phone model: still requires confirmation.
+  const otherModel = { apiBaseUrl: 'https://other.invalid/v1', apiModel: 'other-model' }
+  assert.equal(history.choose(id, otherModel, 'phone'), true)
+  assert.equal(draftNeedsConfirmation(history.view(id), true), true)
+  assert.equal(await history.send(bot, thread, async () => 'blocked'), false)
+
+  // Other network, device, or bot never sees this draft.
+  assert.equal(reopen('two', 'phone').view(id).draft, '')
+  assert.equal(reopen('one', 'tablet').view(id).draft, '')
+  assert.equal(reopen().view('bot-2').draft, '')
+
+  // Clearing draft resets target so fresh text targets the current provider without confirmation.
+  history.draft(id, '')
+  assert.equal(history.view(id).draftTarget, undefined)
+  history.draft(id, 'fresh', activeDraftTarget(history.view(id), true))
+  assert.equal(draftNeedsConfirmation(history.view(id), true), false)
+})
+
+test('switching to node while phone sync is pending preserves queued pairs and issuer constraints when continuing on phone', async () => {
+  const { history, reopen } = fixture()
+  assert.equal(await history.send(bot, thread, async () => 'first reply'), true)
+  // First sync attempt pins issuer = 'node-a' then fails before import completes.
+  await history.sync(id, {
+    node: 'node-a',
+    current: () => true,
+    rpc: async () => { throw Error('lost response') },
+    refresh: async () => {},
+  })
+  assert.equal(reopen().view(id).pending, 1)
+
+  // User switches to node mode while pending sync remains.
+  assert.equal(history.choose(id), true)
+  assert.equal(replyModeOf(history.view(id)), 'node')
+  assert.equal(reopen().view(id).pending, 1)
+
+  // User chooses to continue on phone: queued pair and original issuer constraint remain intact.
+  assert.equal(history.choose(id, model, 'phone'), true)
+  assert.equal(replyModeOf(history.view(id)), 'phone')
+  history.draft(id, 'follow-up', activeDraftTarget(history.view(id), true))
+  assert.equal(await history.send(bot, thread, async () => 'second reply'), true)
+  assert.equal(reopen().view(id).pending, 2)
+
+  // A different node ('node-b') still cannot re-import the pair pinned to 'node-a'.
+  const methodsOnB: string[] = []
+  await reopen().sync(id, {
+    node: 'node-b',
+    current: () => true,
+    rpc: async (method, params) => {
+      methodsOnB.push(method)
+      return { ...params, stored: false }
+    },
+    refresh: async () => {},
+  })
+  assert.deepEqual(methodsOnB, ['bot_import_status'])
+  assert.equal(reopen().view(id).pending, 2)
+})
+
+test('automatic routing respects known capabilities and a failed last turn without replaying the prompt', () => {
+  const { history } = fixture()
+  history.choose(id, model, 'auto')
+  history.clearDraft(id)
+  const local = { device_id: 'local', name: 'local', local: true, online: true, revoked: false, max_seq: 1, head_hash: '' }
+  const peer = { ...local, device_id: 'peer', local: false, capabilities: { execution: ['antigravity'] } }
+  assert.ok(nodeCanReply(true, [local], bot.agent))
+  const disabled = { ...local, capabilities: { execution: [] } }
+  assert.ok(!nodeCanReply(true, [disabled, { ...peer, online: false }], bot.agent))
+  assert.ok(nodeCanReply(true, [disabled, peer], bot.agent))
+  const failed = history.view(id, { bot, messages: thread.messages.slice(0, 3) })
+  assert.ok(phoneReplies(failed, true))
+  assert.equal(failed.draft, '')
+  assert.equal(failed.pending, 0)
+  assert.ok(!phoneReplies(history.view(id, thread), true))
+})
+
+test('ticket and chat drafts survive independently and a failed handoff keeps the chat editable', () => {
+  const { history, reopen, storage } = fixture()
+  assert.ok(history.saveTicketDraft(id, 'build'))
+  assert.equal(reopen().view(id).ticketDraft, 'build')
+  assert.equal(reopen('two').view(id).ticketDraft, '')
+  storage.setItem = () => { throw Error() }
+  assert.equal(history.clearDraft(id), false)
+  assert.equal(reopen().view(id).draft, 'question')
+})
+
+test('malformed disposable cache never hides the queued reply or blocks edits', async () => {
+  const { values, history, reopen } = fixture()
+  await history.send(bot, thread, async () => 'keep this')
+  const key = [...values.keys()].find(key => key.endsWith('recent:' + id))!
+  values.set(key, '{')
+  const restored = reopen()
+  assert.equal(restored.view(id).messages.at(-1)?.content, 'keep this')
+  restored.draft(id, 'still editable')
+  assert.equal(reopen().view(id).draft, 'still editable')
+  assert.equal(reopen().view(id).pending, 1)
+})
+
+test('the draft does not rewrite the timeline, and fresh drafts stay usable at quota', () => {
+  const { values, history, storage } = fixture()
+  history.clearDraft(id)
+  assert.ok(![...values.entries()].find(([k]) => k.endsWith('bot:' + id))![1].includes('private report'))
+  storage.setItem = () => { throw Error() }
+  history.draft(id, 'new draft', { kind: 'node' })
+  assert.equal(history.view(id).draft, 'new draft')
+  assert.ok(history.clearDraft(id))
+  assert.equal(history.view(id).draft, '')
+})
+
+test('reopening a network drops a stale API binding without losing its draft or completed turn', async () => {
+  const { history, reopen } = fixture()
+  await history.send(bot, thread, async () => 'on this phone')
+  history.draft(id, 'continue')
+  history.clearModels(model)
+  assert.equal(history.view(id).model?.apiModel, model.apiModel)
+  history.clearModels({ ...model, apiBaseUrl: 'https://different.invalid/v1' })
+  const restored = reopen().view(id)
+  assert.equal(restored.model, undefined)
+  assert.equal(restored.pending, 1)
+  assert.equal(restored.draft, 'continue')
+  assert.ok(draftNeedsConfirmation(restored, true))
 })

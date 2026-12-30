@@ -1,5 +1,5 @@
 import { useWorkspace } from '@/data/context'
-import { assistantRequest } from '@/platform/assistant-key'
+import { assistantRequest, loadAssistantKey } from '@/platform/assistant-key'
 import { privateFiles } from '@/platform/files'
 import { storage } from '@/platform/storage'
 import { sendAssistantMessage, type ChatMessage } from '@vibeface/client/assistant-chat.ts'
@@ -7,7 +7,7 @@ import { useBots } from '@vibeface/client/bots-context.tsx'
 import { useDevice } from '@vibeface/client/identity/context.tsx'
 import { createContext, useContext, useEffect, useMemo, useSyncExternalStore, type ReactNode } from 'react'
 import { AppState } from 'react-native'
-import { PhoneHistory, type PhoneLink, type PhoneModel } from './phone-history'
+import { PhoneHistory, type PhoneLink, type PhoneModel } from '@vibeface/client/bot-history.ts'
 
 const Context = createContext<{ history: PhoneHistory; link?: PhoneLink } | null>(null)
 const inactive = () => () => {}
@@ -41,9 +41,25 @@ export function PhoneBotsProvider({ children }: { children: ReactNode }) {
   const { state, store } = useBots()
   const { ready } = device
   const allowed = session.phase === 'ready' && device.identity?.deviceId === deviceId &&
-    !['removed', 'blocked', 'key_lost', 'erasing', 'erase_failed'].includes(device.phase)
+    !['removed', 'blocked', 'key_lost', 'erasing', 'erase_failed', 'disconnected', 'unpaired'].includes(device.phase)
   const history = useMemo(() => allowed && networkId && deviceId ? historyFor(networkId, deviceId) : null,
     [allowed, networkId, deviceId])
+  useEffect(() => {
+    if (['removed', 'blocked', 'key_lost', 'erasing', 'erase_failed', 'disconnected', 'unpaired'].includes(device.phase)) {
+      active?.history.dispose()
+      active = undefined
+    }
+  }, [device.phase])
+  useEffect(() => {
+    if (!history) return
+    let current = true
+    // Another network on this phone can replace the single device credential.
+    // A locked Keychain is temporary and must not revoke an existing choice.
+    void loadAssistantKey().then(saved => {
+      if (current) history.clearModels(saved ?? undefined)
+    }).catch(() => {})
+    return () => { current = false }
+  }, [history])
   const revision = useSyncExternalStore(history?.subscribe ?? inactive, history?.version ?? zero)
   const link = useMemo<PhoneLink | undefined>(() => {
     if (!history || !ready || !state.connected || state.networkId !== networkId ||

@@ -495,7 +495,7 @@ test('definite rejection clears guard while unknown-outcome errors keep guard', 
     target_node: 'node-a',
     agent: 'codex',
   })
-  assert.equal(res.outcome, 'rejected')
+  assert.deepEqual(res, { outcome: 'rejected', error: '工单创建失败。' })
   assert.equal(store.getEntry(scope).kind, 'idle')
 
   assert.equal(

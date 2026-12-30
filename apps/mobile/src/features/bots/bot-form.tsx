@@ -17,9 +17,23 @@ import {
 } from '@vibeface/client/bots.ts'
 import { useBots } from '@vibeface/client/bots-context.tsx'
 import type { NodeInfo } from '@vibeface/client/nodes.ts'
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { useEffect, useImperativeHandle, useMemo, useRef, useState, type Ref } from 'react'
 import { View } from 'react-native'
+import { shouldAutoExpandAdvanced } from './bot-settings-state'
 import { NodePicker } from './node-picker'
+
+export interface MobileBotFormHandle {
+  submit: () => void
+}
+
+export interface MobileBotFormStatus {
+  dirty: boolean
+  busy: boolean
+  reconciling: boolean
+  uncertain: boolean
+  reconciled: boolean
+  canSubmit: boolean
+}
 
 export interface MobileBotFormValues {
   name: string
@@ -61,6 +75,9 @@ interface MobileBotFormProps {
   onCancel?: () => void
   onRefresh?: () => void
   onRefreshNodes?: () => void
+  hideActions?: boolean
+  formRef?: Ref<MobileBotFormHandle>
+  onStatusChange?: (status: MobileBotFormStatus) => void
 }
 
 export function MobileBotForm({
@@ -79,6 +96,9 @@ export function MobileBotForm({
   onCancel,
   onRefresh,
   onRefreshNodes,
+  hideActions,
+  formRef,
+  onStatusChange,
 }: MobileBotFormProps) {
   const { state: botsState, store: botsStore } = useBots()
   const [localValues, setValues] = useState<MobileBotFormValues>(() => fromProfile(pendingRequest ?? bot))
@@ -156,6 +176,33 @@ export function MobileBotForm({
 
   const fieldsLocked = busy || uncertain || resolvedReconciling
   const submitBlockedByUncertain = uncertain && !resolvedReconciled
+  const canSubmit = !busy && !resolvedReconciling && !submitBlockedByUncertain && (uncertain || !formBlocker)
+  const hasAdvancedBlocker = Boolean(values.name.trim()) && Boolean(formBlocker)
+  const autoExpandAdvanced = shouldAutoExpandAdvanced({
+    pendingRequest: Boolean(pendingRequest),
+    remoteDiffFields: remoteDiffs.map((diff) => diff.field),
+    hasAdvancedBlocker,
+  })
+  const showAdvanced = advanced || autoExpandAdvanced
+
+  const submitRef = useRef<() => Promise<void>>(async () => {})
+
+  useImperativeHandle(formRef, () => ({
+    submit: () => {
+      void submitRef.current()
+    },
+  }), [])
+
+  useEffect(() => {
+    onStatusChange?.({
+      dirty,
+      busy,
+      reconciling: resolvedReconciling,
+      uncertain,
+      reconciled: resolvedReconciled,
+      canSubmit,
+    })
+  }, [onStatusChange, dirty, busy, resolvedReconciling, uncertain, resolvedReconciled, canSubmit])
 
   function patch<K extends keyof MobileBotFormValues>(key: K, value: MobileBotFormValues[K]) {
     if (fieldsLocked) return
@@ -192,10 +239,11 @@ export function MobileBotForm({
       submitInFlightRef.current = false
     }
   }
+  submitRef.current = handleSubmit
 
   return (
     <Card>
-      {mode === 'edit' ? (
+      {mode === 'edit' && !hideActions ? (
         <View className="flex-row items-center justify-between gap-2">
           <Text role="heading" className="min-w-0 flex-1 text-base font-medium">{bot?.name}</Text>
           {onCancel ? (
@@ -308,12 +356,12 @@ export function MobileBotForm({
         />
       </View>
 
-      {mode === 'create' && !pendingRequest ? (
-        <Button variant="ghost" className="self-start px-0" accessibilityState={{ expanded: advanced }} onPress={() => setAdvanced(!advanced)}>
-          <Text>{advanced ? '收起更多设置' : '更多设置：记忆、模型与设备'}</Text>
+      {!autoExpandAdvanced ? (
+        <Button variant="ghost" className="self-start px-0" accessibilityState={{ expanded: showAdvanced }} onPress={() => setAdvanced(!advanced)}>
+          <Text>{showAdvanced ? '收起更多设置' : '更多设置：记忆、模型与设备'}</Text>
         </Button>
       ) : null}
-      {mode === 'edit' || advanced || pendingRequest ? (
+      {showAdvanced ? (
         <>
           <View className="gap-2">
             <Text className="text-sm font-medium text-foreground">项目背景（可选）</Text>
@@ -393,30 +441,32 @@ export function MobileBotForm({
           : formBlocker ?? ''}
       </Text>
 
-      <View className="flex-row flex-wrap justify-end gap-2">
-        {onCancel ? (
-          <Button variant="secondary" size="sm" onPress={onCancel} disabled={busy || resolvedReconciling}>
-            <Text>取消</Text>
+      {!hideActions ? (
+        <View className="flex-row flex-wrap justify-end gap-2">
+          {onCancel ? (
+            <Button variant="secondary" size="sm" onPress={onCancel} disabled={busy || resolvedReconciling}>
+              <Text>取消</Text>
+            </Button>
+          ) : null}
+          <Button
+            size="sm"
+            onPress={() => void handleSubmit()}
+            disabled={!canSubmit}
+          >
+            <Text>
+              {busy
+                ? '保存中…'
+                : mode === 'create'
+                  ? uncertain
+                    ? '重试创建'
+                    : '创建 Bot'
+                  : uncertain
+                    ? '重试保存'
+                    : '保存设置'}
+            </Text>
           </Button>
-        ) : null}
-        <Button
-          size="sm"
-          onPress={() => void handleSubmit()}
-          disabled={busy || resolvedReconciling || submitBlockedByUncertain || (!uncertain && Boolean(formBlocker))}
-        >
-          <Text>
-            {busy
-              ? '保存中…'
-              : mode === 'create'
-                ? uncertain
-                  ? '重试创建'
-                  : '创建 Bot'
-                : uncertain
-                  ? '重试保存'
-                  : '保存设置'}
-          </Text>
-        </Button>
-      </View>
+        </View>
+      ) : null}
     </Card>
   )
 }

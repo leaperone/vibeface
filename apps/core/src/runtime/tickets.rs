@@ -65,11 +65,16 @@ fn resolve_execution_provider(node: &Runtime, requested: Option<&str>) -> Result
             let p: Provider = name
                 .parse()
                 .map_err(|_| anyhow::anyhow!("unknown execution provider '{name}'"))?;
-            ensure!(
-                local.switches.execution.contains(&p),
-                "provider '{}' is not enabled for execution on this Node",
-                p.name()
-            );
+            if !local.switches.execution.contains(&p) {
+                return Err(vibeface_bridge::failure::ExecFailure::new(
+                    FailureKind::ExecutionDisabled,
+                    format!(
+                        "provider '{}' is not enabled for execution on this Node",
+                        p.name()
+                    ),
+                )
+                .into());
+            }
             p
         }
         None => local
@@ -719,7 +724,15 @@ impl Runtime {
         })
         .await?;
         if let Some(err) = res.error {
-            bail!(err);
+            use vibeface_bridge::failure::ExecFailure;
+            if res.cancelled || !res.text.is_empty() {
+                bail!(err);
+            }
+            let failure = match res.failure_kind {
+                Some(kind) if kind != FailureKind::Unknown => ExecFailure::new(kind, err),
+                _ => ExecFailure::upstream(err, FailureKind::Unknown),
+            };
+            return Err(failure.into());
         }
         Ok(NodeChatResponse {
             text: res.text,

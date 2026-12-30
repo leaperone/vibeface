@@ -1,8 +1,13 @@
-import { parseBotProfile, parseBotThread, type BotMessage, type BotProfile, type BotThread } from '@vibeface/client/bots.ts'
-import type { ChatMessage } from '@vibeface/client/assistant-chat.ts'
-import type { KeyValue } from '@vibeface/client/lib/platform.ts'
+import { parseBotProfile, parseBotThread, type BotMessage, type BotProfile, type BotThread } from './bots.ts'
+import type { ChatMessage } from './assistant-chat.ts'
+import type { NodeInfo } from './nodes.ts'
+import type { KeyValue } from './lib/platform.ts'
 
 export type PhoneModel = { apiBaseUrl: string; apiModel: string }
+export type ReplyMode = 'auto' | 'node' | 'phone'
+export type DraftTarget =
+  | { kind: 'node' }
+  | { kind: 'phone'; apiBaseUrl: string; apiModel: string }
 type Pair = { call_ref: string; content: string; reply: string; at: number; issuer?: string }
 type Recordings = {
   model?: PhoneModel
@@ -10,6 +15,8 @@ type Recordings = {
   recent?: BotThread
   queue: Pair[]
   draft: string
+  draftTarget?: DraftTarget
+  ticketDraft?: string
 }
 export type PhoneLink = {
   node: string
@@ -21,6 +28,18 @@ const initial = (): Recordings => ({ queue: [], draft: '' })
 const byteLength = (value: string) => new TextEncoder().encode(value).length
 const validText = (value: string) => typeof value === 'string' && value.trim() && byteLength(value) <= 32768
 
+function decodeDraftTarget(raw: unknown): DraftTarget | undefined {
+  if (raw === undefined || raw === null) return undefined
+  if (typeof raw !== 'object') throw Error('无效的草稿目标')
+  const candidate = raw as Record<string, unknown>
+  if (candidate.kind === 'node') return { kind: 'node' }
+  if (candidate.kind === 'phone' && typeof candidate.apiBaseUrl === 'string' && typeof candidate.apiModel === 'string') {
+    if (new URL(candidate.apiBaseUrl).protocol !== 'https:') throw Error('无效的服务地址')
+    return { kind: 'phone', apiBaseUrl: candidate.apiBaseUrl, apiModel: candidate.apiModel }
+  }
+  throw Error('无效的草稿目标')
+}
+
 function decode(raw: string | null): Recordings {
   if (!raw) return initial()
   const data = JSON.parse(raw)
@@ -28,8 +47,19 @@ function decode(raw: string | null): Recordings {
     !q || !validText(q.content) || !validText(q.reply) || typeof q.call_ref !== 'string' ||
     !q.call_ref || !Number.isFinite(q.at) || (q.issuer !== undefined && !q.issuer))) throw Error('损坏的本机对话')
   const model = data.model
-  if (model && (typeof model.apiBaseUrl !== 'string' || typeof model.apiModel !== 'string')) throw Error('无效的模型设置')
-  return { queue: data.queue, draft: data.draft, model, mode: data.mode, recent: data.recent ? parseBotThread(data.recent) : undefined }
+  if (model && (typeof model.apiBaseUrl !== 'string' || typeof model.apiModel !== 'string' ||
+      !['auto', 'phone'].includes(data.mode) || new URL(model.apiBaseUrl).protocol !== 'https:')) throw Error('无效的模型设置')
+  const draftTarget = decodeDraftTarget(data.draftTarget)
+  return { queue: data.queue, draft: data.draft, draftTarget, ticketDraft: typeof data.ticketDraft === 'string' ? data.ticketDraft : '', model, mode: data.mode }
+}
+
+export function sameDraftTarget(a?: DraftTarget, b?: DraftTarget): boolean {
+  if (!a || !b || a.kind !== b.kind) return false
+  if (a.kind === 'node' && b.kind === 'node') return true
+  if (a.kind === 'phone' && b.kind === 'phone') {
+    return a.apiBaseUrl === b.apiBaseUrl && a.apiModel === b.apiModel
+  }
+  return false
 }
 
 function received(messages: BotMessage[], pair: Pair) {
@@ -65,6 +95,7 @@ export class PhoneHistory {
   private errors = new Map<string, string>()
   private syncErrors = new Map<string, string>()
   private corrupt = new Set<string>()
+  private volatileDraft = new Set<string>()
   private revision = 0
   private erased = false
   private readonly prefix: string
@@ -100,11 +131,15 @@ export class PhoneHistory {
     if (!data) {
       try {
         data = decode(this.storage.getItem(this.prefix + 'bot:' + id))
-        if (data.recent && data.recent.bot.bot_id !== id) throw Error()
       } catch {
         this.corrupt.add(id)
         data = initial()
       }
+      try {
+        const raw = this.storage.getItem(this.prefix + 'recent:' + id)
+        const recent = raw ? parseBotThread(JSON.parse(raw)) : undefined
+        if (recent?.bot.bot_id === id) data.recent = recent
+      } catch { /* A disposable snapshot must never block a pending import. */ }
       this.records.set(id, data)
     }
     return data
@@ -115,12 +150,20 @@ export class PhoneHistory {
     const next = { ...this.read(id), ...patch }
     if (this.corrupt.has(id)) return false
     try {
-      this.storage.setItem(this.prefix + 'bot:' + id, JSON.stringify(next))
+      // Keep the 24-message cache out of each keystroke's synchronous storage write.
+      if (patch.recent) this.storage.setItem(this.prefix + 'recent:' + id, JSON.stringify(patch.recent))
+      else this.storage.setItem(this.prefix + 'bot:' + id, JSON.stringify({ ...next, recent: undefined }))
+      if (!patch.recent) this.volatileDraft.delete(id)
       this.records.set(id, next)
       this.notify()
       return true
     } catch {
-      this.errors.set(id, '手机存储不可用，请检查剩余空间。')
+      if (patch.recent) {
+        this.records.set(id, next)
+        this.notify()
+        return true
+      }
+      this.errors.set(id, '本机存储不可用，请检查剩余空间。')
       this.notify()
       return false
     }
@@ -133,7 +176,7 @@ export class PhoneHistory {
     const retained = this.bots.filter(bot => {
       if (ids.has(bot.bot_id)) return false
       const saved = this.read(bot.bot_id)
-      return saved.model || saved.draft || saved.queue.length || this.unsaved.has(bot.bot_id)
+      return saved.model || saved.draft || saved.ticketDraft || saved.queue.length || this.unsaved.has(bot.bot_id)
     })
     return retained.length ? [...live, ...retained] : live
   }
@@ -154,10 +197,23 @@ export class PhoneHistory {
     if (JSON.stringify(recent) !== JSON.stringify(saved.recent)) this.change(id, { recent })
   }
 
-  clearModels() {
+  clearModels(keep?: PhoneModel) {
     for (const id of new Set([...this.bots.map(bot => bot.bot_id), ...this.records.keys()])) {
-      if (this.read(id).model) this.change(id, { model: undefined, mode: undefined })
+      const model = this.read(id).model
+      if (model && (model.apiBaseUrl !== keep?.apiBaseUrl || model.apiModel !== keep.apiModel)) {
+        this.change(id, { model: undefined, mode: undefined })
+      }
     }
+  }
+
+  saveTicketDraft(id: string, text: string) {
+    return this.change(id, { ticketDraft: text })
+  }
+
+  lastActivity(id: string) {
+    const data = this.read(id)
+    return Math.max(data.recent?.messages.at(-1)?.created_at_ms ?? 0,
+      data.queue.at(-1)?.at ?? 0, this.unsaved.get(id)?.at ?? 0)
   }
 
   view(id: string, live?: BotThread | null) {
@@ -174,7 +230,8 @@ export class PhoneHistory {
     }
     if (this.sending.has(id) && !unsaved) messages.push({ message_id: 'sending-' + id, role: 'user', content: data.draft, created_at_ms: Date.now(), proposals: [] })
     return {
-      model: data.model, mode: data.mode, draft: unsaved ? '' : data.draft, unsaved: Boolean(unsaved), messages, bot: base?.bot, pending: data.queue.length,
+      model: data.model, mode: data.mode, ticketDraft: data.ticketDraft ?? '', draft: unsaved ? '' : data.draft, draftTarget: unsaved ? undefined : data.draftTarget,
+      unsaved: Boolean(unsaved), messages, bot: base?.bot, pending: data.queue.length,
       busy: this.sending.has(id), syncing: this.syncing.has(id), syncError: this.syncErrors.get(id),
       error: this.corrupt.has(id) ? '本机对话读取失败，已停止写入。' : this.errors.get(id),
     }
@@ -189,17 +246,55 @@ export class PhoneHistory {
     })
   }
 
-  draft(id: string, text: string) {
+  draft(id: string, text: string, target?: DraftTarget) {
     if (this.sending.has(id) || this.unsaved.has(id)) return
     this.errors.delete(id)
-    this.change(id, { draft: text })
+    const existing = this.read(id)
+    const draftTarget = !text.trim()
+      ? undefined
+      : existing.draft.trim() && existing.draftTarget
+        ? existing.draftTarget
+        : target ?? (existing.model ? { kind: 'phone', apiBaseUrl: existing.model.apiBaseUrl, apiModel: existing.model.apiModel } : { kind: 'node' })
+    if (!this.change(id, { draft: text, draftTarget }) && !this.erased && !this.corrupt.has(id)) {
+      if (!existing.draft && !this.volatileDraft.has(id)) {
+        try {
+          if (!decode(this.storage.getItem(this.prefix + 'bot:' + id)).draft) this.volatileDraft.add(id)
+        } catch { /* An unreadable draft must not be sent twice. */ }
+      }
+      this.records.set(id, { ...existing, draft: text, draftTarget })
+      this.errors.set(id, '草稿暂存于本次会话，关闭前请检查存储空间。')
+      this.notify()
+    }
+  }
+
+  confirmDraftTarget(id: string, target: DraftTarget) {
+    if (this.sending.has(id) || this.unsaved.has(id)) return false
+    const existing = this.read(id)
+    if (!existing.draft.trim()) return true
+    this.errors.delete(id)
+    return this.change(id, { draftTarget: target })
+  }
+
+  clearDraft(id: string) {
+    if (this.sending.has(id) || this.unsaved.has(id)) return false
+    this.errors.delete(id)
+    if (this.volatileDraft.has(id)) {
+      // No durable draft exists, so an accepted Node send cannot resurrect one on restart.
+      this.records.set(id, { ...this.read(id), draft: '', draftTarget: undefined })
+      this.volatileDraft.delete(id)
+      this.notify()
+      return true
+    }
+    return this.change(id, { draft: '', draftTarget: undefined })
   }
 
   async send(bot: BotProfile, live: BotThread | null, infer: (model: PhoneModel, context: ChatMessage[], current: () => boolean) => Promise<string>) {
     const id = bot.bot_id
-    const { model, draft } = this.read(id)
+    const { model, draft, draftTarget } = this.read(id)
     const content = draft.trim()
     if (!model || this.unsaved.has(id) || this.sending.has(id) || !content || this.erased) return false
+    const phoneTarget: DraftTarget = { kind: 'phone', apiBaseUrl: model.apiBaseUrl, apiModel: model.apiModel }
+    if (draftTarget && !sameDraftTarget(draftTarget, phoneTarget)) return false
     if (!validText(content)) {
       this.errors.set(id, '消息过长，请分开发送。')
       this.notify()
@@ -218,7 +313,7 @@ export class PhoneHistory {
       this.unsaved.set(id, pair)
       return this.saveReply(id)
     } catch {
-      this.errors.set(id, '未收到可用回复，草稿已保留。请检查手机网络和 API 设置。')
+      this.errors.set(id, '未收到可用回复，草稿已保留。请检查网络和 API 设置。')
       return false
     } finally {
       this.sending.delete(id)
@@ -229,7 +324,7 @@ export class PhoneHistory {
   saveReply(id: string) {
     const pair = this.unsaved.get(id)
     if (!pair || this.erased) return false
-    if (!this.change(id, { draft: '', queue: [...this.read(id).queue, pair] })) return false
+    if (!this.change(id, { draft: '', draftTarget: undefined, queue: [...this.read(id).queue, pair] })) return false
     this.unsaved.delete(id)
     this.errors.delete(id)
     this.notify()
@@ -280,6 +375,37 @@ export class PhoneHistory {
   }
 }
 
-export function phoneReplies(view: ReturnType<PhoneHistory['view']> | undefined, connected: boolean) {
-  return Boolean(view?.model && (view.mode === 'phone' || !connected || view.busy || view.draft || view.pending || view.unsaved))
+export type PhoneView = ReturnType<PhoneHistory['view']>
+
+export function replyModeOf(view: PhoneView | undefined): ReplyMode {
+  if (!view?.model) return 'node'
+  return view.mode === 'phone' ? 'phone' : 'auto'
+}
+
+// Missing capability data is not a rejection. A known failure changes the next turn only.
+export function nodeCanReply(connected: boolean, nodes: readonly NodeInfo[], agent?: string) {
+  if (!connected) return false
+  const available = nodes.filter(node => !node.revoked && (node.local || node.online))
+  return !agent || !available.length || available.some(node => {
+    const enabled = node.capabilities?.execution
+    return !Array.isArray(enabled) || enabled.includes(agent)
+  })
+}
+
+export function phoneReplies(view: PhoneView | undefined, connected: boolean) {
+  const phoneDraft = Boolean(view?.draft.trim() && (!view.draftTarget || view.draftTarget.kind === 'phone'))
+  const failed = view?.messages.at(-1)?.role === 'error'
+  return Boolean(view?.model && (view.mode === 'phone' || !connected || failed || view.busy || phoneDraft || view.pending || view.unsaved))
+}
+
+export function activeDraftTarget(view: PhoneView | undefined, connected: boolean): DraftTarget {
+  if (phoneReplies(view, connected) && view?.model) {
+    return { kind: 'phone', apiBaseUrl: view.model.apiBaseUrl, apiModel: view.model.apiModel }
+  }
+  return { kind: 'node' }
+}
+
+export function draftNeedsConfirmation(view: PhoneView | undefined, connected: boolean): boolean {
+  if (!view?.draft.trim() || !view.draftTarget) return false
+  return !sameDraftTarget(view.draftTarget, activeDraftTarget(view, connected))
 }

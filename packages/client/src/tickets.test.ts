@@ -43,3 +43,21 @@ test('stateless node_agent assistant calls node_chat RPC', async () => {
   assert.equal(calledMethod, 'node_chat')
   assert.equal(text, 'hello back')
 })
+
+test('direct Bot chat rejects unsafe endpoints and never retries a refused request', async (t) => {
+  const request = t.mock.method(globalThis, 'fetch', async (_url: string, init: RequestInit) => {
+    assert.equal(init.redirect, 'error')
+    assert.equal(init.credentials, 'omit')
+    assert.ok(init.signal)
+    assert.deepEqual(JSON.parse(String(init.body)), { model: 'selected', messages })
+    return new Response(null, { status: 429 })
+  })
+  const messages = [{ role: 'user' as const, content: 'hello' }]
+  const config = { ...DEFAULT_ASSISTANT_CONFIG, mode: 'local_api_key' as const, apiKey: 'fixture', apiModel: 'selected' }
+  for (const url of ['http://example.invalid', 'https://user@example.invalid', 'https://example.invalid/?q=1']) {
+    await assert.rejects(sendAssistantMessage({ ...config, apiBaseUrl: url }, messages))
+  }
+  assert.equal(request.mock.callCount(), 0)
+  await assert.rejects(sendAssistantMessage(config, messages), /429/)
+  assert.equal(request.mock.callCount(), 1)
+})

@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react'
 import { Alert, ScrollView, View } from 'react-native'
 import { useRouter } from 'expo-router'
 import { useSafeAreaInsets } from 'react-native-safe-area-context'
+import { useBots } from '@vibeface/client/bots-context.tsx'
 import { useDevice } from '@vibeface/client/identity/context.tsx'
 import { messageOf } from '@vibeface/client/lib/node.ts'
 import { parsePendingMessage } from '@vibeface/client/workspace/model.ts'
@@ -21,6 +22,7 @@ const previewLength = 300
 
 export function ShareScreen() {
   const workspace = useWorkspace()
+  const { state } = useBots()
   const shared = useLive()
   const device = useDevice()
   const router = useRouter()
@@ -44,6 +46,10 @@ export function ShareScreen() {
   const belongsHere = (target: ShareTarget) => target.networkId === workspace.networkId && target.deviceId === workspace.deviceId
   const selectedHere = selected && belongsHere(selected) && workspace.bots.some(bot => bot.bot_id === selected.botId && bot.conversation_id === selected.conversationId)
   const liveTarget = item && item.kind !== 'draft' && belongsHere(item.target)
+  const original = item && item.kind !== 'draft' && liveTarget ? item.target : null
+  const canOpen = original && state.networkId === original.networkId &&
+    workspace.bots.some(bot => bot.bot_id === original.botId && bot.conversation_id === original.conversationId) &&
+    state.bots.some(bot => bot.bot_id === original.botId)
   const pending = item && item.kind !== 'draft' && liveTarget && shared ? sharePending(item, shared.pendingMessages) : undefined
   const entry = workspace.members.find(member => member.entry)?.name ?? ''
   const entryName = /:\/\/|vibeface1/i.test(entry) ? '' : entry
@@ -128,7 +134,11 @@ export function ShareScreen() {
         if (claim.current() && 'stage' in receipt) setQueried({ id: item.material.id, receipt })
       })}><Text>查询原消息状态</Text></Button> : null}
       {pending && liveTarget && shared ? <Button variant="secondary" disabled={busy !== null || !shared.writable} onPress={() => void run('retry-share', () => shared.retryPendingMessage(item.messageId))}><Text>检查状态并重试原消息</Text></Button> : null}
-      <Button variant="secondary" disabled={busy !== null || !liveTarget} onPress={() => router.push({ pathname: '/b/[botId]', params: { botId: item.target.botId, message: item.messageId } })}><Text>查看原对话</Text></Button>
+      {canOpen ? (
+        <Button variant="secondary" disabled={busy !== null} onPress={() => router.push({ pathname: '/bot/[botId]', params: { botId: original.botId } })}>
+          <Text>查看 Bot 对话</Text>
+        </Button>
+      ) : null}
       <Button variant="ghost" disabled={busy !== null} onPress={removeReceipt}><Text>移除本机分享记录</Text></Button>
     </View>}
     {item.kind !== 'draft' || selectedHere ? <View className="gap-2">

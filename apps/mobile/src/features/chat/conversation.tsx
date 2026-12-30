@@ -2,23 +2,55 @@ import { Button } from '@/components/arc/button'
 import { Icon } from '@/components/arc/icon'
 import { Input } from '@/components/arc/input'
 import { PopoverPanel } from '@/components/arc/popover'
+import { Segmented } from '@/components/arc/segmented'
 import { Text } from '@/components/arc/text'
-import { Switch } from '@/components/arc/switch'
 import { BotFace } from '@/components/bot-face'
 import { cn } from '@/lib/utils'
 import type { Mood } from '@vibeface/client/avatar/face.ts'
-import { phoneReplies } from '@/features/bots/phone-history'
+import { replyModeStatusText } from '@/features/bots/bot-settings-state'
+import { nodeCanReply, phoneReplies, replyModeOf, type PhoneModel, type ReplyMode } from '@vibeface/client/bot-history.ts'
 import { usePhoneBots } from '@/features/bots/phone-context'
 import { loadAssistantKey } from '@/platform/assistant-key'
 import { BOT_AGENT_LABELS, isBotAgent } from '@vibeface/client/bots.ts'
 import { useBots } from '@vibeface/client/bots-context.tsx'
 import { useRouter } from 'expo-router'
-import { KeyRound, Server, Smartphone, ArrowUp, Check, ChevronDown, CircleX, LoaderCircle, X } from 'lucide-react-native'
+import { KeyRound, ArrowUp, Check, ChevronDown, CircleX, LoaderCircle, X } from 'lucide-react-native'
 import { useState, type ReactNode, type Ref, type ComponentRef } from 'react'
 import { Alert, Keyboard, Modal, Platform, Pressable, ScrollView, View, type TextInput } from 'react-native'
 import { KeyboardAvoidingView } from 'react-native-keyboard-controller'
 import { useReducedMotion } from 'react-native-reanimated'
 import { useSafeAreaInsets } from 'react-native-safe-area-context'
+
+const REPLY_MODE_OPTIONS: readonly { value: ReplyMode; label: string }[] = [
+  { value: 'auto', label: '自动' },
+  { value: 'node', label: '仅节点' },
+  { value: 'phone', label: '仅手机 API' },
+]
+
+export async function requestPhoneModeConsent(options: {
+  botName: string
+  mode: 'auto' | 'phone'
+  onConfigure: (mode: 'auto' | 'phone') => void
+  onConfirm: (model: PhoneModel) => void
+}) {
+  const saved = await loadAssistantKey().catch(() => null)
+  if (!saved) {
+    Alert.alert('先设置手机 API', '填写服务地址、模型和 API Key，保存后即可继续。', [
+      { text: '取消', style: 'cancel' },
+      { text: '去设置', onPress: () => options.onConfigure(options.mode) },
+    ])
+    return
+  }
+  const { apiBaseUrl, apiModel } = saved
+  Alert.alert(
+    options.mode === 'auto' ? '节点无法回复时用手机？' : '让手机直接回复？',
+    options.botName + ' 的名称、指令、记忆、项目背景和最近对话将发给 ' + new URL(apiBaseUrl).host + '（' + apiModel + '）。问答会同步到你的其他设备，密钥只留在本机。',
+    [
+      { text: '取消', style: 'cancel' },
+      { text: options.mode === 'auto' ? '允许自动切换' : '使用手机 API', onPress: () => options.onConfirm({ apiBaseUrl, apiModel }) },
+    ],
+  )
+}
 
 export function ChatLayout({ children }: { children: ReactNode }) {
   return (
@@ -34,11 +66,27 @@ export function ConversationTitle({ name, botId, mood = 'idle' }: { name: string
   const phone = usePhoneBots()
   const bots = phone?.history.list(state.bots) ?? state.bots
   const bot = bots.find(item => item.bot_id === botId)
-  const local = phone?.history.view(botId)
+  const local = phone?.history.view(botId, state.threads[botId]?.thread)
   const composer = state.composers[botId]
   const locked = Boolean(local?.unsaved || local?.busy || composer?.uncertain || composer?.sending || composer?.reconciling || composer?.intent === 'ticket')
   const agent = bot && isBotAgent(bot.agent) ? BOT_AGENT_LABELS[bot.agent] : bot?.agent
-  const driver = !composer?.uncertain && composer?.intent !== 'ticket' && phoneReplies(local, state.connected) && local?.model ? '手机 · ' + local.model.apiModel : '节点 · ' + (agent ?? '节点服务')
+  const mode = replyModeOf(local)
+  const usingPhone = !composer?.uncertain && !composer?.sending && !composer?.reconciling &&
+    composer?.intent !== 'ticket' && phoneReplies(local, nodeCanReply(state.connected, state.nodes, bot?.agent))
+  const driver = usingPhone && local?.model ? '手机 · ' + local.model.apiModel : '节点 · ' + (agent ?? '节点服务')
+  const statusText = replyModeStatusText({
+    mode,
+    usingPhone,
+    connected: state.connected,
+    locked,
+    unsaved: Boolean(local?.unsaved),
+    busy: Boolean(local?.busy),
+    sending: Boolean(composer?.sending),
+    reconciling: Boolean(composer?.reconciling),
+    uncertain: Boolean(composer?.uncertain),
+    ticketMode: composer?.intent === 'ticket',
+    pendingPhoneSync: Boolean(local?.pending),
+  })
   const [open, setOpen] = useState(false)
   const insets = useSafeAreaInsets()
   const reduced = useReducedMotion()
@@ -48,35 +96,37 @@ export function ConversationTitle({ name, botId, mood = 'idle' }: { name: string
     if (id !== botId) router.replace({ pathname: '/bot/[botId]', params: { botId: id } })
   }
 
-  function setDriver(mode: 'auto' | 'phone' | 'node', model = local?.model) {
+  function setDriver(nextMode: ReplyMode, model = local?.model) {
     if (!phone || locked) return
-    if (!phone.history.choose(botId, mode === 'node' ? undefined : model, mode === 'phone' ? 'phone' : 'auto')) {
+    if (!phone.history.choose(botId, nextMode === 'node' ? undefined : model, nextMode === 'phone' ? 'phone' : 'auto')) {
       Alert.alert('切换失败', '无法保存回复方式，请检查手机存储。')
       return
     }
     setOpen(false)
   }
 
-  function configure(mode?: 'auto' | 'phone') {
+  function configure(nextMode?: 'auto' | 'phone') {
     setOpen(false)
-    router.push({ pathname: '/phone-api', params: mode ? { botId, mode } : {} })
+    router.push({ pathname: '/phone-api', params: nextMode ? { botId, mode: nextMode } : {} })
   }
 
-  async function choosePhone(mode: 'auto' | 'phone') {
+  async function choosePhone(nextMode: 'auto' | 'phone') {
     if (!phone || locked) return
-    const saved = await loadAssistantKey().catch(() => null)
-    if (!saved) {
-      Alert.alert('先设置手机 API', '填写服务地址、模型和 API Key，保存后即可继续。', [
-        { text: '取消', style: 'cancel' }, { text: '去设置', onPress: () => configure(mode) },
-      ])
+    await requestPhoneModeConsent({
+      botName: name,
+      mode: nextMode,
+      onConfigure: (m) => configure(m),
+      onConfirm: (model) => setDriver(nextMode, model),
+    })
+  }
+
+  function handleModeChange(nextMode: ReplyMode) {
+    if (!phone || locked) return
+    if (nextMode === 'node') {
+      setDriver('node')
       return
     }
-    const { apiBaseUrl, apiModel } = saved
-    Alert.alert(mode === 'auto' ? '节点离线时用手机回复？' : '让手机直接回复？',
-      name + ' 的名称、指令、记忆、项目背景和最近对话将发给 ' + new URL(apiBaseUrl).host + '（' + apiModel + '）。问答会同步到你的其他设备，密钥只留在本机。',
-      [{ text: '取消', style: 'cancel' }, { text: mode === 'auto' ? '允许自动切换' : '使用手机 API', onPress: () => {
-        setDriver(mode, { apiBaseUrl, apiModel })
-      } }])
+    void choosePhone(nextMode)
   }
 
   return (
@@ -101,31 +151,25 @@ export function ConversationTitle({ name, botId, mood = 'idle' }: { name: string
             </View>
             <ScrollView bounces={false}>
               {phone ? (
-                <View className="mb-2 gap-1 border-b border-border-subtle pb-3">
-                  <Button variant="ghost" disabled={locked} accessibilityState={{ selected: local?.mode !== 'phone' }}
-                    className="justify-start gap-3 px-3" onPress={() => setDriver('node')}>
-                    <Icon as={Server} className="size-5" />
-                    <Text numberOfLines={1} className="flex-1 text-base text-foreground">节点 · {agent}</Text>
-                    {local?.mode !== 'phone' ? <Icon as={Check} /> : null}
-                  </Button>
-                  <View className="flex-row items-center">
-                    <Button variant="ghost" disabled={locked} accessibilityState={{ selected: local?.mode === 'phone' }}
-                      className="flex-1 justify-start gap-3 px-3" onPress={() => void choosePhone('phone')}>
-                      <Icon as={Smartphone} className="size-5" />
-                      <Text numberOfLines={1} className="flex-1 text-base text-foreground">手机 API{local?.model ? ' · ' + local.model.apiModel : ''}</Text>
-                      {local?.mode === 'phone' ? <Icon as={Check} /> : null}
-                    </Button>
-                    <Button variant="ghost" iconOnly accessibilityLabel="手机 API 设置" onPress={() => configure()}><Icon as={KeyRound} className="size-5" /></Button>
-                  </View>
-                  {local?.mode !== 'phone' ? (
-                    <View className="min-h-12 flex-row items-center gap-2 px-3">
-                      <Text className="flex-1 text-sm">节点离线时自动用手机</Text>
-                      <Switch accessibilityLabel="节点离线时自动用手机" disabled={locked} value={local?.mode === 'auto'}
-                        onValueChange={enabled => { if (enabled) void choosePhone('auto'); else setDriver('node') }} />
+                <View className="mb-2 gap-3 border-b border-border-subtle px-3 pb-3 pt-1">
+                  <View className="flex-row items-center justify-between gap-2">
+                    <View className="min-w-0 flex-1 gap-0.5">
+                      <Text className="text-xs text-secondary">当前回复</Text>
+                      <Text numberOfLines={1} className="text-base font-medium text-foreground">{driver}</Text>
                     </View>
+                    <Button variant="ghost" size="sm" accessibilityLabel="手机 API 设置" onPress={() => configure()}>
+                      <Icon as={KeyRound} className="size-4" />
+                      <Text>手机 API</Text>
+                    </Button>
+                  </View>
+                  <Segmented options={REPLY_MODE_OPTIONS} value={mode} onChange={handleModeChange} disabled={locked} />
+                  <Text role="status" className="text-sm text-secondary">{statusText}</Text>
+                  {mode === 'node' && local?.pending ? (
+                    <Button variant="secondary" size="sm" className="self-start" disabled={locked} onPress={() => void choosePhone('phone')}>
+                      <Text>改用手机 API 继续</Text>
+                    </Button>
                   ) : null}
-                  <Text className="px-3 text-sm text-secondary">{locked ? '请先结束当前发送或退出工单草稿。' : '手机可直接联网聊天，工单仍由节点执行。'}</Text>
-                  <Text role="heading" className="px-3 pt-3 font-medium">切换对话</Text>
+                  <Text role="heading" className="pt-1 font-medium">切换对话</Text>
                 </View>
               ) : null}
               {bots.map(bot => (

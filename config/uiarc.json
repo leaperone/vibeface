@@ -6,7 +6,6 @@
     "app": [
       "src/routes/__root.tsx",
       "src/routes/_app.tsx",
-      "src/routes/_app/chat.tsx",
       "src/routes/_app/devices.$deviceId.tsx",
       "src/routes/_app/devices.index.tsx",
       "src/routes/_app/index.tsx",

@@ -1,5 +1,4 @@
-// Local-only Assistant Chat types & dual provider runner (Direct Local API Key OR stateless node_chat).
-// Chat history stays local on the client device and never enters node.sqlite3.
+// Stateless inference adapter. Bot history and delivery receipts are owned by the caller.
 import type { RpcCaller } from './tickets.ts'
 
 export type AssistantProviderMode = 'node_agent' | 'local_api_key'
@@ -59,26 +58,39 @@ export async function sendAssistantMessage(
   const key = config.apiKey.trim()
   if (!key) throw new Error('local API key is required in Local API Key mode')
   const url = `${config.apiBaseUrl.replace(/\/+$/, '')}/chat/completions`
-  const response = await fetch(url, {
-    method: 'POST',
-    headers: {
-      'content-type': 'application/json',
-      authorization: `Bearer ${key}`,
-    },
-    body: JSON.stringify({
-      model: config.apiModel,
-      messages,
-    }),
-  })
-  if (!response.ok) {
-    throw new Error(`local API error (HTTP ${response.status})`)
+  const endpoint = new URL(url)
+  if (endpoint.protocol !== 'https:' || endpoint.username || endpoint.password || endpoint.search || endpoint.hash) {
+    throw new Error('Invalid API endpoint')
   }
-  const data = (await response.json()) as {
-    choices?: Array<{ message?: { content?: string } }>
+  const controller = new AbortController()
+  const timeout = setTimeout(() => controller.abort(), 90000)
+  try {
+    const response = await fetch(url, {
+      method: 'POST',
+      signal: controller.signal,
+      redirect: 'error',
+      credentials: 'omit',
+      headers: {
+        'content-type': 'application/json',
+        authorization: `Bearer ${key}`,
+      },
+      body: JSON.stringify({
+        model: config.apiModel,
+        messages,
+      }),
+    })
+    if (!response.ok) {
+      throw new Error(`local API error (HTTP ${response.status})`)
+    }
+    const data = (await response.json()) as {
+      choices?: Array<{ message?: { content?: string } }>
+    }
+    const text = data.choices?.[0]?.message?.content
+    if (typeof text !== 'string') {
+      throw new Error('local API response missing message content')
+    }
+    return text
+  } finally {
+    clearTimeout(timeout)
   }
-  const text = data.choices?.[0]?.message?.content
-  if (typeof text !== 'string') {
-    throw new Error('local API response missing message content')
-  }
-  return text
 }
