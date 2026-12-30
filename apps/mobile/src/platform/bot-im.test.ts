@@ -29,7 +29,8 @@ import {
   applyScrollPosition,
   applySendInitiated,
   createBotScrollState,
-  resetScrollForScope,
+  applyCancelPrepend,
+  applyScrollToTop,
   selectScrollControls,
   setScrollHidden,
   shouldAutoLoadOlder,
@@ -88,7 +89,7 @@ test('initial open and scope switch reveal latest immediately and follow content
   state = grew.state
   assert.deepEqual(grew.command, { type: 'scrollToEnd', animated: false })
 
-  state = resetScrollForScope(state, 'scope-b')
+  state = createBotScrollState('scope-b')
   assert.equal(state.positioned, false)
   assert.equal(state.mode, 'following')
   assert.equal(state.unreadCount, 0)
@@ -527,4 +528,36 @@ test('importing an offline turn does not create unread messages', () => {
   state = applyJumpToTop(state, { animated: false }).state
   const synced = [msg('turn', 'user', 'ask', 2000, 'phone-x'), msg('reply-turn', 'assistant', 'reply', 2001)]
   assert.equal(applyMessagesChanged(state, { messages: synced, hasThread: true }).state.unreadCount, 0)
+})
+
+test('an unloaded pin waits for both the target row and the new content bounds', () => {
+  for (const animated of [false, true]) {
+    const pending = applyJumpToMessage(longThread(), { messageId: 'pin', animated })
+    const measured = applyRowLayout(pending.state, 'pin', { y: 2500, height: 90 })
+    assert.equal(measured.command, null)
+    const resized = applyContentSizeChange(measured.state, 4500)
+    assert.deepEqual(resized.command, { type: 'scrollTo', y: 2476, animated })
+    assert.equal(resized.highlightMessageId, 'pin')
+    assert.equal(resized.state.pendingJump, null)
+    assert.equal(applyContentSizeChange(resized.state, 4600).command, null)
+  }
+})
+
+test('a failed page request at the bottom keeps follow enabled', () => {
+  const state = applyCancelPrepend(applyBeginPrepend(longThread()))
+  assert.equal(applyContentSizeChange(state, 2000).command?.type, 'scrollToEnd')
+})
+
+test('ending a drag without momentum exposes latest when a long reply moves the edge away', () => {
+  const down = applyBeginDrag(longThread())
+  const reply = applyContentSizeChange(down, 2200)
+  assert.equal(reply.command, null)
+  const released = applyEndDrag(reply.state, { offsetY: 992, layoutHeight: 500, contentHeight: 2200 })
+  assert.equal(selectScrollControls(released).showJumpLatest, true)
+})
+
+test('an iOS status bar tap suspends following without a drag event', () => {
+  const state = applyScrollToTop(longThread())
+  assert.equal(selectScrollControls(state).showJumpLatest, true)
+  assert.equal(applyContentSizeChange(state, 1800).command, null)
 })

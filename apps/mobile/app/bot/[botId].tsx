@@ -437,12 +437,13 @@ function BotConversation({ botId, scopeKey, pinScope }: { botId: string; scopeKe
   }
 
   async function handleShareMessage(message: BotMessage) {
-    setActionMessage(null)
     if (!message.content.trim()) return
     try {
       await Share.share({ message: message.content })
     } catch {
       toast('分享失败，请重试', 'danger')
+    } finally {
+      setActionMessage(null)
     }
   }
 

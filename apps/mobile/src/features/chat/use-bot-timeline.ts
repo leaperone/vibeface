@@ -7,6 +7,10 @@ import type { LayoutChangeEvent, NativeScrollEvent, NativeSyntheticEvent, Scroll
 import { locatePinnedMessage, type PinnedMessageRecord } from './bot-im-pins'
 import * as scroll from './bot-im-scroll'
 
+function metrics(event: NativeScrollEvent) {
+  return { offsetY: event.contentOffset.y, contentHeight: event.contentSize.height, layoutHeight: event.layoutMeasurement.height }
+}
+
 export function useBotTimeline({ botId, scope, hidden, reduced, messages, store, history }: {
   botId: string
   scope: string
@@ -71,7 +75,8 @@ export function useBotTimeline({ botId, scope, hidden, reduced, messages, store,
     const entry = store.getState().threads[botId]
     if (!entry?.thread?.next_before || entry.loadingOlder) return
     const before = entry.thread.next_before
-    update(scroll.applyBeginPrepend(viewport.current))
+    const keepAtEnd = search.current && viewport.current.mode === 'following'
+    if (!keepAtEnd) update(scroll.applyBeginPrepend(viewport.current))
     await store.loadOlderMessages(botId)
     const after = store.getState().threads[botId]
     if (scrollRef.current && (after?.olderError || before === after?.thread?.next_before)) {
@@ -80,10 +85,7 @@ export function useBotTimeline({ botId, scope, hidden, reduced, messages, store,
   }
 
   function onScroll({ nativeEvent }: NativeSyntheticEvent<NativeScrollEvent>) {
-    const { contentOffset, contentSize, layoutMeasurement } = nativeEvent
-    const next = scroll.applyScrollPosition(viewport.current, {
-      offsetY: contentOffset.y, contentHeight: contentSize.height, layoutHeight: layoutMeasurement.height,
-    })
+    const next = scroll.applyScrollPosition(viewport.current, metrics(nativeEvent))
     update(next)
     if (next.offsetY > 48 || search.current) return
     const state = store.getState()
@@ -164,7 +166,13 @@ export function useBotTimeline({ botId, scope, hidden, reduced, messages, store,
         cancelSearch()
         update(scroll.applyBeginDrag(viewport.current))
       },
-      onScrollEndDrag() { update(scroll.applyEndDrag(viewport.current)) },
+      onScrollEndDrag(event: NativeSyntheticEvent<NativeScrollEvent>) {
+        update(scroll.applyEndDrag(viewport.current, metrics(event.nativeEvent)))
+      },
+      onScrollToTop() {
+        cancelSearch()
+        update(scroll.applyScrollToTop(viewport.current))
+      },
       onMomentumScrollEnd() { update(scroll.applyMomentumEnd(viewport.current)) },
       onLayout(event: LayoutChangeEvent) {
         commit(scroll.applyLayoutChange(viewport.current, event.nativeEvent.layout.height))

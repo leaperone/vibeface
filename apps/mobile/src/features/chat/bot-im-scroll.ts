@@ -41,10 +41,6 @@ export function createBotScrollState(scopeKey: string | null): BotScrollState {
   }
 }
 
-export function resetScrollForScope(state: BotScrollState, scopeKey: string | null) {
-  return state.scopeKey === scopeKey ? state : createBotScrollState(scopeKey)
-}
-
 export function setScrollHidden(state: BotScrollState, hidden: boolean): BotScrollState {
   if (!hidden) return { ...state, hidden }
   return { ...state, hidden, target: null, pendingJump: null, prependAnchor: null,
@@ -70,7 +66,7 @@ export function capture(s: BotScrollState): Anchor {
 }
 
 function follow(state: BotScrollState, animated = false): ScrollTransition {
-  const scroll = state.positioned && !state.hidden && !state.userDragging && follows(state)
+  const scroll = state.positioned && !state.hidden && !state.userDragging && !state.prependAnchor && follows(state)
   return { state, command: scroll ? { type: 'scrollToEnd', animated } : null }
 }
 
@@ -109,6 +105,10 @@ export function applyMessagesChanged(s: BotScrollState, input: {
 export function applyContentSizeChange(s: BotScrollState, contentHeight: number): ScrollTransition {
   if (s.hidden || contentHeight <= 0) return { state: s, command: null }
   const state = { ...s, contentHeight, positioned: Boolean(s.scopeKey && s.hasContent) }
+  if (s.pendingJump && s.rows.has(s.pendingJump.messageId)) {
+    const { messageId, offsetInViewport, animated } = s.pendingJump
+    return jump(state, { kind: 'message', messageId, offsetInViewport }, animated, false)
+  }
   return follow(state)
 }
 
@@ -140,8 +140,19 @@ export function applyBeginDrag(s: BotScrollState): BotScrollState {
     mode: s.mode === 'jumping' ? 'reading' : s.mode, returnAnchor: s.mode === 'following' ? null : s.returnAnchor }
 }
 
-export function applyEndDrag(s: BotScrollState) {
-  return { ...s, userDragging: false }
+export function applyEndDrag(s: BotScrollState, metrics?: Metrics): BotScrollState {
+  const state = { ...s, userDragging: false }
+  if (!metrics || s.hidden) return state
+  if (s.mode === 'following' && !near(metrics)) {
+    return { ...state, ...metrics, mode: 'reading' }
+  }
+  return applyScrollPosition(state, metrics)
+}
+
+export function applyScrollToTop(s: BotScrollState): BotScrollState {
+  if (s.hidden) return s
+  return { ...s, mode: 'reading', offsetY: 0, userDragging: false, userScrolling: false,
+    target: null, pendingJump: null, prependAnchor: null }
 }
 
 export function applyMomentumEnd(s: BotScrollState): BotScrollState {
@@ -174,7 +185,9 @@ function destinationY(s: BotScrollState, target: Destination) {
   if (target.kind === 'latest') return end
   if (target.kind === 'offset') return target.y
   const row = s.rows.get(target.messageId)
-  return row && Math.min(end, Math.max(0, row.y - target.offsetInViewport))
+  // A prepended row can be measured before the ScrollView reports the enlarged content.
+  if (!row || row.y + row.height > s.contentHeight + 1) return
+  return Math.min(end, Math.max(0, row.y - target.offsetInViewport))
 }
 
 function jump(s: BotScrollState, target: Destination, animated: boolean, recordReturn: boolean): ScrollTransition {
@@ -232,7 +245,7 @@ export function applyReturnToPrior(s: BotScrollState, { animated = true }: JumpO
 export function applyBeginPrepend(s: BotScrollState): BotScrollState {
   const anchor = capture(s)
   if (anchor.kind !== 'message') return s
-  return { ...s, mode: 'reading', target: null, prependAnchor: {
+  return { ...s, target: null, prependAnchor: {
     anchorMessageId: anchor.messageId, anchorOffsetInViewport: anchor.offsetInViewport,
     oldY: s.offsetY + anchor.offsetInViewport, headId: s.headId,
   } }
