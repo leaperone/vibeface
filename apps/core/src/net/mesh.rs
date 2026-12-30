@@ -14,10 +14,7 @@ use iroh::{
     endpoint::Connection,
     protocol::{AcceptError, ProtocolHandler, RouterBuilder},
 };
-use iroh_gossip::{
-    Gossip, TopicId,
-    api::{Event, GossipReceiver, GossipSender},
-};
+use iroh_gossip::{Event, Gossip, GossipReceiver, GossipSender, TopicId};
 use record::{Access, MeshRecord, Reachable, Role, SignedMeshRecord};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};

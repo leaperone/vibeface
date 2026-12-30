@@ -135,6 +135,79 @@ type BackgroundFuture = Pin<Box<dyn Future<Output = ()> + Send + 'static>>;
 
 const BACKGROUND_QUEUE_CAPACITY: usize = 256;
 const BACKGROUND_MAX_TASKS: usize = 512;
+const LOOP_INITIAL_BACKOFF: Duration = Duration::from_secs(1);
+const LOOP_MAX_BACKOFF: Duration = Duration::from_secs(30);
+const LOOP_HEALTHY_RESET: Duration = Duration::from_secs(60);
+const LOOP_CRASH_WINDOW: Duration = Duration::from_secs(120);
+const LOOP_CRASH_LIMIT: usize = 10;
+
+/// Runs a long-lived daemon loop with panic recovery and exponential backoff.
+/// If the loop crash-loops repeatedly inside `LOOP_CRASH_WINDOW`, escalates to a process restart.
+async fn supervise_loop<F, Fut>(name: &'static str, mut factory: F)
+where
+    F: FnMut() -> Fut + Send + 'static,
+    Fut: Future<Output = ()> + Send + 'static,
+{
+    use futures_util::FutureExt as _;
+    use std::collections::VecDeque;
+
+    let mut backoff = LOOP_INITIAL_BACKOFF;
+    let mut recent_failures: VecDeque<Instant> = VecDeque::with_capacity(LOOP_CRASH_LIMIT);
+
+    loop {
+        let started = Instant::now();
+        let outcome = std::panic::AssertUnwindSafe(factory()).catch_unwind().await;
+        let ran_for = started.elapsed();
+        let reason = match outcome {
+            Ok(()) => "exited unexpectedly".to_owned(),
+            Err(payload) => payload
+                .downcast_ref::<&str>()
+                .map(|s| format!("panic: {s}"))
+                .or_else(|| {
+                    payload
+                        .downcast_ref::<String>()
+                        .map(|s| format!("panic: {s}"))
+                })
+                .unwrap_or_else(|| "panic without message".to_owned()),
+        };
+
+        if ran_for >= LOOP_HEALTHY_RESET {
+            backoff = LOOP_INITIAL_BACKOFF;
+            recent_failures.clear();
+        }
+        let now = Instant::now();
+        while let Some(&oldest) = recent_failures.front() {
+            if now.saturating_duration_since(oldest) > LOOP_CRASH_WINDOW {
+                recent_failures.pop_front();
+            } else {
+                break;
+            }
+        }
+        recent_failures.push_back(now);
+
+        if recent_failures.len() >= LOOP_CRASH_LIMIT {
+            crate::memory_guard::trigger_process_restart(
+                "runtime.loop_crash_loop",
+                &format!(
+                    "critical loop '{name}' failed {LOOP_CRASH_LIMIT} times in {}s ({reason})",
+                    LOOP_CRASH_WINDOW.as_secs()
+                ),
+            );
+            return;
+        }
+
+        tracing::error!(
+            event = "runtime.loop_restarting",
+            loop_name = name,
+            reason = %reason,
+            recent_failures = recent_failures.len(),
+            backoff_ms = backoff.as_millis() as u64,
+            "critical background loop failed; restarting after backoff"
+        );
+        tokio::time::sleep(backoff).await;
+        backoff = (backoff * 2).min(LOOP_MAX_BACKOFF);
+    }
+}
 
 struct BackgroundTasks {
     commands: std::sync::Mutex<Option<mpsc::Sender<BackgroundFuture>>>,
@@ -543,14 +616,24 @@ impl Runtime {
 
         let sync_node = self.clone();
         self.background_tasks
-            .spawn(async move { sync_node.run_sync_loop().await })?;
+            .spawn(supervise_loop("sync", move || {
+                let node = sync_node.clone();
+                async move { node.run_sync_loop().await }
+            }))?;
 
-        let node = self.clone();
+        let grant_node = self.clone();
         self.background_tasks
-            .spawn(async move { node.grant_sweep_loop().await })?;
-        let node = self.clone();
+            .spawn(supervise_loop("grant_sweep", move || {
+                let node = grant_node.clone();
+                async move { node.grant_sweep_loop().await }
+            }))?;
+
+        let volunteer_node = self.clone();
         self.background_tasks
-            .spawn(async move { node.volunteer_loop().await })?;
+            .spawn(supervise_loop("volunteer", move || {
+                let node = volunteer_node.clone();
+                async move { node.volunteer_loop().await }
+            }))?;
 
         if let Some(gateway_url) = self
             .config
@@ -560,7 +643,12 @@ impl Runtime {
             let client = self.gateway_client.clone();
             let node = self.clone();
             self.background_tasks
-                .spawn(async move { client.run_loop(node, gateway_url).await })?;
+                .spawn(supervise_loop("gateway_client", move || {
+                    let client = client.clone();
+                    let node = node.clone();
+                    let url = gateway_url.clone();
+                    async move { client.run_loop(node, url).await }
+                }))?;
         }
         Ok(())
     }

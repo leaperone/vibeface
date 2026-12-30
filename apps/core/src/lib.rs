@@ -17,6 +17,7 @@ pub mod identity;
 pub mod local_access;
 pub mod logging;
 pub mod maintenance;
+pub mod memory_guard;
 pub mod model;
 pub mod net;
 pub mod power;

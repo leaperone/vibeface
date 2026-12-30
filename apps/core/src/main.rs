@@ -70,6 +70,8 @@ async fn main() -> Result<()> {
     vibeface_core::control::prepare_start(&data_dir)?;
     vibeface_core::logging::init(Some(&data_dir), false);
     vibeface_core::logging::add_private_path(&data_dir);
+    let _memory_guard =
+        vibeface_core::memory_guard::MemoryGuard::start(tokio::runtime::Handle::current());
     let start_failed = |error: &anyhow::Error| {
         tracing::error!(
             event = "node.start_failed",
@@ -126,7 +128,19 @@ async fn main() -> Result<()> {
     }
     // A shutdown step that hangs until the service manager kills the Node keeps what came before.
     vibeface_core::logging::flush();
-    runtime.shutdown().await;
+    const SHUTDOWN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+    if tokio::time::timeout(SHUTDOWN_TIMEOUT, runtime.shutdown())
+        .await
+        .is_err()
+    {
+        tracing::error!(
+            event = "node.shutdown_timeout",
+            timeout_secs = SHUTDOWN_TIMEOUT.as_secs(),
+            "Node graceful shutdown timed out; exiting immediately"
+        );
+        vibeface_core::logging::flush();
+        std::process::exit(vibeface_core::memory_guard::MEMORY_GUARD_EXIT_CODE);
+    }
     drop(runtime);
     if reason == "rejoin" {
         return vibeface_core::control::restart_fresh(&data_dir);
