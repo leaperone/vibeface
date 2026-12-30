@@ -14,9 +14,9 @@ import { loadAssistantKey } from '@/platform/assistant-key'
 import { BOT_AGENT_LABELS, isBotAgent } from '@vibeface/client/bots.ts'
 import { useBots } from '@vibeface/client/bots-context.tsx'
 import { useRouter } from 'expo-router'
-import { KeyRound, ArrowUp, Check, ChevronDown, CircleX, LoaderCircle, X } from 'lucide-react-native'
+import { KeyRound, ArrowUp, Check, ChevronDown, CircleX, LoaderCircle, Pin, X } from 'lucide-react-native'
 import { useState, type ReactNode, type Ref, type ComponentRef } from 'react'
-import { Alert, Keyboard, Modal, Platform, Pressable, ScrollView, View, type TextInput } from 'react-native'
+import { Alert, Keyboard, Modal, Platform, Pressable, ScrollView, View, type AccessibilityActionEvent, type AccessibilityActionInfo, type TextInput } from 'react-native'
 import { KeyboardAvoidingView } from 'react-native-keyboard-controller'
 import { useReducedMotion } from 'react-native-reanimated'
 import { useSafeAreaInsets } from 'react-native-safe-area-context'
@@ -189,11 +189,28 @@ export function ConversationTitle({ name, botId, mood = 'idle' }: { name: string
   )
 }
 
-export function ChatMessageRow({ role, content, avatar, time }: {
+export function ChatMessageRow({
+  role,
+  content,
+  avatar,
+  time,
+  pinned = false,
+  highlighted = false,
+  onLongPress,
+  accessibilityLabel,
+  accessibilityActions,
+  onAccessibilityAction,
+}: {
   role: 'user' | 'assistant' | 'error'
   content: string
   avatar?: ReactNode
   time?: string
+  pinned?: boolean
+  highlighted?: boolean
+  onLongPress: () => void
+  accessibilityLabel?: string
+  accessibilityActions?: readonly AccessibilityActionInfo[]
+  onAccessibilityAction?: (event: AccessibilityActionEvent) => void
 }) {
   const mine = role === 'user'
   const error = role === 'error'
@@ -201,14 +218,34 @@ export function ChatMessageRow({ role, content, avatar, time }: {
     <View className={cn('flex-row items-start gap-2', mine && 'justify-end')}>
       {!mine ? avatar : null}
       <View className={cn('max-w-[85%] gap-1', mine ? 'items-end' : 'items-start')}>
-        <View className={cn('gap-1 rounded-panel px-4 py-3', mine ? 'rounded-br-control bg-foreground' : 'rounded-bl-control bg-surface-muted',
-          error && 'border border-danger-border bg-danger-subtle')}>
+        <Pressable
+          onLongPress={onLongPress}
+          delayLongPress={320}
+          accessibilityRole="button"
+          accessibilityLabel={accessibilityLabel ?? content}
+          accessibilityHint="长按打开消息操作菜单"
+          accessibilityActions={accessibilityActions}
+          onAccessibilityAction={onAccessibilityAction}
+          className={cn('min-h-12 min-w-12 justify-center gap-1 rounded-panel border border-transparent px-4 py-3 active:opacity-90',
+            mine ? 'rounded-br-control bg-foreground' : 'rounded-bl-control bg-surface-muted',
+            error && 'border-danger-border bg-danger-subtle',
+            highlighted && 'border-accent bg-accent-subtle')}
+        >
           {error ? <View className="flex-row items-center gap-1.5">
             <Icon as={CircleX} className="size-4 text-danger" /><Text className="text-sm font-medium text-danger">回复异常</Text>
           </View> : null}
-          <Text selectable className={cn('text-base leading-6', mine && 'text-background', error && 'text-danger')}>{content}</Text>
-        </View>
-        {time ? <Text className="px-1 text-xs text-muted" style={{ fontVariant: ['tabular-nums'] }}>{time}</Text> : null}
+          <Text className={cn('text-base leading-6', mine && !highlighted && 'text-background', error && 'text-danger')}>{content}</Text>
+        </Pressable>
+        {time || pinned ? (
+          <View className="flex-row items-center gap-1.5 px-1">
+            {pinned ? <Icon as={Pin} className="size-3 text-secondary" /> : null}
+            {time ? (
+              <Text className="text-xs text-muted" style={{ fontVariant: ['tabular-nums'] }}>
+                {time}
+              </Text>
+            ) : null}
+          </View>
+        ) : null}
       </View>
     </View>
   )
