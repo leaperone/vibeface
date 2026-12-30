@@ -2435,7 +2435,7 @@ mod submission_tests {
         let raw = serde_json::to_string(&store).unwrap();
         assert!(!raw.contains("api_key"));
         assert!(!raw.contains("secret"));
-        assert!(store.scopes.get(&key_b).is_none());
+        assert!(!store.scopes.contains_key(&key_b));
 
         let decoded: DirectFallbackStore = serde_json::from_str(&raw).unwrap();
         assert_eq!(
