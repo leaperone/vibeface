@@ -25,6 +25,27 @@ impl ChatDirectory {
     }
 }
 
+// Human-readable diagnostics can mention “quota” even after a broken stream.
+// Only accept a complete refusal code, never a substring in arbitrary output.
+fn chat_failure_kind(kind: Option<FailureKind>, detail: &str) -> FailureKind {
+    match kind {
+        Some(kind) if kind != FailureKind::Unknown => kind,
+        _ => match detail.trim().to_ascii_lowercase().as_str() {
+            "model_not_found" | "model not found" | "unknown model" | "unsupported_model" => {
+                FailureKind::NoModel
+            }
+            "invalid_api_key" | "not logged in" | "unauthorized" | "authentication failed" => {
+                FailureKind::AuthFailed
+            }
+            "insufficient_quota" | "rate_limit_exceeded" | "too many requests" => {
+                FailureKind::Quota
+            }
+            "missing_api_key" | "api_key is missing" => FailureKind::MissingKey,
+            _ => FailureKind::Unknown,
+        },
+    }
+}
+
 impl Drop for ChatDirectory {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.0);
@@ -728,10 +749,7 @@ impl Runtime {
             if res.cancelled || !res.text.is_empty() {
                 bail!(err);
             }
-            let failure = match res.failure_kind {
-                Some(kind) if kind != FailureKind::Unknown => ExecFailure::new(kind, err),
-                _ => ExecFailure::upstream(err, FailureKind::Unknown),
-            };
+            let failure = ExecFailure::new(chat_failure_kind(res.failure_kind, &err), err);
             return Err(failure.into());
         }
         Ok(NodeChatResponse {
@@ -822,6 +840,26 @@ mod tests {
     use crate::crypto::LocalIdentity;
     use crate::store::tickets::append_ticket_log_line;
     use std::path::Path;
+
+    #[test]
+    fn bot_refusal_requires_a_definite_outcome() {
+        use FailureKind::*;
+        for detail in [
+            "connection reset after send; quota remaining",
+            "timeout: model_not_found",
+            "ENOENT",
+            "not logged in after sending",
+        ] {
+            assert_eq!(chat_failure_kind(Some(Unknown), detail), Unknown);
+        }
+        assert_eq!(
+            chat_failure_kind(Some(TimedOut), "model_not_found"),
+            TimedOut
+        );
+        assert_eq!(chat_failure_kind(Some(Unknown), "model_not_found"), NoModel);
+        assert_eq!(chat_failure_kind(None, "invalid_api_key"), AuthFailed);
+        assert_eq!(chat_failure_kind(None, "insufficient_quota"), Quota);
+    }
 
     #[test]
     fn invalid_ticket_write_receipt_is_not_an_execution_refusal() {

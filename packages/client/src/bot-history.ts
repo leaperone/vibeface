@@ -22,7 +22,7 @@ export type PhoneLink = {
   node: string
   current: () => boolean
   rpc: (method: string, params: Record<string, unknown>) => Promise<unknown>
-  refresh: (id: string, reference: string) => Promise<void>
+  refresh: (id: string) => Promise<void>
 }
 const initial = (): Recordings => ({ queue: [], draft: '' })
 const byteLength = (value: string) => new TextEncoder().encode(value).length
@@ -361,7 +361,8 @@ export class PhoneHistory {
         }
         if (!found && !await request('bot_import_turn')) throw Error()
         if (this.erased || !link.current()) return
-        await link.refresh(id, pair.call_ref)
+        // The acknowledged pair may already be outside the newest page.
+        await link.refresh(id)
         if (this.erased || !link.current()) return
         const current = this.read(id).queue
         if (current[0]?.call_ref !== pair.call_ref || !this.change(id, { queue: current.slice(1) })) throw Error()

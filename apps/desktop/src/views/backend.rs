@@ -84,6 +84,7 @@ pub enum Command {
     SendBotDirectChat {
         network_generation: u64,
         bot_id: String,
+        endpoint: BotDirectEndpoint,
         content: String,
     },
     SyncBotDirectTurns {
@@ -615,14 +616,8 @@ impl Backend {
                     OlderRefreshTargets::for_background_poll(),
                 )
                 .await;
-            if refreshed.is_err()
-                || !self.state.bot_threads.get(bot_id).is_some_and(|thread| {
-                    crate::views::bots_state::direct_turn_already_in_thread(
-                        &thread.messages,
-                        &pair.call_ref,
-                    )
-                })
-            {
+            // The client verified the exact receipt. The newest page need not contain this turn.
+            if refreshed.is_err() {
                 if let Some(d) = self.state.bot_direct.get_mut(bot_id) {
                     d.sync_error = Some("等待节点同步最新对话。".into());
                 }
@@ -1272,6 +1267,13 @@ impl Backend {
                     }
                     Err(err) => {
                         let is_refused = err.downcast_ref::<Refused>().is_some();
+                        let err = if is_refused
+                            && req.decision == vibeface_client::BotDecision::Dispatch
+                        {
+                            anyhow::anyhow!("工单创建失败。")
+                        } else {
+                            err
+                        };
                         finish_write_err(
                             &mut self.state.writes,
                             key,
@@ -2064,6 +2066,7 @@ impl Backend {
             Command::SendBotDirectChat {
                 network_generation,
                 bot_id,
+                endpoint,
                 content,
             } => {
                 ensure!(
@@ -2089,12 +2092,10 @@ impl Backend {
                 {
                     return Ok(());
                 }
-                let endpoint = self
-                    .state
-                    .bot_direct
-                    .get(&bot_id)
-                    .and_then(|d| d.endpoint.clone())
-                    .context("当前 Bot 尚未授权本机 HTTPS 直连。")?;
+                ensure!(
+                    self.state.direct_destination(&bot_id) == Some(&endpoint),
+                    "回复服务已变化，请确认后再发送。"
+                );
                 let api_key = self
                     .direct_keys
                     .get(&(net.clone(), dev.clone(), bot_id.clone()))

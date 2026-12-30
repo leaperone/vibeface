@@ -1,3 +1,5 @@
+import type { MobileBotFormValues } from './bot-form'
+import type { TicketDraft } from '@vibeface/client/bots.ts'
 import { useWorkspace } from '@/data/context'
 import { assistantRequest, loadAssistantKey } from '@/platform/assistant-key'
 import { privateFiles } from '@/platform/files'
@@ -9,22 +11,27 @@ import { createContext, useContext, useEffect, useMemo, useSyncExternalStore, ty
 import { AppState } from 'react-native'
 import { PhoneHistory, type PhoneLink, type PhoneModel } from '@vibeface/client/bot-history.ts'
 
-const Context = createContext<{ history: PhoneHistory; link?: PhoneLink } | null>(null)
+type PhoneSession = {
+  history: PhoneHistory
+  settings: Map<string, { values: MobileBotFormValues; revision: string }>
+  proposals: Map<string, TicketDraft>
+}
+const Context = createContext<(PhoneSession & { link?: PhoneLink }) | null>(null)
 const inactive = () => () => {}
 const zero = () => 0
 
 // Going from a live workspace to the cached workspace can remount the entire navigation tree.
 // Keep the in-flight request owned by the scoped history across that change.
-let active: { key: string; history: PhoneHistory } | undefined
+let active: (PhoneSession & { key: string }) | undefined
 privateFiles.onErase(() => { active?.history.dispose(); active = undefined })
 
 function historyFor(network: string, device: string) {
   const key = JSON.stringify([network, device])
   if (active?.key !== key) {
     active?.history.dispose()
-    active = { key, history: new PhoneHistory(storage, network, device) }
+    active = { key, history: new PhoneHistory(storage, network, device), settings: new Map(), proposals: new Map() }
   }
-  return active.history
+  return active
 }
 
 export async function askPhone(model: PhoneModel, messages: ChatMessage[], current: () => boolean) {
@@ -42,8 +49,9 @@ export function PhoneBotsProvider({ children }: { children: ReactNode }) {
   const { ready } = device
   const allowed = session.phase === 'ready' && device.identity?.deviceId === deviceId &&
     !['removed', 'blocked', 'key_lost', 'erasing', 'erase_failed', 'disconnected', 'unpaired'].includes(device.phase)
-  const history = useMemo(() => allowed && networkId && deviceId ? historyFor(networkId, deviceId) : null,
+  const phone = useMemo(() => allowed && networkId && deviceId ? historyFor(networkId, deviceId) : null,
     [allowed, networkId, deviceId])
+  const history = phone?.history
   useEffect(() => {
     if (['removed', 'blocked', 'key_lost', 'erasing', 'erase_failed', 'disconnected', 'unpaired'].includes(device.phase)) {
       active?.history.dispose()
@@ -68,11 +76,11 @@ export function PhoneBotsProvider({ children }: { children: ReactNode }) {
       node: ready.entry.device_id,
       current: () => ready.isCurrent() && store.getState().connected && store.getState().networkId === networkId,
       rpc: (method, params) => ready.rpc(method, params),
-      refresh: async (id, reference) => {
+      refresh: async (id) => {
         if (!await store.refreshThread(id, { background: true })) throw Error('未刷新对话')
         const updated = store.getState()
         const thread = updated.threads[id]?.thread
-        if (!ready.isCurrent() || updated.networkId !== networkId || !thread?.messages.some(m => m.call_ref === reference)) {
+        if (!ready.isCurrent() || updated.networkId !== networkId || !thread || thread.bot.bot_id !== id) {
           throw Error('等待节点同步')
         }
         history.remember(updated.bots, thread)
@@ -99,7 +107,7 @@ export function PhoneBotsProvider({ children }: { children: ReactNode }) {
     }
   }, [history, link, revision])
 
-  const value = useMemo(() => history ? { history, link } : null, [history, link])
+  const value = useMemo(() => phone ? { ...phone, link } : null, [phone, link])
   return <Context.Provider value={value}>{children}</Context.Provider>
 }
 

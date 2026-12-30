@@ -75,6 +75,8 @@ interface MobileBotFormProps {
   onCancel?: () => void
   onRefresh?: () => void
   onRefreshNodes?: () => void
+  editDraft?: { values: MobileBotFormValues; revision: string }
+  onEditDraft?: (draft: { values: MobileBotFormValues; revision: string } | null) => void
   hideActions?: boolean
   formRef?: Ref<MobileBotFormHandle>
   onStatusChange?: (status: MobileBotFormStatus) => void
@@ -97,15 +99,17 @@ export function MobileBotForm({
   onRefresh,
   onRefreshNodes,
   hideActions,
+  editDraft,
+  onEditDraft,
   formRef,
   onStatusChange,
 }: MobileBotFormProps) {
   const { state: botsState, store: botsStore } = useBots()
-  const [localValues, setValues] = useState<MobileBotFormValues>(() => fromProfile(pendingRequest ?? bot))
+  const [localValues, setValues] = useState<MobileBotFormValues>(() => editDraft?.values ?? fromProfile(pendingRequest ?? bot))
   const values = useMemo(() => pendingRequest ? fromProfile(pendingRequest) : localValues, [pendingRequest, localValues])
-  const initialRevision = pendingRequest && 'revision' in pendingRequest ? pendingRequest.revision : bot?.revision ?? ''
+  const initialRevision = pendingRequest && 'revision' in pendingRequest ? pendingRequest.revision : editDraft?.revision ?? bot?.revision ?? ''
   const [baseRevision, setBaseRevision] = useState(initialRevision)
-  const [dirty, setDirty] = useState(false)
+  const [dirty, setDirty] = useState(Boolean(editDraft))
   const [advanced, setAdvanced] = useState(false)
   const [showRemoteReview, setShowRemoteReview] = useState(true)
   const [capturedDraft, setCapturedDraft] = useState<MobileBotFormValues | null>(null)
@@ -208,11 +212,14 @@ export function MobileBotForm({
     if (fieldsLocked) return
     setDirty(true)
     setValidationError(null)
-    setValues((prev) => ({ ...prev, [key]: value }))
+    const next = { ...values, [key]: value }
+    setValues(next)
+    onEditDraft?.({ values: next, revision: baseRevision })
   }
 
   function handleLoadLatestWithCapture() {
     if (!bot || fieldsLocked) return
+    onEditDraft?.(null)
     setCapturedDraft({ ...values })
     setValues(fromProfile(bot))
     setBaseRevision(bot.revision)

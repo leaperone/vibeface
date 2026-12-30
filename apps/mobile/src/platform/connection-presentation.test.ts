@@ -29,7 +29,7 @@ function fixture() {
   const hooks = hookHarness(true)
   let retries = 0
   const ready = { principal: { network_id: 'network', device_id: 'phone', source: 'membership' }, entry: { kind: 'lan', device_id: 'computer' }, info: { name: '工作电脑' } }
-  const device = { ready: ready as typeof ready | null, phase: 'ready', link: { kind: 'online', catchingUp: false } as Link, queued: null as number | null,
+  const device = { identity: { deviceId: 'phone' }, ready: ready as typeof ready | null, phase: 'ready', link: { kind: 'online', catchingUp: false } as Link, queued: null as number | null,
     entries: [], recovery: null, recovered: false, joining: null, entry: ready.entry, entryName: () => '工作电脑', retryNow() { retries++ }, directory: null }
   let connection: Connection
   const load = moduleLoader(createContext({}), (specifier) => {
@@ -50,7 +50,7 @@ function fixture() {
     if (specifier === '@/lib/utils') return { cn: (...values: unknown[]) => values.filter(Boolean).join(' ') }
     if (specifier === 'expo-router') return { useRouter: () => ({ push() {} }) }
     return ui
-  }, filename => readFileSync(filename, 'utf8') + (filename.endsWith('/data/live.tsx') ? '\nexport { Device, useConnection }' : ''))
+  }, filename => readFileSync(filename, 'utf8') + (filename.endsWith('/data/live.tsx') ? '\nexport { Device, useConnection, BotSession }' : ''))
   const live = load(fileURLToPath(new URL('../data/live.tsx', import.meta.url)))
   const pill = load(fileURLToPath(new URL('../components/connection-pill.tsx', import.meta.url)))
   function call(component: unknown, props = {}) {
@@ -64,7 +64,7 @@ function fixture() {
     connection = Reflect.apply(read, undefined, []).connection
     return { connection, bar: call(pill.OfflineBar) }
   }
-  return { device, ready, render, layout: () => call(live.Device), retries: () => retries }
+  return { device, ready, render, layout: () => call(live.Device), session: () => call(live.BotSession), retries: () => retries }
 }
 
 test('native warm reconnect retains its workspace and shows recent records without an offline retry bar', () => {
@@ -107,4 +107,20 @@ test('native cold reconnect never claims that a live screen is being restored', 
   app.device.link = { kind: 'offline', attempt: 1, retryInMs: 500, reason: 'closed' }
   assert.equal(app.render().connection.state, 'offline')
   assert.notEqual(app.layout().type, 'SharedWorkspace')
+})
+
+test('the Bot store survives the live-to-offline subtree replacement and resets with device identity', () => {
+  const app = fixture()
+  const before = app.session()
+  const live = app.layout()
+  app.device.ready = null
+  app.device.phase = 'reconnecting'
+  assert.notEqual(app.layout().type, live.type)
+  const offline = app.session()
+  assert.equal(before.type, 'BotsProvider')
+  assert.equal(offline.type, before.type)
+  assert.equal(offline.key, before.key)
+  assert.equal((offline.props.children as Element).type, (before.props.children as Element).type)
+  app.device.identity.deviceId = 'another'
+  assert.notEqual(app.session().key, before.key)
 })

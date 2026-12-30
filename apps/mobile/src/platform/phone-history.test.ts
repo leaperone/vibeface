@@ -402,3 +402,25 @@ test('reopening a network drops a stale API binding without losing its draft or 
   assert.equal(restored.draft, 'continue')
   assert.ok(draftNeedsConfirmation(restored, true))
 })
+
+test('an exact receipt for a turn older than the newest page unblocks later imports', async () => {
+  const { history, reopen } = fixture()
+  await history.send(bot, thread, async () => 'already stored')
+  await history.sync(id, {
+    node: 'a', current: () => true, rpc: async () => { throw Error('lost ack') }, refresh: async () => {},
+  })
+  const restored = reopen()
+  restored.draft(id, 'follow-up')
+  await restored.send(bot, thread, async () => 'next')
+  const calls: string[] = []
+  await restored.sync(id, {
+    node: 'a', current: () => true,
+    rpc: async (method, payload) => {
+      calls.push(method + ' ' + payload.reply)
+      return { ...payload, stored: true }
+    },
+    refresh: async () => restored.remember([bot], { ...thread, next_before: 'older-page' }),
+  })
+  assert.deepEqual(calls, ['bot_import_status already stored', 'bot_import_turn next'])
+  assert.equal(reopen().view(id).pending, 0)
+})

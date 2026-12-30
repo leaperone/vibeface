@@ -14,7 +14,7 @@ import { GestureHandlerRootView } from 'react-native-gesture-handler'
 import { KeyboardProvider } from 'react-native-keyboard-controller'
 import { useCSSVariable } from 'uniwind'
 import { useSafeAreaInsets } from 'react-native-safe-area-context'
-import { BotsProvider, useBotsStore } from '@vibeface/client/bots-context.tsx'
+import { useBotsStore } from '@vibeface/client/bots-context.tsx'
 import { useDevice } from '@vibeface/client/identity/context.tsx'
 import { recoveryCopy } from '@vibeface/client/identity/copy.ts'
 import { factoryReset } from '@/lib/factory-reset'
@@ -58,12 +58,10 @@ export default function RootLayout() {
     <GestureHandlerRootView style={{ flex: 1 }}>
       <KeyboardProvider>
         <LiveWorkspace>
-          <BotsProvider>
-            <MobileBotsForegroundSync />
-            <PhoneBotsProvider>
-              <Screens />
-            </PhoneBotsProvider>
-          </BotsProvider>
+          <MobileBotsForegroundSync />
+          <PhoneBotsProvider>
+            <Screens />
+          </PhoneBotsProvider>
         </LiveWorkspace>
       </KeyboardProvider>
     </GestureHandlerRootView>

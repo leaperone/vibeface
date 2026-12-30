@@ -45,6 +45,8 @@ import { NodePicker } from './node-picker'
 
 interface MobileProposalCardProps {
   proposal: BotProposal
+  edits?: Map<string, TicketDraft>
+  editKey: string
   botDefaultNode?: string | null
   nodes: readonly NodeInfo[]
   nodesLoading?: boolean
@@ -68,6 +70,8 @@ const toneClass: Record<ReturnType<typeof ticketStatusBadge>['tone'], string> = 
 
 export function MobileProposalCard({
   proposal,
+  edits,
+  editKey,
   botDefaultNode,
   nodes,
   nodesLoading = false,
@@ -87,23 +91,27 @@ export function MobileProposalCard({
 
   // Local edits live per proposal_id so background refreshes never overwrite edits.
   // Do not silently fall back an empty/unauthorized agent to codex.
-  const [localDraft, setDraft] = useState<TicketDraft>(() => ({
+  const initialDraft = useRef<TicketDraft>({
     title: proposal.draft.title,
     prompt: proposal.draft.prompt,
     cwd: proposal.draft.cwd,
     target_node: proposal.draft.target_node ?? botDefaultNode ?? null,
     agent: proposal.draft.agent,
     model: proposal.draft.model ?? null,
-  }))
-  const [editingDraft, setEditingDraft] = useState(false)
-  const initialDraft = useRef(localDraft)
+  })
+  const [localDraft, setDraft] = useState<TicketDraft>(() => edits?.get(editKey) ?? initialDraft.current)
+  const [editingDraft, setEditingDraft] = useState(() => Boolean(edits?.has(editKey)))
   const hasEdits = (Object.keys(initialDraft.current) as (keyof TicketDraft)[]).some(
     field => initialDraft.current[field] !== localDraft[field],
   )
+  useEffect(() => {
+    if (proposal.state === 'pending' && hasEdits) edits?.set(editKey, localDraft)
+    else edits?.delete(editKey)
+  }, [edits, editKey, proposal.state, hasEdits, localDraft])
   usePreventRemove(proposal.state === 'pending' && hasEdits && !decisionState.busy && !decisionState.uncertain, ({ repeat }) => {
     Alert.alert('放弃工单修改？', '离开对话会丢失这张工单尚未提交的修改。', [
       { text: '继续编辑', style: 'cancel' },
-      { text: '放弃修改', style: 'destructive', onPress: () => { setDraft(initialDraft.current); repeat() } },
+      { text: '放弃修改', style: 'destructive', onPress: () => { edits?.delete(editKey); setDraft(initialDraft.current); repeat() } },
     ])
   })
   const draft = proposalDraftForReview(localDraft, decisionState)

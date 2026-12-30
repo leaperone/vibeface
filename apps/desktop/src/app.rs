@@ -900,7 +900,7 @@ impl Desktop {
         };
         let scope = self.state.network_scope_key();
         let direct_state = self.state.bot_direct.get(&bot_id);
-        let use_direct = self.state.use_direct_for(&bot_id);
+        let destination = self.state.direct_destination(&bot_id).cloned();
 
         if direct_state.is_some_and(|d| d.unsaved)
             || self.drafts.destination_changed(&self.state, &bot_id)
@@ -910,7 +910,7 @@ impl Desktop {
             cx.notify();
             return;
         }
-        if use_direct {
+        if let Some(endpoint) = destination {
             if self
                 .state
                 .writes
@@ -949,6 +949,7 @@ impl Desktop {
                 .tx
                 .send(Command::SendBotDirectChat {
                     network_generation,
+                    endpoint,
                     bot_id: bot_id.clone(),
                     content,
                 })

@@ -116,14 +116,14 @@ export default function BotThreadScreen() {
   )
 
   useEffect(() => {
-    setEditing(false)
+    setEditing(Boolean(phone?.settings.has(botId)))
     setPlusOpen(false)
     positionedScopeRef.current = null
     prependAnchorRef.current = null
     nearBottomRef.current = true
     setIsNearBottom(true)
     setHasUnreadBelow(false)
-  }, [scopeKey])
+  }, [scopeKey, phone?.settings, botId])
 
   useEffect(() => {
     if (botId) {
@@ -141,6 +141,11 @@ export default function BotThreadScreen() {
     }, [botId, state.connected, store]),
   )
 
+  const closeSettings = useCallback(() => {
+    phone?.settings.delete(botId)
+    setEditing(false)
+  }, [phone?.settings, botId])
+
   const requestCloseSettings = useCallback(() => {
     const action = botSettingsExitAction(formStatus)
     if (action === 'blocked') return
@@ -152,13 +157,13 @@ export default function BotThreadScreen() {
           : '你对 Bot 设置的修改尚未保存。',
         [
           { text: '继续编辑', style: 'cancel' },
-          { text: '放弃修改', style: 'destructive', onPress: () => setEditing(false) },
+          { text: '放弃修改', style: 'destructive', onPress: closeSettings },
         ],
       )
       return
     }
-    setEditing(false)
-  }, [formStatus])
+    closeSettings()
+  }, [formStatus, closeSettings])
 
   useEffect(() => {
     if (!editing) return
@@ -308,7 +313,7 @@ export default function BotThreadScreen() {
       target_node: values.target_node,
       cwd: values.cwd,
     })
-    if (updated) setEditing(false)
+    if (updated) closeSettings()
   }
 
   function targetLabel(target: DraftTarget | undefined) {
@@ -522,6 +527,11 @@ export default function BotThreadScreen() {
             <MobileBotForm
               key={scopeKey}
               mode="edit"
+              editDraft={phone?.settings.get(botId)}
+              onEditDraft={draft => {
+                if (draft) phone?.settings.set(botId, draft)
+                else phone?.settings.delete(botId)
+              }}
               bot={activeBot}
               nodes={state.nodes}
               nodesLoading={state.nodesLoading}
@@ -663,6 +673,8 @@ export default function BotThreadScreen() {
                             <MobileProposalCard
                               key={`${state.networkId ?? 'offline'}:${botId}:${proposal.proposal_id}`}
                               proposal={proposal}
+                              edits={phone?.proposals}
+                              editKey={key}
                               botDefaultNode={activeBot?.target_node}
                               nodes={state.nodes}
                               nodesLoading={state.nodesLoading}

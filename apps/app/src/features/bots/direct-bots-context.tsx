@@ -147,7 +147,7 @@ export function DirectBotsProvider({ children }: { children: ReactNode }) {
         store.getState().connected &&
         store.getState().networkId === scope.networkId,
       rpc: (method, params) => ready.rpc(method, params),
-      refresh: async (id, reference) => {
+      refresh: async (id) => {
         if (!(await store.refreshThread(id, { background: true }))) {
           throw Error('未刷新对话')
         }
@@ -156,7 +156,7 @@ export function DirectBotsProvider({ children }: { children: ReactNode }) {
         if (
           !ready.isCurrent() ||
           updated.networkId !== scope.networkId ||
-          !thread?.messages.some((m) => m.call_ref === reference)
+          !thread || thread.bot.bot_id !== id
         ) {
           throw Error('等待节点同步')
         }

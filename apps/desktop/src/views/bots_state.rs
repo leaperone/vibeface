@@ -2866,8 +2866,20 @@ mod tests {
             },
         );
         assert!(drafts.destination_changed(&state, "b"));
-        drafts.set_destination(&scope, "b", state.direct_destination("b").cloned());
+        let queued = state.direct_destination("b").cloned().unwrap();
+        drafts.set_destination(&scope, "b", Some(queued.clone()));
         assert!(!drafts.destination_changed(&state, "b"));
+        state
+            .bot_direct
+            .get_mut("b")
+            .unwrap()
+            .endpoint
+            .as_mut()
+            .unwrap()
+            .api_model = "other".into();
+        assert_ne!(state.direct_destination("b"), Some(&queued));
+        assert!(drafts.destination_changed(&state, "b"));
+        state.bot_direct.get_mut("b").unwrap().endpoint = Some(queued);
         state.connected = true;
         assert!(drafts.destination_changed(&state, "b"));
         assert_eq!(drafts.text(&scope, &target), "hello");
