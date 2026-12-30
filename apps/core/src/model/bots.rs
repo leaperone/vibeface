@@ -4,9 +4,11 @@ use super::validate_model;
 use crate::crypto::{digest, is_hex64};
 use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
-use vibeface_protocol::bots::{BotCreateRequest, BotDecideRequest, BotSendRequest, TicketDraft};
+use vibeface_protocol::bots::{
+    BotCreateRequest, BotDecideRequest, BotImportTurnRequest, BotSendRequest, TicketDraft,
+};
 
-pub const MAX_MESSAGE_BYTES: usize = 32 * 1024;
+pub use vibeface_protocol::bots::MAX_BOT_MESSAGE_BYTES as MAX_MESSAGE_BYTES;
 pub const MAX_PROPOSALS: usize = 4;
 
 pub fn bot_id_for(network: &str, call_ref: &str) -> String {
@@ -16,10 +18,7 @@ pub fn bot_id_for(network: &str, call_ref: &str) -> String {
     )
 }
 
-pub fn turn_id_for(author: &str, request: &BotSendRequest) -> String {
-    let BotSendRequest {
-        bot_id, call_ref, ..
-    } = request;
+pub fn turn_id_for(author: &str, bot_id: &str, call_ref: &str) -> String {
     format!(
         "turn-{}",
         digest(format!("turn:{author}:{bot_id}:{call_ref}").as_bytes())
@@ -60,6 +59,10 @@ pub enum BotRecord {
     Decision {
         request: BotDecideRequest,
     },
+    ImportedTurn {
+        position: i64,
+        request: BotImportTurnRequest,
+    },
 }
 
 impl BotRecord {
@@ -68,6 +71,7 @@ impl BotRecord {
             Self::Profile { bot_id, .. } | Self::Reply { bot_id, .. } => bot_id,
             Self::Question { request, .. } => &request.bot_id,
             Self::Decision { request } => &request.bot_id,
+            Self::ImportedTurn { request, .. } => &request.bot_id,
         }
     }
 
@@ -77,6 +81,7 @@ impl BotRecord {
             Self::Question { .. } => "bot_question",
             Self::Reply { .. } => "bot_reply",
             Self::Decision { .. } => "bot_decision",
+            Self::ImportedTurn { .. } => "bot_imported_turn",
         }
     }
 
@@ -94,6 +99,10 @@ impl BotRecord {
                 serde_json::to_vec(&(self.kind(), request))?,
             ),
             Self::Decision { request } => (
+                &request.call_ref,
+                serde_json::to_vec(&(self.kind(), request))?,
+            ),
+            Self::ImportedTurn { request, .. } => (
                 &request.call_ref,
                 serde_json::to_vec(&(self.kind(), request))?,
             ),
@@ -194,6 +203,13 @@ impl BotRecord {
                         "confirm the execution node first"
                     );
                 }
+            }
+            Self::ImportedTurn { position, request } => {
+                request.validate().map_err(anyhow::Error::msg)?;
+                ensure!(
+                    (1..i64::MAX).contains(position),
+                    "invalid Bot turn position"
+                );
             }
         }
         Ok(())

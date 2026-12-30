@@ -5,8 +5,8 @@ import { Text } from '@/components/arc/text'
 import { BotFace, ScreenFaces } from '@/components/bot-face'
 import { ConnectionMenu, OfflineBar } from '@/components/connection-pill'
 import { useWorkspace } from '@/data/context'
-import { LocalFace } from '@/features/chat/conversation'
-import { useLocalSession } from '@/features/chat/local-session'
+import { phoneReplies } from '@/features/bots/phone-history'
+import { usePhoneBots } from '@/features/bots/phone-context'
 import { listTime } from '@/lib/time'
 import { useBots } from '@vibeface/client/bots-context.tsx'
 import { router, Stack, useFocusEffect } from 'expo-router'
@@ -15,27 +15,10 @@ import { useCallback, useState } from 'react'
 import { Alert, FlatList, Pressable, View, type ListViewToken } from 'react-native'
 import { SafeAreaView } from 'react-native-safe-area-context'
 
-function LocalAssistant() {
-  const [{ messages, draft, pending, error }] = useLocalSession()
-  const last = messages.at(-1)
-  const preview = pending ? '正在思考…' : error ? '未收到回复，草稿已保留' : draft.trim() ? '有未发送的草稿' : last ? '继续本机对话' : '临时对话，不同步到其他设备'
-  return (
-    <Pressable accessibilityRole="button" onPress={() => router.push('/chat')}
-      className="min-h-16 flex-row items-center gap-3 rounded-control px-3 py-3 active:bg-surface-muted">
-      <LocalFace large />
-      <View className="min-w-0 flex-1 gap-1">
-        <View className="flex-row items-center gap-2">
-          <Text className="flex-1 font-medium">本地助手</Text>
-          {last ? <Text className="text-xs text-muted">{listTime(last.at, Date.now())}</Text> : null}
-        </View>
-        <Text numberOfLines={1} className="text-sm text-secondary">{preview}</Text>
-      </View>
-    </Pressable>
-  )
-}
-
 export default function BotsHomeScreen() {
   const { state, store } = useBots()
+  const phone = usePhoneBots()
+  const bots = phone?.history.list(state.bots) ?? state.bots
   const { connection } = useWorkspace()
   const [visible, setVisible] = useState(new Set<string>())
   const onViewableItemsChanged = useCallback(({ viewableItems }: { viewableItems: ListViewToken[] }) => {
@@ -68,7 +51,7 @@ export default function BotsHomeScreen() {
       }} />
       <ScreenFaces>
         <FlatList
-          data={state.bots}
+          data={bots}
           keyExtractor={bot => bot.bot_id}
           onViewableItemsChanged={onViewableItemsChanged}
           contentInsetAdjustmentBehavior="automatic"
@@ -99,7 +82,7 @@ export default function BotsHomeScreen() {
             <View className="items-center gap-3 px-5 py-8">
               <BotFace bot={{ bot_id: 'welcome', avatar: null }} mood="idle" size={72} />
               <Text role="heading" className="text-lg font-medium">还没有 Bot</Text>
-              <Text className="text-center text-sm text-secondary">创建一个 Bot，或直接和本地助手聊聊。</Text>
+              <Text className="text-center text-sm text-secondary">创建一个 Bot，选择由节点或手机 API 回复。</Text>
               <Button onPress={newBot}><Icon as={Plus} /><Text>新建 Bot</Text></Button>
             </View>
           ) : undefined}
@@ -107,14 +90,17 @@ export default function BotsHomeScreen() {
           renderItem={({ item: bot }) => {
             const id = bot.bot_id
             const thread = state.threads[id]?.thread
-            const last = thread?.messages.at(-1)
+            const local = phone?.history.view(id, thread)
+            const last = (local?.messages ?? thread?.messages)?.at(-1)
             const stale = thread && bot.updated_at_ms > Math.max(thread.bot?.updated_at_ms ?? 0, last?.created_at_ms ?? 0)
             const thinking = !stale && state.connected && state.selectedBotId === id && thread?.pending
             const draft = state.composers[id]
-            const preview = draft?.uncertain ? '发送结果待确认'
+            const preview = local?.busy ? '正在思考…'
+              : local?.model && local.draft ? '草稿：' + local.draft
+              : draft?.uncertain ? '发送结果待确认'
               : draft?.sending ? '正在发送…'
               : draft?.text.trim() ? '草稿：' + draft.text.trim()
-              : stale ? '轻点查看最新对话'
+              : stale && !local?.pending ? '轻点查看最新对话'
               : thinking ? '正在思考…'
               : last ? (last.role === 'user' ? '你：' : '') + last.content
               : thread ? '还没有消息' : bot.project || '轻点继续对话'
@@ -125,6 +111,7 @@ export default function BotsHomeScreen() {
                 <View className="min-w-0 flex-1 gap-1">
                   <View className="flex-row items-center gap-2">
                     <Text numberOfLines={1} className="min-w-0 flex-1 font-medium">{bot.name}</Text>
+                    {phoneReplies(local, state.connected) ? <Text className="text-xs text-secondary">手机 API</Text> : null}
                     <Text className="text-xs text-muted">{listTime(Math.max(last?.created_at_ms ?? 0, bot.updated_at_ms), now)}</Text>
                   </View>
                   <Text numberOfLines={1} className="text-sm text-secondary">{preview}</Text>
@@ -132,10 +119,6 @@ export default function BotsHomeScreen() {
               </Pressable>
             )
           }}
-          ListFooterComponent={<>
-            {state.bots.length ? <View className="ms-[72px] h-px bg-border-subtle" /> : null}
-            <LocalAssistant />
-          </>}
         />
       </ScreenFaces>
     </SafeAreaView>

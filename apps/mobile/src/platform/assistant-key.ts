@@ -31,12 +31,10 @@ export function removeAssistantKey() {
   return SecureStore.deleteItemAsync(storageKey)
 }
 
-export async function assistantRequest(config: AssistantConfig, saved: boolean): Promise<AssistantConfig> {
-  if (config.mode !== 'local_api_key') return { ...config, apiKey: '' }
-  if (!saved) return { ...config, ...validated(config) }
-  const value = await loadAssistantKey().catch(() => null)
-  if (!value || value.apiBaseUrl !== config.apiBaseUrl || value.apiModel !== config.apiModel) {
-    throw new Error('本机配置已变化，请重新打开本地助手。')
+export async function assistantRequest(model: Omit<Credentials, 'apiKey'>): Promise<AssistantConfig> {
+  const value = await loadAssistantKey()
+  if (!value || value.apiBaseUrl !== model.apiBaseUrl || value.apiModel !== model.apiModel) {
+    throw new Error('手机 API 已变化，请重新选择回复方式。')
   }
-  return { ...config, apiKey: value.apiKey }
+  return { ...value, mode: 'local_api_key', includeRecentTickets: false }
 }

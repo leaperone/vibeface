@@ -21,7 +21,7 @@
       "app/_layout.tsx",
       "app/add-device.tsx",
       "app/bot/[botId].tsx",
-      "app/chat.tsx",
+      "app/phone-api.tsx",
       "app/device/[deviceId].tsx",
       "app/devices.tsx",
       "app/index.tsx",

@@ -24,6 +24,8 @@ function inbox(overrides: Record<string, unknown> = {}) {
     if (name === 'react/jsx-runtime') return { jsx, jsxs: jsx }
     if (name === 'expo-router') return { Stack: { Screen: 'Screen' }, useFocusEffect() {}, router: { push: (path: unknown) => paths.push(path) } }
     if (name === '@/data/context') return { useWorkspace: () => ({ connection: {} }) }
+    if (name === '@/features/bots/phone-history') return { phoneReplies: () => false }
+    if (name === '@/features/bots/phone-context') return { usePhoneBots: () => null }
     if (name === '@/lib/time') return { listTime }
     if (name === '@vibeface/client/bots-context.tsx') return { useBots: () => ({ state, store: { resetCreateError() {} } }) }
     return ui

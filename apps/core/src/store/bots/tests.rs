@@ -411,3 +411,177 @@ fn model_credentials_are_rejected_before_signing_and_workspace_paths_survive() -
     assert!(!serde_json::to_string(&journal)?.contains(&secret));
     Ok(())
 }
+
+#[test]
+fn imported_turns_project_replicate_dedup_and_preserve_history_without_side_effects() -> Result<()>
+{
+    let Pair {
+        a,
+        b,
+        mut first,
+        mut second,
+        network,
+        bot,
+    } = pair()?;
+    let author_a = a.device_id()?;
+
+    // Missing bot is rejected before local append.
+    let missing_bot = bot_id_for(&network, "does-not-exist");
+    let missing_req = BotImportTurnRequest {
+        bot_id: missing_bot.clone(),
+        call_ref: "import-missing".into(),
+        content: "hi".into(),
+        reply: "hello".into(),
+    };
+    assert!(
+        first
+            .append_bot(
+                &a,
+                &network,
+                BotRecord::ImportedTurn {
+                    position: 0,
+                    request: missing_req.clone(),
+                },
+            )
+            .is_err()
+    );
+    assert_eq!(
+        first.bot_import_status(&network, &missing_req)?,
+        BotImportTurnResponse {
+            bot_id: missing_bot,
+            call_ref: "import-missing".into(),
+            stored: false,
+        }
+    );
+
+    // Ordinary turn first so we verify ordering with imported turns.
+    first.append_bot(&a, &network, question(&bot, "ordinary-1"))?;
+    let ordinary_turn_id = first.bot_thread(&network, &get(&bot))?.pending.unwrap();
+    first.append_bot(
+        &a,
+        &network,
+        BotRecord::Reply {
+            bot_id: bot.clone(),
+            turn_id: ordinary_turn_id,
+            text: "ordinary answer".into(),
+            failed: false,
+            drafts: Vec::new(),
+        },
+    )?;
+
+    let secret = format!("sk-{}", "fixture".repeat(5));
+    let import_req = BotImportTurnRequest {
+        bot_id: bot.clone(),
+        call_ref: "direct-turn-1".into(),
+        content: format!("phone prompt with {secret}"),
+        reply: format!("phone reply with {secret}"),
+    };
+    assert_eq!(
+        first.bot_import_status(&network, &import_req)?,
+        BotImportTurnResponse {
+            bot_id: bot.clone(),
+            call_ref: "direct-turn-1".into(),
+            stored: false,
+        }
+    );
+
+    let record = BotRecord::ImportedTurn {
+        position: 0,
+        request: import_req.clone(),
+    };
+    let entry = first.append_bot(&a, &network, record.clone())?.unwrap();
+    assert_eq!(entry.entry.body.kind(), "bot_imported_turn");
+    let encoded_entry = serde_json::to_value(&entry.entry.body)?;
+    assert_eq!(encoded_entry["change"], "imported_turn");
+    assert!(!serde_json::to_string(&entry)?.contains(&secret));
+
+    // Duplicate same key with identical payload is a no-op and status reports stored=true.
+    assert!(first.append_bot(&a, &network, record.clone())?.is_none());
+    assert_eq!(
+        first.bot_import_status(&network, &import_req)?,
+        BotImportTurnResponse {
+            bot_id: bot.clone(),
+            call_ref: "direct-turn-1".into(),
+            stored: true,
+        }
+    );
+
+    // Conflicting payload with the same call_ref is rejected by both append and status.
+    let conflicting_reply = BotImportTurnRequest {
+        bot_id: bot.clone(),
+        call_ref: "direct-turn-1".into(),
+        content: import_req.content.clone(),
+        reply: "different reply".into(),
+    };
+    assert!(
+        first
+            .append_bot(
+                &a,
+                &network,
+                BotRecord::ImportedTurn {
+                    position: 0,
+                    request: conflicting_reply.clone(),
+                },
+            )
+            .is_err()
+    );
+    assert!(
+        first
+            .bot_import_status(&network, &conflicting_reply)
+            .is_err()
+    );
+    assert!(
+        first
+            .append_bot(&a, &network, question(&bot, "direct-turn-1"))
+            .is_err()
+    );
+
+    // Replicate to peer and replay the same entries: history converges with no side effects.
+    let entries = first.ticket_entries_from(&network, &author_a, 2, 64)?;
+    assert_eq!(
+        second
+            .ingest_ticket_entries(&network, &entries)?
+            .stored
+            .len(),
+        3
+    );
+    assert_eq!(
+        second.ingest_ticket_entries(&network, &entries)?.duplicates,
+        3
+    );
+
+    // A replicated receipt also prevents importing the same pair at a different Node.
+    assert!(second.bot_import_status(&network, &import_req)?.stored);
+    assert!(second.append_bot(&b, &network, record)?.is_none());
+
+    let thread_a = first.bot_thread(&network, &get(&bot))?;
+    let thread_b = second.bot_thread(&network, &get(&bot))?;
+    assert_eq!(thread_a, thread_b);
+    assert!(thread_a.pending.is_none());
+    assert_eq!(thread_a.messages.len(), 4);
+    assert_eq!(thread_a.messages[0].role, BotRole::User);
+    assert_eq!(thread_a.messages[0].content, "ask ordinary-1");
+    assert_eq!(thread_a.messages[1].role, BotRole::Assistant);
+    assert_eq!(thread_a.messages[1].content, "ordinary answer");
+    assert_eq!(thread_a.messages[2].role, BotRole::User);
+    assert_eq!(
+        thread_a.messages[2].call_ref.as_deref(),
+        Some("direct-turn-1")
+    );
+    assert!(!thread_a.messages[2].content.contains(&secret));
+    assert!(thread_a.messages[2].proposals.is_empty());
+    assert_eq!(thread_a.messages[3].role, BotRole::Assistant);
+    assert_eq!(thread_a.messages[3].call_ref, None);
+    assert!(!thread_a.messages[3].content.contains(&secret));
+    assert!(thread_a.messages[3].proposals.is_empty());
+    assert_eq!(
+        thread_a.messages[2].created_at_ms,
+        thread_a.messages[3].created_at_ms
+    );
+
+    assert_eq!(first.reconcile_bot_turns(&a, &network)?, 0);
+    assert_eq!(second.reconcile_bot_turns(&b, &network)?, 0);
+    assert!(first.running_ticket_ids()?.is_empty());
+    assert!(second.running_ticket_ids()?.is_empty());
+    Ok(())
+}

@@ -1028,6 +1028,150 @@ echo '{"type":"item.completed","item":{"type":"agent_message","text":"compiled"}
         Ok(())
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn bot_import_turn_and_status_rpc_roundtrip_without_starting_model_or_ticket()
+    -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        use vibeface_protocol::bots::{BotImportTurnResponse, BotRole, BotThread};
+
+        let dir = std::env::temp_dir().join(format!("vf-bot-import-{}", uuid::Uuid::new_v4()));
+        let ws = dir.join("project");
+        std::fs::create_dir_all(&ws)?;
+        let fake = dir.join("controlled-agent");
+        std::fs::write(
+            &fake,
+            r#"#!/bin/sh
+cat >/dev/null
+echo started >> "$(dirname "$0")/attempts"
+echo '{"type":"item.completed","item":{"type":"agent_message","text":"unexpected"}}'
+"#,
+        )?;
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o700))?;
+        let mut cfg = Config::local("127.0.0.1:0".parse()?, vec![ws.clone()], false);
+        cfg.bins.insert(Provider::Codex, fake);
+        cfg.providers.execution.insert(Provider::Codex);
+        let identity = init_test_node(&dir, &cfg)?;
+        let id = identity.device_id()?;
+        let net = identity.sign_network_fixture(1, vec![id.clone()])?;
+        let network = net.genesis.network_id.clone();
+        let node = Arc::new(Runtime::open(&dir).await?);
+        node.install_membership(net).await?;
+        let bot = node
+            .bot_rpc(
+                &network,
+                "bot_create",
+                json!({
+                    "name": "DirectBot", "call_ref": "create-direct", "cwd": ws, "target_node": id
+                }),
+            )
+            .await?;
+        let bot_id = bot["bot_id"].as_str().unwrap().to_owned();
+
+        let payload = json!({
+            "bot_id": bot_id,
+            "call_ref": "phone-turn-1",
+            "content": "Summarize status",
+            "reply": "All checks are green."
+        });
+
+        // Unknown fields must be rejected.
+        assert!(
+            node.bot_rpc(
+                &network,
+                "bot_import_turn",
+                json!({
+                    "bot_id": bot_id,
+                    "call_ref": "phone-turn-1",
+                    "content": "Summarize status",
+                    "reply": "All checks are green.",
+                    "proposals": []
+                }),
+            )
+            .await
+            .is_err()
+        );
+
+        // Status before import returns stored=false.
+        let before: BotImportTurnResponse = serde_json::from_value(
+            node.bot_rpc(&network, "bot_import_status", payload.clone())
+                .await?,
+        )?;
+        assert_eq!(
+            before,
+            BotImportTurnResponse {
+                bot_id: bot_id.clone(),
+                call_ref: "phone-turn-1".into(),
+                stored: false,
+            }
+        );
+
+        // Import persists the completed turn and returns stored=true.
+        let imported = node
+            .bot_rpc(&network, "bot_import_turn", payload.clone())
+            .await?;
+        assert_eq!(
+            imported,
+            json!({
+                "bot_id": bot_id,
+                "call_ref": "phone-turn-1",
+                "stored": true
+            })
+        );
+
+        // Status after import returns stored=true.
+        let after = node
+            .bot_rpc(&network, "bot_import_status", payload.clone())
+            .await?;
+        assert_eq!(after, imported);
+
+        // Duplicate retry with identical payload succeeds idempotently.
+        let retry = node
+            .bot_rpc(&network, "bot_import_turn", payload.clone())
+            .await?;
+        assert_eq!(retry, imported);
+
+        // Conflicting payload with same call_ref is rejected by both RPCs.
+        let conflict = json!({
+            "bot_id": bot_id,
+            "call_ref": "phone-turn-1",
+            "content": "Summarize status",
+            "reply": "Tampered reply."
+        });
+        assert!(
+            node.bot_rpc(&network, "bot_import_turn", conflict.clone())
+                .await
+                .is_err()
+        );
+        assert!(
+            node.bot_rpc(&network, "bot_import_status", conflict)
+                .await
+                .is_err()
+        );
+
+        // Ordinary history shows the imported user+assistant exchange with no proposals or pending turn.
+        let thread: BotThread = serde_json::from_value(
+            node.bot_rpc(&network, "bot_get", json!({ "bot_id": bot_id }))
+                .await?,
+        )?;
+        assert!(thread.pending.is_none());
+        assert_eq!(thread.messages.len(), 2);
+        assert_eq!(thread.messages[0].role, BotRole::User);
+        assert_eq!(thread.messages[0].content, "Summarize status");
+        assert_eq!(thread.messages[0].call_ref.as_deref(), Some("phone-turn-1"));
+        assert_eq!(thread.messages[1].role, BotRole::Assistant);
+        assert_eq!(thread.messages[1].content, "All checks are green.");
+        assert!(thread.messages[1].proposals.is_empty());
+
+        // No model, tool, or ticket execution was ever started.
+        assert!(!dir.join("attempts").exists());
+        assert!(node.ticket_list(&network, None, None, 10).await?.is_empty());
+
+        node.shutdown().await;
+        let _ = std::fs::remove_dir_all(dir);
+        Ok(())
+    }
+
     #[tokio::test]
     async fn stateless_node_chat_writes_zero_sqlite_rows_or_ticket_logs() -> Result<()> {
         let dir = std::env::temp_dir().join(format!("vf-stateless-chat-{}", uuid::Uuid::new_v4()));

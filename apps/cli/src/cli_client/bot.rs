@@ -1,11 +1,11 @@
-//! CLI commands for persistent named bots (`vibeface bot <list|create|get|update|send|decide>`).
+//! CLI commands for persistent named bots (`vibeface bot <list|create|get|update|send|decide|import-turn|import-status>`).
 use crate::{cli_client::session::Profile, manage::ClientAccess};
 use anyhow::{Context as _, Result, ensure};
 use clap::{Args, Subcommand, ValueEnum};
 use serde_json::json;
 use vibeface_client::{
-    BotCreateRequest, BotDecideRequest, BotDecision, BotIntent, BotSendRequest, BotUpdateRequest,
-    DEFAULT_BOT_AGENT, TicketDraft,
+    BotCreateRequest, BotDecideRequest, BotDecision, BotImportTurnRequest, BotIntent,
+    BotSendRequest, BotUpdateRequest, DEFAULT_BOT_AGENT, TicketDraft,
 };
 
 #[derive(Args)]
@@ -48,6 +48,10 @@ impl From<CliBotDecision> for BotDecision {
 
 #[derive(Subcommand)]
 pub enum BotCommand {
+    /// Sync one completed exchange from JSON on stdin without triggering inference.
+    ImportTurn,
+    /// Check the original import receipt using the same JSON on stdin.
+    ImportStatus,
     /// List persistent named bots sorted by activity.
     List,
     /// Create a persistent named bot.
@@ -309,6 +313,22 @@ pub async fn run(options: BotOptions) -> Result<()> {
     let profile = Profile::open(&options.client)?;
     let client = profile.client().await?;
     match options.command {
+        action @ (BotCommand::ImportTurn | BotCommand::ImportStatus) => {
+            let req: BotImportTurnRequest = serde_json::from_reader(std::io::stdin().lock())?;
+            let ack = match action {
+                BotCommand::ImportTurn => {
+                    client.bot_import_turn(&req).await.with_context(|| {
+                        crate::onboarding::WriteRequest {
+                            method: "bot_import_turn",
+                            call_ref: req.call_ref.clone(),
+                            target_node: profile.endpoint.node_id().to_owned(),
+                        }
+                    })?
+                }
+                _ => client.bot_import_status(&req).await?,
+            };
+            profile.print(&ack)
+        }
         BotCommand::List => {
             let bots = client.bot_list().await?;
             profile.print(&json!({ "bots": bots }))

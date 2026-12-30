@@ -6,6 +6,8 @@ import { AlertPanel } from '@/components/arc/surface'
 import { Text } from '@/components/arc/text'
 import { BotFace, ScreenFaces } from '@/components/bot-face'
 import { OfflineBar } from '@/components/connection-pill'
+import { phoneReplies } from '@/features/bots/phone-history'
+import { askPhone, usePhoneBots } from '@/features/bots/phone-context'
 import { MobileBotForm, type MobileBotFormValues } from '@/features/bots/bot-form'
 import { MobileProposalCard } from '@/features/bots/proposal-card'
 import { listTime } from '@/lib/time'
@@ -61,6 +63,7 @@ export default function BotThreadScreen() {
   const { botId } = useLocalSearchParams<{ botId: string }>()
   const { ready } = useDevice()
   const { state, store } = useBots()
+  const phone = usePhoneBots()
   const [editing, setEditing] = useState(false)
   const input = useRef<ComponentRef<typeof TextInput>>(null)
 
@@ -103,7 +106,7 @@ export default function BotThreadScreen() {
     if (botId) {
       void store.selectBot(botId)
     }
-  }, [botId, store])
+  }, [botId, store, state.networkId])
 
   // Refresh when returning from ticket details so linked ticket completions appear immediately.
   useFocusEffect(
@@ -118,11 +121,20 @@ export default function BotThreadScreen() {
   const threadState = botId ? (state.threads[botId] ?? emptyThreadState()) : emptyThreadState()
   const thread =
     threadState.thread && botId && threadState.thread.bot.bot_id === botId ? threadState.thread : null
-  const activeBot = thread?.bot ?? state.bots.find((b) => b.bot_id === botId) ?? null
-  const composer = botId ? (state.composers[botId] ?? emptyComposerState()) : emptyComposerState()
+  const local = botId ? phone?.history.view(botId, thread) : undefined
+  const activeBot = thread?.bot ?? state.bots.find(b => b.bot_id === botId) ?? phone?.history.bots.find(b => b.bot_id === botId) ?? local?.bot ?? null
+  const nodeDraft = state.composers[botId] ?? emptyComposerState()
+  const direct = Boolean(phoneReplies(local, state.connected) && nodeDraft.intent === 'chat' && !nodeDraft.uncertain && !nodeDraft.sending && !nodeDraft.reconciling)
+  const composer = direct && local
+    ? { ...emptyComposerState(), text: local.busy ? '' : local.draft, sending: local.busy, error: local.error ?? null }
+    : nodeDraft
+  function setText(text: string) {
+    if (direct) phone?.history.draft(botId, text)
+    else store.setDraftText(botId, text)
+  }
   const updateState = botId ? state.updateStateByBot[botId] : undefined
 
-  const messages = thread?.messages ?? []
+  const messages = local?.messages ?? thread?.messages ?? []
   const firstMsgId = messages[0]?.message_id ?? null
   const lastMsgId = messages.length > 0 ? messages[messages.length - 1].message_id : null
 
@@ -156,14 +168,14 @@ export default function BotThreadScreen() {
   const handleContentSizeChange = useCallback(
     (_width: number, nextHeight: number) => {
       contentHeightRef.current = nextHeight
-      if (!scopeKey || !thread) return
+      if (!scopeKey || (!thread && !lastMsgId)) return
 
       // Initial open: position on latest message immediately.
       if (positionedScopeRef.current !== scopeKey) {
         positionedScopeRef.current = scopeKey
         lastHeadIdRef.current = firstMsgId
         lastTailIdRef.current = lastMsgId
-        lastPendingRef.current = thread.pending ?? null
+        lastPendingRef.current = thread?.pending ?? null
         prependAnchorRef.current = null
         scrollRef.current?.scrollToEnd({ animated: false })
         nearBottomRef.current = true
@@ -192,10 +204,10 @@ export default function BotThreadScreen() {
 
   // Follow new messages / pending only when already near bottom; otherwise surface unread jump button.
   useEffect(() => {
-    if (!scopeKey || !thread || positionedScopeRef.current !== scopeKey) return
+    if (!scopeKey || positionedScopeRef.current !== scopeKey) return
     const tailAdvanced =
       lastMsgId !== lastTailIdRef.current ||
-      Boolean(thread.pending && thread.pending !== lastPendingRef.current)
+      Boolean(thread?.pending && thread.pending !== lastPendingRef.current)
     if (tailAdvanced) {
       if (nearBottomRef.current) {
         scrollRef.current?.scrollToEnd({ animated: true })
@@ -204,7 +216,7 @@ export default function BotThreadScreen() {
         setHasUnreadBelow(true)
       }
       lastTailIdRef.current = lastMsgId
-      lastPendingRef.current = thread.pending ?? null
+      lastPendingRef.current = thread?.pending ?? null
     }
   }, [scopeKey, thread, lastMsgId, thread?.pending])
 
@@ -237,12 +249,14 @@ export default function BotThreadScreen() {
   }
 
   async function handleSend() {
-    if (!botId || sendInFlightRef.current || composer.sending || composer.reconciling) return
+    if (local?.unsaved || !botId || sendInFlightRef.current || composer.sending || composer.reconciling) return
     if (composer.uncertain && !composer.reconciled) return
     if (!composer.uncertain && !composer.text.trim()) return
     sendInFlightRef.current = true
     try {
-      const sent = await store.sendMessage(botId)
+      const sent = direct
+        ? activeBot && await phone?.history.send(activeBot, thread, askPhone)
+        : !local?.pending && await store.sendMessage(botId)
       if (sent) {
         scrollToLatest(true)
       }
@@ -254,14 +268,14 @@ export default function BotThreadScreen() {
   function handleQuickPrompt(prompt: string) {
     if (!botId || composerLocked) return
     if (composer.intent !== 'chat' || composer.text.trim().length > 0) return
-    store.setDraftText(botId, prompt)
+    setText(prompt)
     input.current?.focus()
   }
 
   function openOptions() {
     Keyboard.dismiss()
     const options = [
-      ...(activeBot ? [{ text: 'Bot 设置', onPress: () => {
+      ...(activeBot && state.connected ? [{ text: 'Bot 设置', onPress: () => {
         store.resetUpdateError(activeBot.bot_id)
         setEditing(true)
       } }] : []),
@@ -276,9 +290,10 @@ export default function BotThreadScreen() {
   }
 
   const now = Date.now()
-  const composerLocked = composer.sending || composer.uncertain || composer.reconciling
+  const composerLocked = Boolean(local?.unsaved) || composer.sending || composer.uncertain || composer.reconciling
   const canSendNow =
-    state.connected &&
+    !local?.unsaved &&
+    (direct ? Boolean(activeBot) : state.connected && !local?.pending) &&
     !composer.sending &&
     !composer.reconciling &&
     (composer.uncertain ? composer.reconciled : Boolean(composer.text.trim()))
@@ -286,7 +301,7 @@ export default function BotThreadScreen() {
   const hasPendingProposal = messages.some((message) =>
     message.proposals.some((proposal) => proposal.state === 'pending'),
   )
-  const mood: Mood = !state.connected
+  const mood: Mood = !state.connected && !direct
     ? 'asleep'
     : moodOf({
         busy: thread?.pending || composer.sending ? 'thinking' : null,
@@ -294,7 +309,7 @@ export default function BotThreadScreen() {
         offline: false,
       })
 
-  const showEmpty = !threadState.loading && !(threadState.error && !thread) && (!thread || messages.length === 0)
+  const showEmpty = !threadState.loading && !(threadState.error && !thread && !direct) && messages.length === 0
   const quickPrompts = activeBot?.project ? QUICK_PROMPTS.project : QUICK_PROMPTS.general
   const showQuickPrompts = Boolean(botId) && !composerLocked && composer.intent === 'chat' && !composer.text.trim()
 
@@ -406,12 +421,12 @@ export default function BotThreadScreen() {
                   </View>
                 ) : null}
 
-                {threadState.loading && !thread ? (
+                {threadState.loading && !thread && !messages.length ? (
                   <View accessibilityLabel="正在读取对话" className="gap-4 py-4">
                     <Skeleton className="h-12 w-3/5 self-end rounded-[20px]" />
                     <Skeleton className="h-20 w-4/5 rounded-[20px]" />
                   </View>
-                ) : threadState.error && !thread ? (
+                ) : threadState.error && !thread && !messages.length && !direct ? (
                   <AlertPanel>
                     <Text className="text-sm text-danger">{threadState.error}</Text>
                     {botId ? (
@@ -432,9 +447,9 @@ export default function BotThreadScreen() {
                         {activeBot?.name ?? 'Bot 对话'}
                       </Text>
                       <Text className="text-center text-sm text-secondary">
-                        {state.connected
+                        {state.connected || direct
                           ? composer.intent === 'ticket' ? '写下想交给设备的任务。' : '今天想聊点什么？'
-                          : '当前离线，连上设备后即可继续对话。'}
+                          : '点顶部名字，改用手机 API 继续聊。'}
                       </Text>
                     </View>
                     {showQuickPrompts ? (
@@ -494,6 +509,7 @@ export default function BotThreadScreen() {
                   })
                 )}
 
+                {local?.busy ? <Text role="status" className="text-sm text-secondary">正在思考…</Text> : null}
                 {thread?.pending && botId ? (
                   <View
                     role="status"
@@ -522,7 +538,7 @@ export default function BotThreadScreen() {
                 ) : null}
               </ScrollView>
 
-              {!isNearBottom && thread && messages.length > 0 ? (
+              {!isNearBottom && messages.length > 0 ? (
                 <View pointerEvents="box-none" className="absolute bottom-3 right-4">
                   <Button
                     variant="secondary"
@@ -542,9 +558,31 @@ export default function BotThreadScreen() {
             {botId ? (
               <View className="gap-2 bg-background px-4 pb-3 pt-2">
                 <View className="w-full max-w-3xl gap-2 self-center">
-                  {!state.connected ? <OfflineBar chat className="self-center" /> : null}
+                  {!state.connected && !direct ? <OfflineBar chat className="self-center" /> : null}
+                  {direct && !state.connected && !local?.pending ? (
+                    <Text role="status" className="text-xs text-secondary">正在用手机 API 聊天，节点恢复后自动同步。</Text>
+                  ) : null}
+                  {local?.pending ? (
+                    <View className="flex-row items-center gap-2">
+                      <Text role="status" className="flex-1 text-xs text-secondary">
+                        {local.syncError ?? (local.syncing ? '正在同步…' : '已存本机，连上节点后同步')} · {local.pending} 轮
+                      </Text>
+                      {local.syncError && phone?.link ? (
+                        <Button variant="ghost" size="sm" onPress={() => phone.history.sync(botId, phone.link!)}>
+                          <Text>重试同步</Text>
+                        </Button>
+                      ) : null}
+                    </View>
+                  ) : null}
 
-                  {composer.error || composer.uncertain ? (
+                  {local?.unsaved ? (
+                    <View className="flex-row items-center gap-2">
+                      <Text role="alert" className="flex-1 text-sm text-danger">回复尚未保存，请先释放手机空间。</Text>
+                      <Button variant="secondary" size="sm" onPress={() => phone?.history.saveReply(botId)}>
+                        <Text>重试保存</Text>
+                      </Button>
+                    </View>
+                  ) : composer.error || composer.uncertain ? (
                     <AlertPanel>
                       <Text
                         role="alert"
@@ -576,12 +614,12 @@ export default function BotThreadScreen() {
                   <ChatComposer
                     inputRef={input}
                     value={composer.text}
-                    onChangeText={text => store.setDraftText(botId, text)}
+                    onChangeText={setText}
                     locked={composerLocked}
                     sending={composer.sending}
                     canSend={canSendNow}
                     inputLabel={composer.intent === 'ticket' ? '工单草稿内容' : '消息内容'}
-                    placeholder={!state.connected ? '离线中，连接后可发送…' : composer.intent === 'ticket' ? '描述任务…' : `发给 ${activeBot?.name ?? 'Bot'}…`}
+                    placeholder={direct ? '发给 ' + activeBot?.name + '…' : !state.connected ? '点顶部名字选择手机 API…' : composer.intent === 'ticket' ? '描述任务…' : `发给 ${activeBot?.name ?? 'Bot'}…`}
                     sendLabel={composer.uncertain ? '重试发送' : composer.intent === 'ticket' ? '生成工单草稿' : '发送'}
                     onSend={() => void handleSend()}
                     banner={composer.intent === 'ticket' ? (
@@ -593,7 +631,7 @@ export default function BotThreadScreen() {
                       </View>
                     ) : null}
                     leading={composer.intent === 'chat' ? (
-                      <Button variant="ghost" iconOnly accessibilityLabel="切换为工单草稿模式" disabled={composerLocked}
+                      <Button variant="ghost" iconOnly accessibilityLabel="切换为工单草稿模式" disabled={composerLocked || !state.connected || Boolean(local?.pending)}
                         onPress={() => { store.setDraftIntent(botId, 'ticket'); input.current?.focus() }}>
                         <Icon as={ScrollText} className="size-5" />
                       </Button>

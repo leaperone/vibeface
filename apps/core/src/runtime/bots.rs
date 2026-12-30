@@ -85,6 +85,26 @@ impl Runtime {
                     Ok(value)
                 }
             }
+            "bot_import_turn" => {
+                let req: BotImportTurnRequest = serde_json::from_value(args)?;
+                req.validate().map_err(anyhow::Error::msg)?;
+                let n = self.clone();
+                let net = network.to_owned();
+                self.own_bot_write(async move { n.import_bot_turn(&net, req).await })
+                    .await
+            }
+            "bot_import_status" => {
+                let req: BotImportTurnRequest = serde_json::from_value(args)?;
+                req.validate().map_err(anyhow::Error::msg)?;
+                let net = network.to_owned();
+                let status = self
+                    .store
+                    .read("bot.import_status", move |s| {
+                        s.bot_import_status(&net, &req)
+                    })
+                    .await?;
+                Ok(serde_json::to_value(status)?)
+            }
             _ => bail!("unknown Bot method"),
         }
     }
@@ -147,6 +167,36 @@ impl Runtime {
         });
     }
 
+    async fn import_bot_turn(
+        self: &Arc<Self>,
+        network: &str,
+        req: BotImportTurnRequest,
+    ) -> Result<Value> {
+        let net = network.to_owned();
+        let identity = self.identity.clone();
+        let bot_id = req.bot_id.clone();
+        let call_ref = req.call_ref.clone();
+        let entry = self
+            .store
+            .call("bot.import_turn", move |s| {
+                s.append_bot(
+                    &identity,
+                    &net,
+                    BotRecord::ImportedTurn {
+                        position: 0,
+                        request: req,
+                    },
+                )
+            })
+            .await?;
+        self.announce_bot_change(network, entry);
+        Ok(serde_json::to_value(BotImportTurnResponse {
+            bot_id,
+            call_ref,
+            stored: true,
+        })?)
+    }
+
     async fn accept_bot_message(
         self: &Arc<Self>,
         network: &str,
@@ -155,7 +205,7 @@ impl Runtime {
         let net = network.to_owned();
         let identity = self.identity.clone();
         let local = identity.device_id()?;
-        let turn_id = turn_id_for(&local, &req);
+        let turn_id = turn_id_for(&local, &req.bot_id, &req.call_ref);
         let id = req.bot_id.clone();
         let intent = req.intent;
         let content = req.content.clone();

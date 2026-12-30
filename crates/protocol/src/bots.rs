@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 
 pub const DEFAULT_BOT_AGENT: &str = "codex";
 pub const ALLOWED_BOT_AGENTS: &[&str] = &["codex", "claude", "antigravity"];
+pub const MAX_BOT_MESSAGE_BYTES: usize = 32 * 1024;
 
 fn default_bot_agent() -> String {
     DEFAULT_BOT_AGENT.to_owned()
@@ -448,6 +449,43 @@ impl BotDecideRequest {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BotImportTurnRequest {
+    pub bot_id: String,
+    pub call_ref: String,
+    pub content: String,
+    pub reply: String,
+}
+
+impl BotImportTurnRequest {
+    pub fn validate(&self) -> Result<(), String> {
+        crate::validate_id(&self.bot_id)?;
+        crate::validate_id(&self.call_ref)?;
+        if self.content.trim().is_empty() {
+            return Err("bot message content must not be empty".into());
+        }
+        if self.content.len() > MAX_BOT_MESSAGE_BYTES {
+            return Err("bot message content is too long".into());
+        }
+        if self.reply.trim().is_empty() {
+            return Err("bot reply must not be empty".into());
+        }
+        if self.reply.len() > MAX_BOT_MESSAGE_BYTES {
+            return Err("bot reply is too long".into());
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BotImportTurnResponse {
+    pub bot_id: String,
+    pub call_ref: String,
+    pub stored: bool,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -741,6 +779,27 @@ mod tests {
                 .is_err(),
                 "BotThread accepted {extra}"
             );
+            assert!(
+                serde_json::from_value::<BotImportTurnRequest>(json!({
+                    "bot_id": "bot-1",
+                    "call_ref": "ref-5",
+                    "content": "hi",
+                    "reply": "hello",
+                    extra: "x"
+                }))
+                .is_err(),
+                "BotImportTurnRequest accepted {extra}"
+            );
+            assert!(
+                serde_json::from_value::<BotImportTurnResponse>(json!({
+                    "bot_id": "bot-1",
+                    "call_ref": "ref-5",
+                    "stored": true,
+                    extra: "x"
+                }))
+                .is_err(),
+                "BotImportTurnResponse accepted {extra}"
+            );
         }
     }
 
@@ -799,5 +858,97 @@ mod tests {
             }))
             .is_err()
         );
+    }
+
+    #[test]
+    fn bot_import_turn_request_and_response_enforce_bounds_and_strict_fields() {
+        let req = BotImportTurnRequest {
+            bot_id: "bot-1".into(),
+            call_ref: "import-1".into(),
+            content: "a".repeat(MAX_BOT_MESSAGE_BYTES),
+            reply: "b".repeat(MAX_BOT_MESSAGE_BYTES),
+        };
+        assert!(req.validate().is_ok());
+
+        for bad in [
+            BotImportTurnRequest {
+                bot_id: "bad/id".into(),
+                call_ref: "import-1".into(),
+                content: "hi".into(),
+                reply: "hello".into(),
+            },
+            BotImportTurnRequest {
+                bot_id: "bot-1".into(),
+                call_ref: "bad/ref".into(),
+                content: "hi".into(),
+                reply: "hello".into(),
+            },
+            BotImportTurnRequest {
+                bot_id: "bot-1".into(),
+                call_ref: "import-1".into(),
+                content: "   \n\t ".into(),
+                reply: "hello".into(),
+            },
+            BotImportTurnRequest {
+                bot_id: "bot-1".into(),
+                call_ref: "import-1".into(),
+                content: "hi".into(),
+                reply: "   \n\t ".into(),
+            },
+            BotImportTurnRequest {
+                bot_id: "bot-1".into(),
+                call_ref: "import-1".into(),
+                content: "a".repeat(MAX_BOT_MESSAGE_BYTES + 1),
+                reply: "hello".into(),
+            },
+            BotImportTurnRequest {
+                bot_id: "bot-1".into(),
+                call_ref: "import-1".into(),
+                content: "hi".into(),
+                reply: "b".repeat(MAX_BOT_MESSAGE_BYTES + 1),
+            },
+            BotImportTurnRequest {
+                bot_id: "bot-1".into(),
+                call_ref: "import-1".into(),
+                content: "é".repeat(MAX_BOT_MESSAGE_BYTES / 2 + 1),
+                reply: "hello".into(),
+            },
+        ] {
+            assert!(
+                bad.validate().is_err(),
+                "expected validation failure: {bad:?}"
+            );
+        }
+
+        for forged in ["proposals", "drafts", "failed", "reports", "intent"] {
+            assert!(
+                serde_json::from_value::<BotImportTurnRequest>(json!({
+                    "bot_id": "bot-1",
+                    "call_ref": "import-1",
+                    "content": "hi",
+                    "reply": "hello",
+                    forged: []
+                }))
+                .is_err(),
+                "BotImportTurnRequest accepted {forged}"
+            );
+        }
+
+        let res = BotImportTurnResponse {
+            bot_id: "bot-1".into(),
+            call_ref: "import-1".into(),
+            stored: true,
+        };
+        let encoded = serde_json::to_value(&res).unwrap();
+        assert_eq!(
+            encoded,
+            json!({
+                "bot_id": "bot-1",
+                "call_ref": "import-1",
+                "stored": true
+            })
+        );
+        let decoded: BotImportTurnResponse = serde_json::from_value(encoded).unwrap();
+        assert_eq!(decoded, res);
     }
 }

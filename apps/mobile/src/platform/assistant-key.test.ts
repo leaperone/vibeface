@@ -25,7 +25,7 @@ function fixture() {
 
 const settings = { apiBaseUrl: 'https://example.com/v1', apiModel: 'model', apiKey: 'test-value' }
 
-test('local assistant binds the saved key to the endpoint without returning it in the display fields', async () => {
+test('phone API binds the saved key to the endpoint without returning it in the display fields', async () => {
   const keys = fixture()
   assert.equal(await keys.loadAssistantKey(), null)
   const display = await keys.saveAssistantKey({ ...settings, apiBaseUrl: settings.apiBaseUrl + '/' })
@@ -35,7 +35,7 @@ test('local assistant binds the saved key to the endpoint without returning it i
   assert.equal(await keys.loadAssistantKey(), null)
 })
 
-test('untrusted addresses and incomplete edits cannot replace a saved assistant', async () => {
+test('untrusted addresses and incomplete edits cannot replace the saved API settings', async () => {
   const keys = fixture()
   await keys.saveAssistantKey(settings)
   for (const apiBaseUrl of ['http://example.com', 'https://user@example.com', 'https://example.com/?query', 'bad']) {
@@ -48,15 +48,13 @@ test('untrusted addresses and incomplete edits cannot replace a saved assistant'
 
 test('direct requests validate even after a failed save and never reuse a key at a different endpoint', async () => {
   const keys = fixture()
-  const config = { ...settings, mode: 'local_api_key' as const, includeRecentTickets: false }
-  const insecure = { ...config, apiBaseUrl: 'http://example.com/v1' }
+  const insecure = { ...settings, apiBaseUrl: 'http://example.com/v1' }
   await assert.rejects(keys.saveAssistantKey(insecure))
-  await assert.rejects(keys.assistantRequest(insecure, false))
-  await keys.saveAssistantKey(config)
-  const blank = { ...config, apiKey: '' }
-  assert.equal((await keys.assistantRequest(blank, true)).apiKey, settings.apiKey)
-  await assert.rejects(keys.assistantRequest({ ...blank, apiBaseUrl: 'https://elsewhere.example/v1' }, true))
-  assert.equal((await keys.assistantRequest({ ...config, mode: 'node_agent' }, true)).apiKey, '')
+  await assert.rejects(keys.assistantRequest(insecure))
+  const model = await keys.saveAssistantKey(settings)
+  assert.equal((await keys.assistantRequest(model)).apiKey, settings.apiKey)
+  await assert.rejects(keys.assistantRequest({ ...model, apiBaseUrl: 'https://elsewhere.example/v1' }))
+  await assert.rejects(keys.assistantRequest({ ...model, apiModel: 'other' }))
   await keys.removeAssistantKey()
-  await assert.rejects(keys.assistantRequest(blank, true))
+  await assert.rejects(keys.assistantRequest(model))
 })

@@ -28,10 +28,10 @@ pub use local::{LocalGrant, LocalTarget};
 pub use outbox::{OperationSnapshot, OperationState};
 pub use settings::{SettingsField, SettingsKind, SettingsReview};
 pub use vibeface_protocol::bots::{
-    ALLOWED_BOT_AGENTS, BotCreateRequest, BotDecideRequest, BotDecision, BotGetRequest, BotIntent,
-    BotListRequest, BotListResponse, BotMessage, BotProfile, BotProposal, BotRole, BotSendRequest,
-    BotThread, BotUpdateRequest, DEFAULT_BOT_AGENT, ProposalState, TicketDraft, is_valid_bot_agent,
-    validate_bot_agent,
+    ALLOWED_BOT_AGENTS, BotCreateRequest, BotDecideRequest, BotDecision, BotGetRequest,
+    BotImportTurnRequest, BotImportTurnResponse, BotIntent, BotListRequest, BotListResponse,
+    BotMessage, BotProfile, BotProposal, BotRole, BotSendRequest, BotThread, BotUpdateRequest,
+    DEFAULT_BOT_AGENT, ProposalState, TicketDraft, is_valid_bot_agent, validate_bot_agent,
 };
 pub use vibeface_protocol::delivery::{
     DeliveryAcceptance, DeliveryAction, DeliveryBudgetFlush, DeliveryFlushIntent, DeliveryMode,

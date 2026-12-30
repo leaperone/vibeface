@@ -1,7 +1,7 @@
 import { Button } from '@/components/arc/button'
 import { AlertPanel, Card, SettingsSection } from '@/components/arc/surface'
 import { Icon } from '@/components/arc/icon'
-import { ChevronRight, ListChecks } from 'lucide-react-native'
+import { ChevronRight, ListChecks, KeyRound } from 'lucide-react-native'
 import { Text } from '@/components/arc/text'
 import { useDevice } from '@vibeface/client/identity/context.tsx'
 import { router } from 'expo-router'
@@ -19,6 +19,13 @@ export default function SettingsScreen() {
           <Text className="flex-1 font-medium">工单</Text>
           <Icon as={ChevronRight} className="size-4 text-muted" />
         </Pressable>
+
+        <SettingsSection title="聊天">
+          <Pressable accessibilityRole="button" onPress={() => router.push('/phone-api')}
+            className="min-h-14 flex-row items-center gap-3 rounded-control px-4 active:bg-surface-muted">
+            <Icon as={KeyRound} className="size-5" /><Text className="flex-1">手机 API 设置</Text><Icon as={ChevronRight} />
+          </Pressable>
+        </SettingsSection>
 
         <SettingsSection title="网络">
           <Card>
