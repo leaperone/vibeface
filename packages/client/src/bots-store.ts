@@ -170,7 +170,7 @@ export function emptyProposalDecisionState(): ProposalDecisionState {
   }
 }
 
-export function emptyCreateState(): BotCreateState {
+function emptyCreateState(): BotCreateState {
   return {
     busy: false,
     error: null,
@@ -183,7 +183,7 @@ export function emptyCreateState(): BotCreateState {
   }
 }
 
-export function emptyUpdateState(): BotUpdateState {
+function emptyUpdateState(): BotUpdateState {
   return {
     busy: false,
     error: null,

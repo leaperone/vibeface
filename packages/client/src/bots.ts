@@ -166,7 +166,7 @@ export function validateAgent(agent: string | null | undefined): string | null {
   return null
 }
 
-export function validateAbsoluteCwd(
+function validateAbsoluteCwd(
   cwd: string | null | undefined,
   options: { allowEmpty?: boolean } = {},
 ): string | null {
@@ -284,7 +284,7 @@ export function parseBotProfile(value: unknown): BotProfile {
   }
 }
 
-export function parseTicketDraft(value: unknown): TicketDraft {
+function parseTicketDraft(value: unknown): TicketDraft {
   if (!isRecord(value)) throw new Error('Invalid ticket draft: expected object')
   return {
     title: requireString(value.title ?? '', 'draft.title'),
@@ -300,7 +300,7 @@ function isProposalState(value: unknown): value is BotProposalState {
   return value === 'pending' || value === 'dismissed' || value === 'dispatching' || value === 'linked'
 }
 
-export function parseBotProposal(value: unknown): BotProposal {
+function parseBotProposal(value: unknown): BotProposal {
   if (!isRecord(value)) throw new Error('Invalid bot proposal: expected object')
   if (!isProposalState(value.state)) throw new Error('Invalid bot proposal: invalid state')
   const ticketId = optionalNullableString(value.ticket_id, 'proposal.ticket_id')
@@ -319,7 +319,7 @@ function isMessageRole(value: unknown): value is BotMessageRole {
   return value === 'user' || value === 'assistant' || value === 'error'
 }
 
-export function parseBotMessage(value: unknown): BotMessage {
+function parseBotMessage(value: unknown): BotMessage {
   if (!isRecord(value)) throw new Error('Invalid bot message: expected object')
   if (!isMessageRole(value.role)) throw new Error('Invalid bot message: invalid role')
   const rawProposals = value.proposals === undefined ? [] : value.proposals
@@ -345,7 +345,7 @@ export function parseBotThread(value: unknown): BotThread {
   }
 }
 
-export function serializeTicketDraft(draft: TicketDraft): Record<string, unknown> {
+function serializeTicketDraft(draft: TicketDraft): Record<string, unknown> {
   const title = draft.title.trim()
   const prompt = draft.prompt.trim()
   const cwd = draft.cwd.trim()

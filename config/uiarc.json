@@ -12,6 +12,7 @@
       "src/routes/_app/settings.tsx",
       "src/routes/_app/settings_.logs.tsx",
       "src/routes/_app/tickets.$ticketId.tsx",
+      "src/routes/_app/tickets.index.tsx",
       "src/routes/connect.tsx",
       "src/routes/join.tsx"
     ],
