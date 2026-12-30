@@ -20,8 +20,7 @@ const Context = createContext<(PhoneSession & { link?: PhoneLink }) | null>(null
 const inactive = () => () => {}
 const zero = () => 0
 
-// Going from a live workspace to the cached workspace can remount the entire navigation tree.
-// Keep the in-flight request owned by the scoped history across that change.
+// A Node reconnect must not cancel a phone request or change the network that owns its reply.
 let active: (PhoneSession & { key: string }) | undefined
 privateFiles.onErase(() => { active?.history.dispose(); active = undefined })
 

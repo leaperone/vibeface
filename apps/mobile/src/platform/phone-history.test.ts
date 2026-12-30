@@ -424,3 +424,99 @@ test('an exact receipt for a turn older than the newest page unblocks later impo
   assert.deepEqual(calls, ['bot_import_status already stored', 'bot_import_turn next'])
   assert.equal(reopen().view(id).pending, 0)
 })
+
+test('a stale replica cannot overwrite a fresher cached snapshot, downgrade bot revision, or drop a bot with cached history', () => {
+  const { reopen } = fixture()
+  const history = reopen('net-replica', 'phone-replica')
+  const botV2: BotProfile = { ...bot, name: '新名称', revision: 'two', revision_order: '2', updated_at_ms: 3000 }
+  const bot2: BotProfile = { ...bot, bot_id: 'bot-2', name: '第二助手', call_ref: 'create-2', updated_at_ms: 2500 }
+  const threadV2: BotThread = {
+    bot: botV2,
+    messages: [
+      { role: 'user', content: 'first', message_id: 'm1', created_at_ms: 1000, proposals: [] },
+      { role: 'assistant', content: 'second', message_id: 'm2', created_at_ms: 2000, proposals: [] },
+      { role: 'assistant', content: 'third', message_id: 'm3', created_at_ms: 3000, proposals: [] },
+    ],
+  }
+  const thread2: BotThread = {
+    bot: bot2,
+    messages: [{ role: 'assistant', content: 'saved on bot 2', message_id: 'b2-1', created_at_ms: 2500, proposals: [] }],
+  }
+  history.remember([botV2, bot2], threadV2)
+  history.remember([botV2, bot2], thread2)
+
+  // Lagging replica returns older profile, empty messages, and omits bot2.
+  const botV1: BotProfile = { ...bot, name: '旧名称', revision: 'one', revision_order: '1', updated_at_ms: 1000 }
+  history.remember([botV1], { bot: botV1, messages: [] })
+  history.remember([botV1], { bot: botV1, messages: threadV2.messages.slice(0, 1) })
+
+  const restored = reopen('net-replica', 'phone-replica')
+  const view1 = restored.view(bot.bot_id)
+  assert.equal(view1.bot?.name, '新名称')
+  assert.equal(view1.bot?.revision_order, '2')
+  assert.deepEqual(view1.messages.map(m => m.message_id), ['m1', 'm2', 'm3'])
+  assert.deepEqual(restored.list([botV1]).map(b => b.bot_id), [bot.bot_id, bot2.bot_id])
+  assert.equal(restored.list([botV1])[0].name, '新名称')
+
+  // A genuinely newer turn advances the cached snapshot normally.
+  const botV3: BotProfile = { ...botV2, revision: 'three', revision_order: '3', updated_at_ms: 4000 }
+  const threadV3: BotThread = {
+    bot: botV3,
+    messages: [...threadV2.messages, { role: 'assistant', content: 'fourth', message_id: 'm4', created_at_ms: 4000, proposals: [] }],
+  }
+  restored.remember([botV3, bot2], threadV3)
+  assert.deepEqual(reopen('net-replica', 'phone-replica').view(bot.bot_id).messages.map(m => m.message_id), ['m1', 'm2', 'm3', 'm4'])
+})
+
+test('opening the bot list skips mass synchronous loading of recent snapshots and loads recent messages lazily per visible bot', () => {
+  const values = new Map<string, string>()
+  const recentReads: string[] = []
+  const storage = {
+    getItem(key: string) {
+      if (key.includes(':recent:')) recentReads.push(key)
+      return values.get(key) ?? null
+    },
+    setItem(key: string, value: string) {
+      values.set(key, value)
+    },
+  }
+  const writer = new PhoneHistory(storage, 'net-lazy', 'phone-lazy')
+  const bots = Array.from({ length: 5 }, (_, index): BotProfile => ({
+    ...bot,
+    bot_id: `bot-${index}`,
+    name: `Bot ${index}`,
+    call_ref: `create-${index}`,
+    updated_at_ms: 1000 + index * 100,
+  }))
+  for (const item of bots) {
+    writer.remember(bots, {
+      bot: item,
+      messages: [{ role: 'assistant', content: `reply-${item.bot_id}`, message_id: `msg-${item.bot_id}`, created_at_ms: item.updated_at_ms + 99, proposals: [] }],
+    })
+  }
+  writer.choose('bot-0', model, 'auto')
+
+  // Reopen on startup: list, clearModels, needsSync, and lastActivity must NOT synchronously load recent:* for every bot.
+  recentReads.length = 0
+  const startup = new PhoneHistory(storage, 'net-lazy', 'phone-lazy')
+  const listed = startup.list([])
+  assert.equal(listed.length, 5)
+  startup.clearModels(model)
+  for (const item of listed) {
+    startup.needsSync(item.bot_id)
+    assert.equal(startup.lastActivity(item.bot_id), bots.find(b => b.bot_id === item.bot_id)!.updated_at_ms + 99)
+  }
+  assert.deepEqual(recentReads, [], 'startup list inspection must not mass-read recent:* snapshots')
+
+  // When a live thread is already provided, view() does not need to read recent:* either.
+  const liveView = startup.view('bot-0', { bot: bots[0], messages: thread.messages })
+  assert.equal(liveView.model?.apiModel, model.apiModel)
+  assert.deepEqual(recentReads, [])
+
+  // Viewing a single cached bot while offline loads ONLY that bot's recent snapshot on demand.
+  const cachedView = startup.view('bot-2')
+  assert.equal(cachedView.messages.at(-1)?.content, 'reply-bot-2')
+  assert.equal(recentReads.length, 1)
+  assert.ok(recentReads[0].endsWith(':recent:bot-2'))
+  assert.equal(startup.view('bot-2', { bot: bots[2], messages: [] }).messages.at(-1)?.content, 'reply-bot-2')
+})

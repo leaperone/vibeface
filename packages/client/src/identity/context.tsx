@@ -38,7 +38,8 @@ type Sensitive = { cancel(): void; download?: () => Promise<void>; bootstrap?: (
  * `feed`: pushes for the network being subscribed. Those arriving before the first render of this session's ready
  * connection wait in `backlog` until its listeners have subscribed; null once handed over.
  */
-type Session = { channel: DeviceChannel; entry: ConnectionEntry; info: EntryInfo; generation: number; networkId?: string; feed?: { networkId: string; backlog: ChangedEvent[] | null } }
+type Feed = { networkId: string; backlog: ChangedEvent[] | null; pending?: { seen: Vector; notices?: Notices } }
+type Session = { channel: DeviceChannel; entry: ConnectionEntry; info: EntryInfo; generation: number; networkId?: string; feed?: Feed }
 /** A relay grant as cached for one network until it expires. */
 type CachedGrant = HeldGrant & { networkId: string }
 type Reconnect = { entry: ConnectionEntry; networkId: string; attempt: number }
@@ -419,18 +420,36 @@ export function DeviceProvider({ platform, children, restart }: { platform: Plat
     } catch (cause) { throw new AuthenticationError(messageOf(cause)) }
     if (session.current !== active) throw changed()
     const { principal, view } = verified
-    active.info = parseInfo(await request('info'))
-    if (active.info.network_id !== principal.network_id) throw new AuthenticationError('设备授权已改变。重新连接再试。')
-    setInfo(active.info)
-    const seen = watermark(principal.network_id)
-    // The Node replays what came after `seen` right behind its answer, so the feed must be open before it.
-    active.feed = { networkId: principal.network_id, backlog: [] }
-    const subscribed = record(await request('subscribe', subscribeParams(principal.network_id)))
-    if (session.current !== active || active.generation !== generation.current) throw changed()
-    const replay = parseReplay(subscribed.replay)
-    const lagging = behind(seen, subscribed.vector)
-    settle(seen, replay, subscribed.vector)
-    note(principal.network_id, subscribed.notices)
+    // Subscribe after authentication, but keep early pushes private until the Node confirms its identity.
+    const pending: NonNullable<Feed['pending']> = { seen: { ...watermark(principal.network_id) } }
+    const feed: Feed = { networkId: principal.network_id, backlog: [], pending }
+    active.feed = feed
+    let replay: ReturnType<typeof parseReplay>
+    let lagging: boolean
+    try {
+      const [rawInfo, rawSubscription] = await Promise.all([
+        request('info'),
+        request('subscribe', subscribeParams(principal.network_id)),
+      ])
+      if (session.current !== active || active.generation !== generation.current || active.feed !== feed) throw changed()
+      const info = parseInfo(rawInfo)
+      if (info.device_id !== active.entry.device_id || info.network_id !== principal.network_id) {
+        throw new AuthenticationError('设备授权已改变。重新连接再试。')
+      }
+      const subscribed = record(rawSubscription)
+      replay = parseReplay(subscribed.replay)
+      lagging = behind(pending.seen, subscribed.vector)
+      settle(pending.seen, replay, subscribed.vector)
+      watermarks.current.set(principal.network_id, pending.seen)
+      note(principal.network_id, subscribed.notices)
+      if (pending.notices) note(principal.network_id, pending.notices)
+      delete feed.pending
+      active.info = info
+      setInfo(info)
+    } catch (cause) {
+      if (active.feed === feed) delete active.feed
+      throw cause
+    }
     if (principal.source === 'membership' && active.entry.kind === 'local') active.entry = { kind: 'gateway', address: active.entry.address, device_id: active.entry.device_id }
     setLocalAutoAccessState(typeof verified.auth.local_auto_access === 'boolean' ? verified.auth.local_auto_access : null)
     store(`network-for.${active.entry.device_id}`, principal.network_id)
@@ -705,8 +724,12 @@ export function DeviceProvider({ platform, children, restart }: { platform: Plat
           if (!value || typeof value !== 'object' || Array.isArray(value)) return
           const event = record(value)
           if (event.type !== 'changed' || event.network_id !== undefined && event.network_id !== active.feed.networkId) return
-          absorbPush(watermark(active.feed.networkId), event.payload)
-          if (isRecord(event.payload)) note(active.feed.networkId, event.payload.notices)
+          const { pending, networkId } = active.feed
+          absorbPush(pending?.seen ?? watermark(networkId), event.payload)
+          if (isRecord(event.payload)) {
+            if (pending) pending.notices = noteNotices(pending.notices, event.payload.notices)
+            else note(networkId, event.payload.notices)
+          }
           const payload = parseChanged(event.payload)
           const { backlog } = active.feed
           if (backlog) hold(backlog, payload, BACKLOG_LIMIT)
@@ -1761,7 +1784,14 @@ export function DeviceProvider({ platform, children, restart }: { platform: Plat
         if (active.entry.kind === 'lan' && !active.entry.relay) probeSession(active)
       }
       const fresh = seen.filter(item => !before.has(key(item)))
-      if (fresh.length) void goDirect(fresh)
+      if (fresh.length) {
+        if (active?.networkId) void goDirect(fresh)
+        else if (reconnect.current && reconnectTimer.current !== null) {
+          const target = reconnect.current
+          const knownNodes = [target.entry.device_id, ...loadEntrances(target.networkId).map(item => item.device_id)]
+          if (lanSeen(target.networkId, knownNodes, fresh)?.size) retryNow()
+        }
+      }
     })
     return () => { stop?.(); probing.current?.abort() }
   }, [])

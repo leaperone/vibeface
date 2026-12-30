@@ -1,6 +1,6 @@
 import { entryKey, type ConnectionEntry } from './node.ts'
 import { parseHttpOrigin } from './origin.ts'
-import type { Entrance, Gateway } from './entrances.ts'
+import { isPublicUrl, type Entrance, type Gateway } from './entrances.ts'
 
 /** How long the head way gets alone before the next tier starts dialing too. */
 export const RACE_HEAD_START_MS = 250
@@ -79,9 +79,16 @@ export function takeDialBatch(
     return true
   }
 
-  // Keep the head Node's own gateway racing right behind its LAN/native dial.
+  // Keep the head Node's fallback path racing right behind a LAN/native dial, a private-network web address,
+  // or a relay when a stored LAN address for the same Node is available.
   if (head.kind === 'lan') {
     const partnerIndex = remaining.findIndex((way, index) => !chosen.has(index) && way.kind === 'gateway' && way.device_id === head.device_id)
+    if (partnerIndex >= 0) pick(partnerIndex, RACE_HEAD_START_MS)
+  } else if (head.kind === 'gateway' && !isPublicUrl(head.address)) {
+    const partnerIndex = remaining.findIndex((way, index) => !chosen.has(index) && way.kind === 'gateway' && way.device_id === head.device_id && isPublicUrl(way.address))
+    if (partnerIndex >= 0) pick(partnerIndex, RACE_HEAD_START_MS)
+  } else if (head.kind === 'gateway' && !isPublicMemberEntrance(head, entrances)) {
+    const partnerIndex = remaining.findIndex((way, index) => !chosen.has(index) && way.kind === 'lan' && way.device_id === head.device_id)
     if (partnerIndex >= 0) pick(partnerIndex, RACE_HEAD_START_MS)
   }
 

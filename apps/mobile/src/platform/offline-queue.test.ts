@@ -141,14 +141,14 @@ function offlineFixture() {
     if (specifier === './context') return { WorkspaceProvider: 'WorkspaceProvider' }
     if (specifier === 'expo-router') return { useRouter: () => ({ push() {} }) }
     return ui
-  }, filename => readFileSync(filename, 'utf8') + (filename.endsWith('/data/live.tsx') ? '\nexport { Offline, localTabs }' : ''))
+  }, filename => readFileSync(filename, 'utf8') + (filename.endsWith('/data/live.tsx') ? '\nexport { useOfflineWorkspace, localTabs }' : ''))
 
   const live = load(fileURLToPath(new URL('../data/live.tsx', import.meta.url)))
   const render = (): Workspace => {
     hooks.reset()
-    const tree = Reflect.apply(live.Offline as (props: object) => Element, undefined, [{ children: null }])
+    const workspace = (live.useOfflineWorkspace as (active: boolean) => Workspace)(true)
     for (const run of hooks.afterRender.splice(0)) run()
-    return tree.props.value as Workspace
+    return workspace
   }
   return {
     render,

@@ -1,7 +1,7 @@
 import { BotsProvider } from '@vibeface/client/bots-context.tsx'
 import type { DisplayScope, Tabs } from '@vibeface/client/identity/context.tsx'
 import { decodeLastSeen, displayLastSeen, projectLastSeen } from './last-seen'
-import { createContext, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
+import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import * as Notifications from 'expo-notifications'
 import { chatTimeline, firstUnread, mergedOutcomes, sameReplyText, streamReplaced } from '@vibeface/client/chat/timeline.ts'
 import { accessOf } from '@vibeface/client/identity/access.ts'
@@ -121,21 +121,42 @@ function useConnection(): { session: Session; connection: Connection } {
 
 export function useOpenNotificationConversation() {
   const router = useRouter()
-  return (id: string, target?: InputTarget, focus?: string, notificationId?: string) => {
-    if (target?.kind === 'task' || target?.kind === 'channel_task') router.push({ pathname: '/task/[taskId]', params: { taskId: target.task_id, ...(focus ? { message: focus } : {}) } })
-    else if (target?.kind === 'channel_member') router.push({ pathname: '/channel/[channelId]', params: { channelId: target.channel_id, ...(focus ? { message: focus } : {}) } })
-    else router.push({ pathname: '/', params: { conversation: id, ...(focus ? { message: focus } : {}), ...(notificationId ? { notification: notificationId } : {}), ...(target?.kind === 'work' ? { work: target.work_id } : target?.kind === 'routine' ? { routine: target.trigger } : {}) } })
-  }
+  const routerRef = useRef(router)
+  useEffect(() => { routerRef.current = router }, [router])
+  return useCallback((id: string, target?: InputTarget, focus?: string, notificationId?: string) => {
+    if (target?.kind === 'task' || target?.kind === 'channel_task') routerRef.current.push({ pathname: '/task/[taskId]', params: { taskId: target.task_id, ...(focus ? { message: focus } : {}) } })
+    else if (target?.kind === 'channel_member') routerRef.current.push({ pathname: '/channel/[channelId]', params: { channelId: target.channel_id, ...(focus ? { message: focus } : {}) } })
+    else routerRef.current.push({ pathname: '/', params: { conversation: id, ...(focus ? { message: focus } : {}), ...(notificationId ? { notification: notificationId } : {}), ...(target?.kind === 'work' ? { work: target.work_id } : target?.kind === 'routine' ? { routine: target.trigger } : {}) } })
+  }, [])
+}
+
+type LiveBridgeState = {
+  ready: NonNullable<ReturnType<typeof useDevice>['ready']>
+  shared: Shared
+  workspace: Workspace
 }
 
 function Device({ children }: { children: ReactNode }) {
   const openConversation = useOpenNotificationConversation()
-  const device = useDevice()
-  const { ready } = device
-  if (!ready) return <Offline>{children}</Offline>
-  return <SharedWorkspace key={`${ready.principal.network_id}:${ready.principal.device_id}`} platform={mobilePlatform} connection={ready} tabs={localTabs} openConversation={openConversation}>
-    <Live>{children}</Live>
-  </SharedWorkspace>
+  const { ready, displayScope } = useDevice()
+  const scope = ready?.principal ?? displayScope
+  const scopeKey = scope ? `${scope.network_id}:${scope.device_id}` : null
+  const [live, publish] = useState<LiveBridgeState | null>(null)
+  const offline = useOfflineWorkspace(!ready)
+  const active = live?.ready === ready ? live : null
+
+  // Publishing a snapshot must not render its producer again. Only the connection owns that subtree.
+  const source = useMemo(() => ready && (
+    <SharedWorkspace key={scopeKey} platform={mobilePlatform} connection={ready} tabs={localTabs} openConversation={openConversation}>
+      <LiveBridge ready={ready} onPublish={publish} />
+    </SharedWorkspace>
+  ), [ready, scopeKey, openConversation])
+  return (
+    <SharedContext.Provider value={active?.shared ?? null}>
+      {source}
+      <WorkspaceProvider key={scopeKey} value={active?.workspace ?? offline}>{children}</WorkspaceProvider>
+    </SharedContext.Provider>
+  )
 }
 
 function lazyConversations(
@@ -185,10 +206,12 @@ function lazyConversations(
 }
 
 /** Before a member connection: joining, or resuming saved credentials. */
-function Offline({ children }: { children: ReactNode }) {
+function useOfflineWorkspace(active: boolean): Workspace {
   const device = useDevice()
   const { session, connection } = useConnection()
-  const scope = device.displayScope
+  const scope = device.ready
+    ? { network_id: device.ready.principal.network_id, device_id: device.ready.principal.device_id, entry_device_id: device.ready.entry.device_id }
+    : device.displayScope ?? null
   const seen = useMemo(() => session.phase === 'ready' ? lastSeen(scope) : null, [session.phase, scope?.network_id, scope?.device_id, scope?.entry_device_id])
   const scopeKey = JSON.stringify(scope)
   const [pendingState, setPendingState] = useState<{ key: string; items: PendingMessage[]; error: string }>({ key: '', items: [], error: '' })
@@ -200,11 +223,12 @@ function Offline({ children }: { children: ReactNode }) {
     return () => { mounted.current = false }
   }, [])
   useEffect(() => {
-    let active = true
+    if (!active) return
+    let live = true
     if (!seen || !scope) { setPendingState({ key: scopeKey, items: [], error: '' }); return }
     const prefix = `${scope.network_id}.${scope.device_id}:`
     const stopWatch = mobilePlatform.outbox.watch?.(() => {
-      if (!active) return
+      if (!live) return
       try { mobilePlatform.outbox.guard?.() } catch { setPendingState({ key: scopeKey, items: [], error: corruptNotice() }) }
     })
     void mobilePlatform.outbox.all().then((items) => {
@@ -212,13 +236,13 @@ function Offline({ children }: { children: ReactNode }) {
         inputSequences(readStorage(networkKey(`input-sequences.${scope.device_id}`, scope.network_id), {}, true))
       }
       const messages = orderedPendingMessages(items, prefix)
-      if (active) setPendingState({ key: scopeKey, items: messages, error: '' })
-    }).catch((cause) => { if (active) setPendingState({ key: scopeKey, items: [], error: isOutboxCorrupt(cause) ? corruptNotice() : messageOf(cause, '读取本地待发消息') }) })
-    return () => { active = false; stopWatch?.() }
-  }, [seen, scopeKey])
+      if (live) setPendingState({ key: scopeKey, items: messages, error: '' })
+    }).catch((cause) => { if (live) setPendingState({ key: scopeKey, items: [], error: isOutboxCorrupt(cause) ? corruptNotice() : messageOf(cause, '读取本地待发消息') }) })
+    return () => { live = false; stopWatch?.() }
+  }, [active, seen, scopeKey])
   const unavailable = device.phase === 'removed' || device.phase === 'key_lost' || device.phase === 'erasing' || device.phase === 'erase_failed' || device.phase === 'blocked'
   const pendingReady = pendingState.key === scopeKey && !pendingState.error
-  const canQueueOffline = session.phase === 'ready' && !unavailable && Boolean(scope && seen && device.identity?.deviceId === scope.device_id) && pendingReady
+  const canQueueOffline = active && session.phase === 'ready' && !unavailable && Boolean(scope && seen && device.identity?.deviceId === scope.device_id) && pendingReady
   const mainSendMode = useMemo<MainSendMode>(() => (
     canQueueOffline
       ? { kind: 'queue_main_text', reason: 'offline' }
@@ -231,7 +255,7 @@ function Offline({ children }: { children: ReactNode }) {
   )
   const gone = device.phase === 'removed' || session.phase === 'joining'
   const generation = device.connectionGeneration()
-  useEffect(() => { if (gone && device.connectionGeneration() === generation) writeStorage('last-seen', null) }, [gone, generation])
+  useEffect(() => { if (active && gone && device.connectionGeneration() === generation) writeStorage('last-seen', null) }, [active, gone, generation])
   const latestOffline = useRef({ canQueueOffline, scope, seen, scopeKey, pendingError, device })
   latestOffline.current = { canQueueOffline, scope, seen, scopeKey, pendingError, device }
   const actions = useMemo<WorkspaceActions>(() => ({
@@ -290,11 +314,31 @@ function Offline({ children }: { children: ReactNode }) {
     leave: device.leave,
   }), [device.join, device.cancelJoin, device.leave])
   // The entry it last reached is the one that does not answer now, so it alone shows as offline.
-  const kept = seen ? { bots: seen.bots, primary: seen.primary, members: seen.members.map((member) => member.entry ? { ...member, online: false } : member) } : {}
-  return <WorkspaceProvider value={{ ...empty, ...kept, networkId: scope?.network_id ?? null, deviceId: scope?.device_id ?? null, mainSendMode, conversations, session, connection: { ...connection, entry: connection.entry || seen?.entry || '' }, actions }}>{children}</WorkspaceProvider>
+  const kept = useMemo(
+    () => (seen ? { bots: seen.bots, primary: seen.primary, members: seen.members.map((member) => member.entry ? { ...member, online: false } : member) } : null),
+    [seen],
+  )
+  const offlineConnection = useMemo<Connection>(
+    () => ({ ...connection, entry: connection.entry || seen?.entry || '' }),
+    [connection, seen?.entry],
+  )
+  return useMemo<Workspace>(() => ({
+    ...empty,
+    ...(kept ?? {}),
+    networkId: scope?.network_id ?? null,
+    deviceId: scope?.device_id ?? null,
+    mainSendMode,
+    conversations,
+    session,
+    connection: offlineConnection,
+    actions,
+  }), [kept, scope?.network_id, scope?.device_id, mainSendMode, conversations, session, offlineConnection, actions])
 }
 
-function Live({ children }: { children: ReactNode }) {
+function LiveBridge({ ready, onPublish }: {
+  ready: LiveBridgeState['ready']
+  onPublish: (next: LiveBridgeState | null) => void
+}) {
   const device = useDevice()
   const shared = useShared()
   const { session, connection } = useConnection()
@@ -504,25 +548,23 @@ function Live({ children }: { children: ReactNode }) {
   const fresh = shared.synced || shared.bots.length > 0
   const bots = fresh || !seen ? shared.bots : seen.bots, primary = fresh || !seen ? shared.primary : seen.primary
   const members = device.directory || !seen ? directory : seen.members
-  const ready = device.ready, generation = ready?.generation
+  const generation = ready.generation
   const { snapshot, record } = useMemo(() => {
-    const next = scope && me === scope.device_id && shared.synced && device.directory && ready?.isCurrent()
+    const next = scope && me === scope.device_id && shared.synced && device.directory && ready.isCurrent()
       ? projectLastSeen(scope, connection.entry, shared.bots, shared.primary, directory)
       : null
     return { snapshot: next, record: next && JSON.stringify(next) }
   }, [scope, me, shared.synced, device.directory, ready, connection.entry, shared.bots, shared.primary, directory])
   useEffect(() => {
-    if (snapshot && ready?.isCurrent() && ready.generation === generation && ready.principal.network_id === snapshot.network_id && ready.principal.device_id === snapshot.device_id && ready.entry.device_id === snapshot.entry_device_id) writeStorage('last-seen', snapshot)
+    if (snapshot && ready.isCurrent() && ready.generation === generation && ready.principal.network_id === snapshot.network_id && ready.principal.device_id === snapshot.device_id && ready.entry.device_id === snapshot.entry_device_id) writeStorage('last-seen', snapshot)
   }, [record, ready, generation])
   useEffect(() => {
-    const ready = device.ready
-    if (!ready) return
     const sync = () => { if (ready.isCurrent()) void remoteNotifications.sync(ready, notificationPreferences(mobilePlatform.storage, ready.principal.network_id).read()) }
     sync()
     const stopForeground = mobilePlatform.onForeground(sync)
     const tokens = Notifications.addPushTokenListener(sync)
     return () => { stopForeground(); tokens.remove() }
-  }, [device.ready, shared.generation])
+  }, [ready, shared.generation])
   const { badgeUnread, unreadVersion } = useMemo(() => {
     const counts = notificationUnreadCounts(notifications)
     return { badgeUnread: counts, unreadVersion: JSON.stringify(counts) }
@@ -545,5 +587,9 @@ function Live({ children }: { children: ReactNode }) {
   const value = useMemo<Workspace>(() => ({
     networkId, deviceId: me ?? null, session, connection: liveConnection, mainSendMode, bots, primary, unread, questions, members, conversations, actions,
   }), [networkId, me, session, liveConnection, mainSendMode, bots, primary, unread, questions, members, conversations, actions])
-  return <SharedContext.Provider value={shared}><WorkspaceProvider value={value}>{children}</WorkspaceProvider></SharedContext.Provider>
+  useEffect(() => {
+    onPublish({ ready, shared, workspace: value })
+  }, [ready, shared, value, onPublish])
+  useEffect(() => () => onPublish(null), [onPublish])
+  return null
 }
