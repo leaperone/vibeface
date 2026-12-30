@@ -1,16 +1,16 @@
-//! Vibeface Desktop (GPUI) shell: persistent Shared Bots chat (default route),
-//! distinct Local Private Assistant (in-memory API key only), standalone Tickets Studio,
-//! Devices & Nodes, and Local Node Settings.
+//! Vibeface Desktop (GPUI) shell: persistent Shared Bots chat (default route) with per-Bot
+//! opt-in local HTTPS direct fallback (memory-only API key, scoped continuity, reconnect import),
+//! standalone Tickets Studio, Devices & Nodes, and Local Node Settings.
 use crate::{
     host,
     theme::{self, Palette},
-    ui::{AssistantProviderMode, ChatTarget, DesktopState, FrozenWritePayload, Route, WriteKey},
+    ui::{ChatTarget, DesktopState, DirectFallbackMode, FrozenWritePayload, Route, WriteKey},
     views::{
         backend::{Command, Event, WriteQueue},
         bots_state::{
             DEFAULT_AGENT, DraftStore, build_bot_create_request, build_bot_decide_request,
             build_bot_update_request, build_ticket_create_request, build_ticket_draft,
-            can_retry_ticket, resolve_ticket_target, submit_key,
+            can_retry_ticket, resolve_ticket_target, submit_key, validate_https_endpoint,
         },
     },
     widgets::markdown::Markdown,
@@ -83,8 +83,6 @@ pub struct Desktop {
     _composer_events: Subscription,
     pub(crate) drafts: DraftStore,
     sync_composer_from_draft: bool,
-    local_chat_seq: u64,
-    pending_local_request_id: Option<u64>,
 
     // Bot create / edit form
     pub(crate) bot_editor_mode: BotEditorMode,
@@ -98,12 +96,15 @@ pub struct Desktop {
     pub(crate) bot_target_node_input: Entity<InputState>,
     pub(crate) bot_form_error: Option<String>,
 
-    // Local private assistant config (API key memory-only, never persisted)
+    // Per-Bot opt-in local HTTPS direct fallback panel (API key memory-only, never persisted)
     pub(crate) local_config_open: bool,
+    pub(crate) local_config_bot_id: Option<String>,
     pub(crate) local_base_url_input: Entity<InputState>,
     pub(crate) local_model_input: Entity<InputState>,
     pub(crate) local_api_key_input: Entity<InputState>,
-    local_config_seeded: bool,
+    pub(crate) local_fallback_mode: DirectFallbackMode,
+    pub(crate) local_config_error: Option<String>,
+    pending_local_key_clear: bool,
 
     // Per-proposal real editable GPUI inputs (created once per proposal_id)
     pub(crate) proposal_inputs: BTreeMap<String, ProposalInputs>,
@@ -171,6 +172,10 @@ impl Desktop {
                     if !locked {
                         let text = this.composer.read(cx).value().to_string();
                         let scope = this.state.network_scope_key();
+                        if this.drafts.text(&scope, &target).trim().is_empty() {
+                            let ChatTarget::Bot(id) = &target;
+                            this.drafts.set_destination(&scope, id, this.state.direct_destination(id).cloned());
+                        }
                         this.drafts.set_text(&scope, &target, text);
                     }
                 }
@@ -213,7 +218,7 @@ impl Desktop {
 
         let local_api_key_input = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder("API Key（仅当前内存，不落盘不同步）")
+                .placeholder("API Key（仅本次使用）")
                 .masked(true)
         });
 
@@ -268,8 +273,6 @@ impl Desktop {
             _composer_events: composer_events,
             drafts: DraftStore::default(),
             sync_composer_from_draft: false,
-            local_chat_seq: 0,
-            pending_local_request_id: None,
             bot_editor_mode: BotEditorMode::Closed,
             bot_name_input,
             bot_project_input,
@@ -281,10 +284,13 @@ impl Desktop {
             bot_target_node_input,
             bot_form_error: None,
             local_config_open: false,
+            local_config_bot_id: None,
             local_base_url_input,
             local_model_input,
             local_api_key_input,
-            local_config_seeded: false,
+            local_fallback_mode: DirectFallbackMode::WhenDisconnected,
+            local_config_error: None,
+            pending_local_key_clear: false,
             proposal_inputs: BTreeMap::new(),
             proposal_errors: BTreeMap::new(),
             ticket_create_open: false,
@@ -351,6 +357,10 @@ impl Desktop {
             self.proposal_errors.clear();
             self.bot_editor_mode = BotEditorMode::Closed;
             self.bot_form_error = None;
+            self.local_config_open = false;
+            self.local_config_bot_id = None;
+            self.local_config_error = None;
+            self.pending_local_key_clear = true;
             self.ticket_form_error = None;
             self.retry_confirmation = None;
             self.retry_form_error = None;
@@ -452,15 +462,11 @@ impl Desktop {
                     self.pending_retry_seed = None;
                     self.route = Route::TicketDetail(new_ticket_id);
                 }
-                Event::LocalChatAccepted { request_id } => {
-                    if self.pending_local_request_id == Some(request_id) {
-                        self.pending_local_request_id = None;
-                    }
+                Event::BotDirectTurnCompleted { bot_id } => {
                     let scope = self.state.network_scope_key();
-                    let cleared =
-                        self.drafts
-                            .confirm_accepted(&scope, &ChatTarget::LocalAssistant, None);
-                    if cleared && self.effective_chat_target() == Some(ChatTarget::LocalAssistant) {
+                    let target = ChatTarget::Bot(bot_id);
+                    let cleared = self.drafts.confirm_accepted(&scope, &target, None);
+                    if cleared && self.effective_chat_target().as_ref() == Some(&target) {
                         self.sync_composer_from_draft = true;
                     }
                 }
@@ -473,7 +479,7 @@ impl Desktop {
             }
         }
 
-        // Default to first shared Bot if user has not explicitly picked one or LocalAssistant.
+        // Default to first shared Bot if user has not explicitly picked one.
         if self.chat_target.is_none()
             && let Some(first) = self
                 .state
@@ -506,9 +512,12 @@ impl Desktop {
                 }
             }
         }
-        for (index, msg) in self.state.chat_messages.iter().enumerate() {
-            if msg.role == "assistant" {
-                wanted.push((format!("local:{index}"), msg.content.clone()));
+        for (bot_id, direct) in &self.state.bot_direct {
+            for turn in &direct.pending_turns {
+                wanted.push((
+                    format!("direct:{bot_id}:{}", turn.call_ref),
+                    turn.reply.clone(),
+                ));
             }
         }
         let keys: HashSet<String> = wanted.iter().map(|(k, _)| k.clone()).collect();
@@ -535,14 +544,10 @@ impl Desktop {
     }
 
     fn flush_pending_input_syncs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.local_config_seeded {
-            let base_url = self.state.assistant_config.api_base_url.clone();
-            let model = self.state.assistant_config.api_model.clone();
-            self.local_base_url_input
-                .update(cx, |s, cx| s.set_value(base_url, window, cx));
-            self.local_model_input
-                .update(cx, |s, cx| s.set_value(model, window, cx));
-            self.local_config_seeded = true;
+        if self.pending_local_key_clear {
+            self.local_api_key_input
+                .update(cx, |s, cx| s.set_value("", window, cx));
+            self.pending_local_key_clear = false;
         }
 
         if self.sync_composer_from_draft {
@@ -660,13 +665,54 @@ impl Desktop {
         }
         self.bot_editor_mode = BotEditorMode::Closed;
         self.bot_form_error = None;
+        self.local_config_open = false;
+        self.local_config_bot_id = None;
+        self.local_config_error = None;
+        self.local_api_key_input
+            .update(cx, |s, cx| s.set_value("", window, cx));
         self.chat_target = Some(next.clone());
         let restored = self.drafts.text(&scope, &next).to_owned();
         self.composer
             .update(cx, |s, cx| s.set_value(restored, window, cx));
-        if let ChatTarget::Bot(bot_id) = next {
-            let _ = self.tx.send(Command::SelectBot(bot_id));
+        let ChatTarget::Bot(bot_id) = next;
+        let _ = self.tx.send(Command::SelectBot(bot_id));
+        cx.notify();
+    }
+
+    pub(crate) fn toggle_bot_direct_panel(
+        &mut self,
+        bot_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.local_config_open && self.local_config_bot_id.as_deref() == Some(bot_id) {
+            self.local_config_open = false;
+            self.local_config_error = None;
+            cx.notify();
+            return;
         }
+        let endpoint = self
+            .state
+            .bot_direct
+            .get(bot_id)
+            .and_then(|d| d.endpoint.as_ref())
+            .unwrap_or(&self.state.direct_defaults)
+            .clone();
+        self.local_fallback_mode = self
+            .state
+            .bot_direct
+            .get(bot_id)
+            .map(|d| d.mode)
+            .unwrap_or_default();
+        self.local_base_url_input
+            .update(cx, |s, cx| s.set_value(endpoint.api_base_url, window, cx));
+        self.local_model_input
+            .update(cx, |s, cx| s.set_value(endpoint.api_model, window, cx));
+        self.local_api_key_input
+            .update(cx, |s, cx| s.set_value("", window, cx));
+        self.local_config_bot_id = Some(bot_id.to_owned());
+        self.local_config_error = None;
+        self.local_config_open = true;
         cx.notify();
     }
 
@@ -849,80 +895,159 @@ impl Desktop {
         if content.trim().is_empty() {
             return;
         }
-        let Some(target) = self.effective_chat_target() else {
+        let Some(ChatTarget::Bot(bot_id)) = self.effective_chat_target() else {
             return;
         };
         let scope = self.state.network_scope_key();
-        match target {
-            ChatTarget::Bot(bot_id) => {
-                if !self.state.connected {
-                    self.notice = Some("当前未连接到个人网络，无法发送消息；草稿已保留。".into());
-                    self.notice_is_error = true;
-                    cx.notify();
-                    return;
-                }
-                let key = WriteKey::BotSend(bot_id.clone());
-                if let Some(status) = self.state.writes.get(&key) {
-                    if status.is_in_flight() {
-                        return;
-                    }
-                    if status.is_uncertain() {
-                        self.notice =
-                            Some("上一条发送结果尚未确认，请先刷新对账后再决定是否重试。".into());
-                        self.notice_is_error = true;
-                        cx.notify();
-                        return;
-                    }
-                }
-                let call_ref = self.drafts.begin_submit(
-                    &scope,
-                    &ChatTarget::Bot(bot_id.clone()),
-                    content.clone(),
-                    || uuid::Uuid::new_v4().to_string(),
-                );
-                self.queue_write(FrozenWritePayload::BotSend(BotSendRequest {
-                    bot_id,
-                    content,
-                    call_ref,
-                    intent,
-                }));
+        let direct_state = self.state.bot_direct.get(&bot_id);
+        let destination = self.state.direct_destination(&bot_id).cloned();
+
+        if direct_state.is_some_and(|d| d.unsaved)
+            || self.drafts.destination_changed(&self.state, &bot_id)
+        {
+            self.notice = Some("请先保存回复或确认新的发送目标。".into());
+            self.notice_is_error = true;
+            cx.notify();
+            return;
+        }
+        if let Some(endpoint) = destination {
+            if self
+                .state
+                .writes
+                .get(&WriteKey::BotSend(bot_id.clone()))
+                .is_some_and(|status| status.is_locked())
+            {
+                self.notice = Some("请先确认上一条消息的发送状态。".into());
+                self.notice_is_error = true;
+                cx.notify();
+                return;
             }
-            ChatTarget::LocalAssistant => {
-                if self.state.chat_busy {
-                    return;
-                }
-                self.local_chat_seq = self.local_chat_seq.wrapping_add(1);
-                let request_id = self.local_chat_seq;
-                self.pending_local_request_id = Some(request_id);
-                self.drafts.begin_submit(
-                    &scope,
-                    &ChatTarget::LocalAssistant,
-                    content.clone(),
-                    || format!("local-{request_id}"),
+            if intent == BotIntent::Ticket {
+                self.notice = Some(
+                    "本机 HTTPS 直连仅支持聊天，不能生成工单草稿或调用工具；请连接节点后使用。"
+                        .into(),
                 );
-                let _ = self.tx.send(Command::SendLocalChat {
-                    request_id,
-                    text: content,
-                });
+                self.notice_is_error = true;
+                cx.notify();
+                return;
+            }
+            if direct_state.is_some_and(|d| d.busy)
+                || !self
+                    .queued_writes
+                    .reserve_direct(self.state.network_generation, &bot_id)
+            {
+                return;
+            }
+            self.drafts.begin_submit(
+                &scope,
+                &ChatTarget::Bot(bot_id.clone()),
+                content.clone(),
+                || uuid::Uuid::new_v4().to_string(),
+            );
+            let network_generation = self.state.network_generation;
+            if self
+                .tx
+                .send(Command::SendBotDirectChat {
+                    network_generation,
+                    endpoint,
+                    bot_id: bot_id.clone(),
+                    content,
+                })
+                .is_err()
+            {
+                self.queued_writes
+                    .processed(network_generation, WriteKey::BotSend(bot_id));
+                self.notice = Some("消息发送失败。".into());
+                self.notice_is_error = true;
+            }
+            cx.notify();
+            return;
+        }
+
+        if !self.state.connected {
+            self.notice = Some("节点离线，草稿已保留。可在上方配置本机 API 继续聊。".into());
+            self.notice_is_error = true;
+            cx.notify();
+            return;
+        }
+        let key = WriteKey::BotSend(bot_id.clone());
+        if let Some(status) = self.state.writes.get(&key) {
+            if status.is_in_flight() {
+                return;
+            }
+            if status.is_uncertain() {
+                self.notice = Some("上一条发送结果尚未确认，请先刷新对账后再决定是否重试。".into());
+                self.notice_is_error = true;
+                cx.notify();
+                return;
             }
         }
+        let call_ref = self.drafts.begin_submit(
+            &scope,
+            &ChatTarget::Bot(bot_id.clone()),
+            content.clone(),
+            || uuid::Uuid::new_v4().to_string(),
+        );
+        self.queue_write(FrozenWritePayload::BotSend(BotSendRequest {
+            bot_id,
+            content,
+            call_ref,
+            intent,
+        }));
         cx.notify();
     }
 
-    pub(crate) fn save_local_assistant_config(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn authorize_bot_direct(&mut self, bot_id: String, cx: &mut Context<Self>) {
         let base_url = self.local_base_url_input.read(cx).value().trim().to_owned();
         let model = self.local_model_input.read(cx).value().trim().to_owned();
         let api_key = self.local_api_key_input.read(cx).value().to_string();
-        let mut next = self.state.assistant_config.clone();
-        next.mode = AssistantProviderMode::LocalApiKey;
-        if !base_url.is_empty() {
-            next.api_base_url = base_url;
+        if let Err(err) = validate_https_endpoint(&base_url, &model) {
+            self.local_config_error = Some(err);
+            cx.notify();
+            return;
         }
-        if !model.is_empty() {
-            next.api_model = model;
+        if api_key.trim().is_empty() {
+            self.local_config_error = Some("请填写 API Key（仅存当前内存，不落盘）。".into());
+            cx.notify();
+            return;
         }
-        next.api_key = api_key;
-        let _ = self.tx.send(Command::SaveAssistantConfig(next));
+        self.local_config_error = None;
+        self.local_config_open = false;
+        self.pending_local_key_clear = true;
+        let _ = self.tx.send(Command::AuthorizeBotDirect {
+            network_generation: self.state.network_generation,
+            bot_id,
+            base_url,
+            model,
+            api_key: zeroize::Zeroizing::new(api_key),
+            mode: self.local_fallback_mode,
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn clear_bot_direct_key(&mut self, bot_id: String, cx: &mut Context<Self>) {
+        self.local_config_error = None;
+        self.local_fallback_mode = DirectFallbackMode::WhenDisconnected;
+        self.pending_local_key_clear = true;
+        let _ = self.tx.send(Command::ClearBotDirectKey { bot_id });
+        cx.notify();
+    }
+
+    pub(crate) fn set_bot_direct_mode(
+        &mut self,
+        bot_id: String,
+        mode: DirectFallbackMode,
+        cx: &mut Context<Self>,
+    ) {
+        self.local_fallback_mode = mode;
+        if self
+            .state
+            .bot_direct
+            .get(&bot_id)
+            .is_some_and(|d| d.is_authorized())
+        {
+            let _ = self.tx.send(Command::SetBotDirectMode { bot_id, mode });
+        }
         cx.notify();
     }
 
@@ -1265,13 +1390,7 @@ impl Desktop {
     }
 
     pub fn navigate(&mut self, route: Route, cx: &mut Context<Self>) {
-        if route == Route::Assistant {
-            self.chat_target = Some(ChatTarget::LocalAssistant);
-            self.sync_composer_from_draft = true;
-            self.route = Route::Chat;
-        } else {
-            self.route = route;
-        }
+        self.route = route;
         cx.notify();
     }
 
@@ -1384,7 +1503,7 @@ impl Render for Desktop {
         for (label, icon, target) in nav_items {
             let active = matches!(
                 (&self.route, &target),
-                (Route::Chat | Route::Assistant, Route::Chat)
+                (Route::Chat, Route::Chat)
                     | (Route::Tickets | Route::TicketDetail(_), Route::Tickets)
                     | (Route::Devices, Route::Devices)
                     | (Route::Node, Route::Node)
@@ -1429,7 +1548,7 @@ impl Render for Desktop {
         );
 
         let content: AnyElement = match self.route {
-            Route::Chat | Route::Assistant => self.render_chat_view(palette, cx),
+            Route::Chat => self.render_chat_view(palette, cx),
             Route::Tickets | Route::TicketDetail(_) => self.render_tickets_view(palette, cx),
             Route::Devices => self.render_devices_view(palette, cx),
             Route::Node => self.render_node_settings_view(palette, cx),

@@ -5,7 +5,7 @@ import '../global.css'
 
 import { useLinkingURL } from 'expo-linking'
 import { Stack, usePathname, useRouter } from 'expo-router'
-import { ListChecks, MessageSquare, MonitorSmartphone, Settings, ShieldAlert, X } from 'lucide-react-native'
+import { MessageSquare, Settings, ShieldAlert, X } from 'lucide-react-native'
 import * as SystemUI from 'expo-system-ui'
 import { StatusBar } from 'expo-status-bar'
 import { useEffect } from 'react'
@@ -14,7 +14,7 @@ import { GestureHandlerRootView } from 'react-native-gesture-handler'
 import { KeyboardProvider } from 'react-native-keyboard-controller'
 import { useCSSVariable } from 'uniwind'
 import { useSafeAreaInsets } from 'react-native-safe-area-context'
-import { BotsProvider, useBotsStore } from '@vibeface/client/bots-context.tsx'
+import { useBotsStore } from '@vibeface/client/bots-context.tsx'
 import { useDevice } from '@vibeface/client/identity/context.tsx'
 import { recoveryCopy } from '@vibeface/client/identity/copy.ts'
 import { factoryReset } from '@/lib/factory-reset'
@@ -25,6 +25,7 @@ import { Icon } from '@/components/arc/icon'
 import { Text } from '@/components/arc/text'
 import { useWorkspace } from '@/data/context'
 import { LiveWorkspace, useSettingsAttention } from '@/data/live'
+import { PhoneBotsProvider } from '@/features/bots/phone-context'
 import { IncomingShareEntry } from '@/features/share/incoming'
 import { openedLink } from '@/lib/join-link'
 
@@ -32,9 +33,7 @@ import { openedLink } from '@/lib/join-link'
 let answered: string | null = null
 
 const tabs = [
-  ['/', 'Bot', MessageSquare],
-  ['/tickets', '工单', ListChecks],
-  ['/devices', '设备', MonitorSmartphone],
+  ['/', '消息', MessageSquare],
   ['/settings', '设置', Settings],
 ] as const
 // A tab bar press swaps its screen in at once; only a push from inside a screen slides.
@@ -59,10 +58,10 @@ export default function RootLayout() {
     <GestureHandlerRootView style={{ flex: 1 }}>
       <KeyboardProvider>
         <LiveWorkspace>
-          <BotsProvider>
-            <MobileBotsForegroundSync />
+          <MobileBotsForegroundSync />
+          <PhoneBotsProvider>
             <Screens />
-          </BotsProvider>
+          </PhoneBotsProvider>
         </LiveWorkspace>
       </KeyboardProvider>
     </GestureHandlerRootView>
@@ -131,11 +130,12 @@ function Screens() {
             <Stack.Screen name="join" options={{ headerShown: false }} />
           </Stack.Protected>
           <Stack.Protected guard={ready}>
-            <Stack.Screen name="index" options={(props) => ({ title: 'Bot', headerLargeTitle: true, ...viaTab(props) })} />
-            <Stack.Screen name="bot/[botId]" options={{ title: 'Bot 对话' }} />
-            <Stack.Screen name="tickets" options={(props) => ({ title: '工单', ...viaTab(props) })} />
-            <Stack.Screen name="devices" options={(props) => ({ title: '设备', ...viaTab(props) })} />
-            <Stack.Screen name="chat" options={{ title: '本地助手' }} />
+            <Stack.Screen name="index" options={(props) => ({ title: '消息', headerLargeTitle: true, ...viaTab(props) })} />
+            <Stack.Screen name="new-bot" options={{ title: '新 Bot' }} />
+            <Stack.Screen name="bot/[botId]" options={{ title: 'Bot 对话', headerStyle: { backgroundColor: background } }} />
+            <Stack.Screen name="tickets" options={{ title: '工单' }} />
+            <Stack.Screen name="devices" options={{ title: '设备' }} />
+            <Stack.Screen name="phone-api" options={{ title: '手机 API 设置', headerStyle: { backgroundColor: background } }} />
             <Stack.Screen name="ticket/[ticketId]" options={{ title: '工单详情' }} />
             <Stack.Screen name="settings" options={(props) => ({ title: '设置', ...viaTab(props) })} />
             <Stack.Screen name="logs" options={{ title: '日志' }} />

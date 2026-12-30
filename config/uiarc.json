@@ -6,7 +6,6 @@
     "app": [
       "src/routes/__root.tsx",
       "src/routes/_app.tsx",
-      "src/routes/_app/chat.tsx",
       "src/routes/_app/devices.$deviceId.tsx",
       "src/routes/_app/devices.index.tsx",
       "src/routes/_app/index.tsx",
@@ -20,16 +19,20 @@
       "app/+native-intent.tsx",
       "app/_layout.tsx",
       "app/add-device.tsx",
-      "app/chat.tsx",
+      "app/bot/[botId].tsx",
+      "app/phone-api.tsx",
       "app/device/[deviceId].tsx",
+      "app/devices.tsx",
       "app/index.tsx",
       "app/join.tsx",
       "app/logs.tsx",
+      "app/new-bot.tsx",
       "app/recovery.tsx",
       "app/settings.tsx",
       "app/share.tsx",
       "app/switch-network.tsx",
-      "app/ticket/[ticketId].tsx"
+      "app/ticket/[ticketId].tsx",
+      "app/tickets.tsx"
     ]
   },
   "presentationOwners": {

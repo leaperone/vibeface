@@ -402,7 +402,7 @@ export function createTicketSubmissionStore(
       const error = botErrorMessage(err, actionLabel)
       if (!isUncertainTicketWriteError(err)) {
         setEntry(key, null)
-        return { outcome: 'rejected', error }
+        return { outcome: 'rejected', error: actionLabel === '创建工单' ? '工单创建失败。' : '工单派发失败。' }
       }
       const message = error + MSG_NEED_RECONCILE
       setEntry(key, { ...interrupted(attempt), reason: 'error', message })

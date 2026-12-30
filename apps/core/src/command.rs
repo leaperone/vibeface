@@ -256,6 +256,8 @@ business_commands! {
     BotUpdate("bot_update") => (Ordered, AuthoritativeWriter, None);
     BotSend("bot_send") => (Ordered, AuthoritativeWriter, None);
     BotDecide("bot_decide") => (Ordered, AuthoritativeWriter, None);
+    BotImportTurn("bot_import_turn") => (Ordered, AuthoritativeWriter, None);
+    BotImportStatus("bot_import_status") => (Read, AuthoritativeWriter, None);
     TicketCreate("ticket_create") => (Ordered, AuthoritativeWriter, None);
     TicketList("ticket_list") => (Read, CommittedDisplay, None);
     TicketGet("ticket_get") => (Read, AuthoritativeWriter, None);
@@ -357,6 +359,18 @@ mod tests {
             (
                 "bot_decide",
                 Lane::Ordered,
+                ReadConsistency::AuthoritativeWriter,
+                SessionEffect::None,
+            ),
+            (
+                "bot_import_turn",
+                Lane::Ordered,
+                ReadConsistency::AuthoritativeWriter,
+                SessionEffect::None,
+            ),
+            (
+                "bot_import_status",
+                Lane::Read,
                 ReadConsistency::AuthoritativeWriter,
                 SessionEffect::None,
             ),

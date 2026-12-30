@@ -680,9 +680,8 @@ impl Runtime {
         let self_id = self.identity.device_id()?;
         match method {
             "nodes" => self.nodes_list(&network).await,
-            "bot_list" | "bot_get" | "bot_create" | "bot_update" | "bot_send" | "bot_decide" => {
-                self.bot_rpc(&network, method, args).await
-            }
+            "bot_list" | "bot_get" | "bot_create" | "bot_update" | "bot_send" | "bot_decide"
+            | "bot_import_turn" | "bot_import_status" => self.bot_rpc(&network, method, args).await,
             "node_settings" => {
                 ensure!(
                     can_manage,

@@ -186,6 +186,8 @@ iroh 默认开启路由器端口映射；配置了 `network.bind` 时关闭，�
 | `bot_get` | 按 `bot_id` 取得资料、消息、提议与关联工单。使用 `limit` 和 `before` 翻页。 |
 | `bot_create`、`bot_update` | 创建或完整更新资料，包括职责、项目、长期记忆、Agent 及默认派发参数。更新还要求 `revision`。 |
 | `bot_send` | 记录用户消息。`intent=chat` 执行受限的对话推理，`intent=ticket` 只生成待审草稿。 |
+| `bot_import_turn` | 已完成的手机问答，传 `bot_id`、`call_ref`、`content`、`reply`。同一节点以单条签名记录写入，返回 `bot_id`、`call_ref` 和 `stored`。不推理，不解析工单。 |
+| `bot_import_status` | 使用相同参数检查写入回执，已复制的回执同样有效。回执冲突报错。仅在原节点核对未写入后，才可向原节点重试。CLI 的 `bot import-turn` 和 `bot import-status` 从标准输入读取对应 JSON。 |
 | `bot_decide` | 草稿生成节点只接受一次决定。`dispatch` 必须带已经审阅的完整 `draft` 和明确目标，`dismiss` 不带草稿。 |
 | `ticket_create`、`ticket_list`、`ticket_get`、`ticket_logs`、`ticket_cancel` | 直接派发和管理工单，按需向执行节点请求本机日志。`ticket_list` 同时指定 `target_node` 和 `call_ref` 可核对原请求，不加状态筛选。本机没有记录时向原目标查询，无法确认时返回错误。 |
 | `node_chat` | 临时对话，调用方传入上下文，不创建持久 Bot 消息。 |

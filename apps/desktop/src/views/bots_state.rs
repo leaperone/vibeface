@@ -1,12 +1,16 @@
 //! Pure state management, validation, draft isolation, write guards, and replica-lag merge
 //! helpers for persistent Bots and Tickets on Vibeface Desktop.
-use crate::ui::{ChatTarget, DesktopState, FrozenWrite, FrozenWritePayload, WriteKey, WriteStatus};
+use crate::ui::{
+    BotDirectEndpoint, ChatTarget, DesktopState, FrozenWrite, FrozenWritePayload,
+    PendingDirectTurn, WriteKey, WriteStatus,
+};
 use std::collections::{BTreeMap, HashSet};
 use vibeface_client::{
-    BotCreateRequest, BotDecideRequest, BotDecision, BotMessage, BotProfile, BotProposal, BotRole,
-    BotSendRequest, BotThread, BotUpdateRequest, NodeInfo, ProposalState, TicketCreateRequest,
-    TicketDraft, TicketOutcome, TicketState, TicketSummary,
+    BotCreateRequest, BotDecideRequest, BotDecision, BotImportTurnRequest, BotMessage, BotProfile,
+    BotProposal, BotRole, BotSendRequest, BotThread, BotUpdateRequest, ChatMessage, NodeInfo,
+    ProposalState, TicketCreateRequest, TicketDraft, TicketOutcome, TicketState, TicketSummary,
 };
+use vibeface_protocol::bots::MAX_BOT_MESSAGE_BYTES;
 
 pub const ALLOWED_AGENTS: [&str; 3] = ["codex", "claude", "antigravity"];
 pub const DEFAULT_AGENT: &str = "codex";
@@ -368,6 +372,7 @@ pub fn ticket_badge_label(state: TicketState, outcome: Option<TicketOutcome>) ->
 /// Isolated composer draft per `(network_scope, ChatTarget)`.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ComposerDraft {
+    pub direct_destination: Option<BotDirectEndpoint>,
     pub text: String,
     pub pending_call_ref: Option<String>,
     pub submitted_text: Option<String>,
@@ -386,12 +391,8 @@ pub struct DraftStore {
 
 impl DraftStore {
     pub fn key(network_scope: &str, target: &ChatTarget) -> DraftKey {
-        let scope = match target {
-            ChatTarget::LocalAssistant => "local-device".to_owned(),
-            ChatTarget::Bot(_) => network_scope.to_owned(),
-        };
         DraftKey {
-            network_scope: scope,
+            network_scope: network_scope.to_owned(),
             target: target.clone(),
         }
     }
@@ -405,6 +406,22 @@ impl DraftStore {
 
     pub fn draft(&self, network_scope: &str, target: &ChatTarget) -> Option<&ComposerDraft> {
         self.entries.get(&Self::key(network_scope, target))
+    }
+
+    pub fn set_destination(&mut self, scope: &str, bot: &str, endpoint: Option<BotDirectEndpoint>) {
+        let key = Self::key(scope, &ChatTarget::Bot(bot.to_string()));
+        self.entries.entry(key).or_default().direct_destination = endpoint;
+    }
+
+    pub fn destination_changed(&self, state: &DesktopState, bot: &str) -> bool {
+        self.draft(
+            &state.network_scope_key(),
+            &ChatTarget::Bot(bot.to_string()),
+        )
+        .is_some_and(|draft| {
+            !draft.text.trim().is_empty()
+                && draft.direct_destination.as_ref() != state.direct_destination(bot)
+        })
     }
 
     pub fn set_text(&mut self, network_scope: &str, target: &ChatTarget, text: String) {
@@ -483,10 +500,148 @@ impl DraftStore {
     }
 
     pub fn clear_network(&mut self, network_scope: &str) {
-        self.entries.retain(|k, _| {
-            matches!(k.target, ChatTarget::LocalAssistant) || k.network_scope != network_scope
+        self.entries.retain(|k, _| k.network_scope != network_scope);
+    }
+}
+
+const DIRECT_CONTEXT_MAX_MESSAGES: usize = 24;
+const DIRECT_CONTEXT_MAX_BYTES: usize = 64 * 1024;
+
+pub fn validate_https_endpoint(base_url: &str, model: &str) -> Result<BotDirectEndpoint, String> {
+    let trimmed_url = base_url.trim().trim_end_matches('/');
+    if trimmed_url.is_empty() {
+        return Err("HTTPS Base URL 不能为空。".into());
+    }
+    let parsed = reqwest::Url::parse(trimmed_url).map_err(|_| "Base URL 格式无效。".to_owned())?;
+    if parsed.scheme() != "https" {
+        return Err("本机直连仅支持 HTTPS 接口（必须以 https:// 开头）。".into());
+    }
+    if parsed.host_str().is_none() {
+        return Err("Base URL 缺少有效主机名。".into());
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err("Base URL 不允许包含内嵌凭据。".into());
+    }
+    if parsed.query().is_some() || parsed.fragment().is_some() {
+        return Err("Base URL 不允许包含查询参数或片段。".into());
+    }
+    let trimmed_model = model.trim();
+    if trimmed_model.is_empty() {
+        return Err("模型名称不能为空。".into());
+    }
+    Ok(BotDirectEndpoint {
+        api_base_url: trimmed_url.to_owned(),
+        api_model: trimmed_model.to_owned(),
+    })
+}
+
+pub fn validate_direct_text(text: &str, label: &str) -> Result<String, String> {
+    if text.trim().is_empty() {
+        return Err(format!("{label}不能为空。"));
+    }
+    if text.len() > MAX_BOT_MESSAGE_BYTES {
+        return Err(format!(
+            "{label}超过 {} 字节同步上限，请精简或分段发送。",
+            MAX_BOT_MESSAGE_BYTES
+        ));
+    }
+    Ok(text.to_owned())
+}
+
+pub fn direct_turn_already_in_thread(messages: &[BotMessage], call_ref: &str) -> bool {
+    messages.iter().enumerate().any(|(idx, msg)| {
+        msg.role == BotRole::User
+            && msg.call_ref.as_deref() == Some(call_ref)
+            && messages
+                .get(idx + 1)
+                .is_some_and(|next| next.role == BotRole::Assistant)
+    })
+}
+
+pub fn visible_pending_direct_turns<'a>(
+    messages: &[BotMessage],
+    pending_turns: &'a [PendingDirectTurn],
+) -> Vec<&'a PendingDirectTurn> {
+    pending_turns
+        .iter()
+        .filter(|turn| !direct_turn_already_in_thread(messages, &turn.call_ref))
+        .collect()
+}
+
+pub fn build_import_turn_request(bot_id: &str, turn: &PendingDirectTurn) -> BotImportTurnRequest {
+    BotImportTurnRequest {
+        bot_id: bot_id.to_owned(),
+        call_ref: turn.call_ref.clone(),
+        content: turn.content.clone(),
+        reply: turn.reply.clone(),
+    }
+}
+
+pub fn build_direct_context(
+    bot: &BotProfile,
+    messages: &[BotMessage],
+    pending_turns: &[PendingDirectTurn],
+    user_content: &str,
+) -> Vec<ChatMessage> {
+    let mut combined: Vec<(BotRole, &str, &str)> = messages
+        .iter()
+        .map(|m| (m.role, m.message_id.as_str(), m.content.as_str()))
+        .collect();
+    for turn in visible_pending_direct_turns(messages, pending_turns) {
+        combined.push((BotRole::User, turn.call_ref.as_str(), turn.content.as_str()));
+        combined.push((BotRole::Assistant, "direct-reply", turn.reply.as_str()));
+    }
+
+    let mut history: Vec<ChatMessage> = Vec::new();
+    let mut budget = DIRECT_CONTEXT_MAX_BYTES;
+    let start = combined.len().saturating_sub(DIRECT_CONTEXT_MAX_MESSAGES);
+    for idx in (start..combined.len()).rev() {
+        let (role, message_id, content) = combined[idx];
+        if role == BotRole::Error || message_id.starts_with("report-") {
+            continue;
+        }
+        if role == BotRole::User
+            && combined
+                .get(idx + 1)
+                .is_some_and(|(next_role, _, _)| *next_role == BotRole::Error)
+        {
+            continue;
+        }
+        if content.len() > budget {
+            break;
+        }
+        budget -= content.len();
+        let role_str = match role {
+            BotRole::User => "user",
+            BotRole::Assistant => "assistant",
+            BotRole::Error => continue,
+        };
+        history.push(ChatMessage {
+            role: role_str.to_owned(),
+            content: content.to_owned(),
         });
     }
+    history.reverse();
+
+    let profile = serde_json::json!({
+        "name": bot.name,
+        "instructions": bot.instructions,
+        "memory": bot.memory,
+        "project": bot.project,
+    });
+    let mut out = Vec::with_capacity(history.len() + 2);
+    out.push(ChatMessage {
+        role: "system".into(),
+        content: format!(
+            "你是用户的长期对话助手。用用户的语言回答。当前仅可聊天，不能执行工具、访问文件或派发工单。\n{profile}"
+        ),
+    });
+    out.extend(history);
+    out.push(ChatMessage {
+        role: "user".into(),
+        content: user_content.to_owned(),
+    });
+    out
 }
 
 /// Starts a new write by freezing its full payload, accepting Node, and network generation.
@@ -1500,7 +1655,7 @@ pub fn should_poll_active(state: &DesktopState) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ui::LocalAssistantConfig;
+    use crate::ui::{BotDirectState, DirectFallbackMode};
     use vibeface_client::BotRole;
 
     fn sample_node(id: &str, name: &str, local: bool, online: bool) -> NodeInfo {
@@ -1625,36 +1780,36 @@ mod tests {
         let mut store = DraftStore::default();
         let bot_a = ChatTarget::Bot("bot-a".into());
         let bot_b = ChatTarget::Bot("bot-b".into());
-        let local = ChatTarget::LocalAssistant;
 
-        store.set_text("net-1", &bot_a, "hello bot a".into());
-        store.set_text("net-1", &bot_b, "hello bot b".into());
-        store.set_text("net-1", &local, "private local prompt".into());
-        store.set_text("net-2", &bot_a, "net-2 prompt".into());
+        store.set_text("net-1::dev-1", &bot_a, "hello bot a".into());
+        store.set_text("net-1::dev-1", &bot_b, "hello bot b".into());
+        store.set_text("net-2::dev-1", &bot_a, "net-2 prompt".into());
 
-        assert_eq!(store.text("net-1", &bot_a), "hello bot a");
-        assert_eq!(store.text("net-1", &bot_b), "hello bot b");
-        assert_eq!(store.text("net-2", &bot_a), "net-2 prompt");
-        assert_eq!(store.text("net-2", &local), "private local prompt");
+        assert_eq!(store.text("net-1::dev-1", &bot_a), "hello bot a");
+        assert_eq!(store.text("net-1::dev-1", &bot_b), "hello bot b");
+        assert_eq!(store.text("net-2::dev-1", &bot_a), "net-2 prompt");
 
-        let ref_1 = store.begin_submit("net-1", &bot_a, "hello bot a".into(), || "uuid-1".into());
+        let ref_1 = store.begin_submit("net-1::dev-1", &bot_a, "hello bot a".into(), || {
+            "uuid-1".into()
+        });
         assert_eq!(ref_1, "uuid-1");
-        store.mark_uncertain("net-1", &bot_a, ref_1.clone());
+        store.mark_uncertain("net-1::dev-1", &bot_a, ref_1.clone());
         // Manual retry reuses the exact same call_ref and keeps user text.
-        let ref_2 = store.begin_submit("net-1", &bot_a, "hello bot a".into(), || "uuid-2".into());
+        let ref_2 = store.begin_submit("net-1::dev-1", &bot_a, "hello bot a".into(), || {
+            "uuid-2".into()
+        });
         assert_eq!(ref_2, "uuid-1");
-        assert_eq!(store.text("net-1", &bot_a), "hello bot a");
+        assert_eq!(store.text("net-1::dev-1", &bot_a), "hello bot a");
 
         // User edits text while send is in flight: confirm_accepted must not clobber newer text.
-        store.set_text("net-1", &bot_a, "follow up draft".into());
-        assert!(!store.confirm_accepted("net-1", &bot_a, Some("uuid-1")));
-        assert_eq!(store.text("net-1", &bot_a), "follow up draft");
+        store.set_text("net-1::dev-1", &bot_a, "follow up draft".into());
+        assert!(!store.confirm_accepted("net-1::dev-1", &bot_a, Some("uuid-1")));
+        assert_eq!(store.text("net-1::dev-1", &bot_a), "follow up draft");
 
-        // Switching networks clears only network-scoped drafts, preserving local assistant.
-        store.clear_network("net-1");
-        assert_eq!(store.text("net-1", &bot_a), "");
-        assert_eq!(store.text("net-2", &bot_a), "net-2 prompt");
-        assert_eq!(store.text("net-1", &local), "private local prompt");
+        // Switching networks clears only the previous scope's drafts.
+        store.clear_network("net-1::dev-1");
+        assert_eq!(store.text("net-1::dev-1", &bot_a), "");
+        assert_eq!(store.text("net-2::dev-1", &bot_a), "net-2 prompt");
     }
 
     #[test]
@@ -2563,22 +2718,188 @@ mod tests {
     }
 
     #[test]
-    fn network_switch_clears_shared_data_and_local_key_never_serializes() {
+    fn network_and_device_switch_clears_scoped_bots_and_direct_fallback() {
         let mut state = DesktopState {
             network_id: Some("net-a".into()),
+            client_device_id: Some("dev-1".into()),
             ..Default::default()
         };
         state.bots.push(sample_bot("b1", "Bot 1", "r1", 10));
-        state.assistant_config.api_key = "sk-memory-only-secret".into();
+        state.bot_direct.insert(
+            "b1".into(),
+            BotDirectState {
+                endpoint: Some(BotDirectEndpoint::default()),
+                mode: DirectFallbackMode::PreferDirect,
+                key_loaded: true,
+                ..Default::default()
+            },
+        );
+        assert_eq!(state.network_scope_key(), "net-a::dev-1");
+        assert!(state.bot_direct["b1"].should_use_direct(true));
 
-        let json = serde_json::to_string(&state.assistant_config).unwrap();
-        assert!(!json.contains("sk-memory-only-secret"));
-        let deserialized: LocalAssistantConfig = serde_json::from_str(&json).unwrap();
-        assert!(deserialized.api_key.is_empty());
-
-        state.clear_network_scoped(Some("net-b".into()), Some("node-b".into()));
+        state.clear_network_scoped(
+            Some("net-b".into()),
+            Some("dev-2".into()),
+            Some("node-b".into()),
+        );
         assert_eq!(state.network_id.as_deref(), Some("net-b"));
+        assert_eq!(state.client_device_id.as_deref(), Some("dev-2"));
+        assert_eq!(state.network_scope_key(), "net-b::dev-2");
         assert!(state.bots.is_empty());
-        assert_eq!(state.assistant_config.api_key, "sk-memory-only-secret");
+        assert!(state.bot_direct.is_empty());
+    }
+
+    #[test]
+    fn https_endpoint_validation_enforces_https_and_clean_url() {
+        let ok = validate_https_endpoint("https://api.openai.com/v1/", "gpt-4.1-mini").unwrap();
+        assert_eq!(ok.api_base_url, "https://api.openai.com/v1");
+        assert_eq!(ok.api_model, "gpt-4.1-mini");
+
+        assert!(validate_https_endpoint("http://api.openai.com/v1", "gpt-4.1-mini").is_err());
+        assert!(
+            validate_https_endpoint("https://user:pass@api.openai.com/v1", "gpt-4.1-mini").is_err()
+        );
+        assert!(validate_https_endpoint("https://api.openai.com/v1?x=1", "gpt-4.1-mini").is_err());
+        assert!(validate_https_endpoint("https://api.openai.com/v1#frag", "gpt-4.1-mini").is_err());
+        assert!(validate_https_endpoint("https://api.openai.com/v1", "  ").is_err());
+    }
+
+    #[test]
+    fn direct_context_skips_errors_and_reports_and_dedups_imported_pending_turns() {
+        let bot = sample_bot("b1", "Ops Bot", "r1", 10);
+        let messages = vec![
+            BotMessage {
+                call_ref: Some("ref-err".into()),
+                message_id: "m1".into(),
+                role: BotRole::User,
+                content: "failed prompt".into(),
+                created_at_ms: 1,
+                proposals: vec![],
+            },
+            BotMessage {
+                call_ref: None,
+                message_id: "m2".into(),
+                role: BotRole::Error,
+                content: "node error".into(),
+                created_at_ms: 2,
+                proposals: vec![],
+            },
+            BotMessage {
+                call_ref: None,
+                message_id: "report-1".into(),
+                role: BotRole::Assistant,
+                content: "ticket report".into(),
+                created_at_ms: 3,
+                proposals: vec![],
+            },
+            BotMessage {
+                call_ref: Some("local-imported".into()),
+                message_id: "m3".into(),
+                role: BotRole::User,
+                content: "already imported".into(),
+                created_at_ms: 4,
+                proposals: vec![],
+            },
+            BotMessage {
+                call_ref: None,
+                message_id: "m4".into(),
+                role: BotRole::Assistant,
+                content: "imported answer".into(),
+                created_at_ms: 5,
+                proposals: vec![],
+            },
+        ];
+        let pending = vec![
+            PendingDirectTurn {
+                call_ref: "local-imported".into(),
+                content: "already imported".into(),
+                reply: "imported answer".into(),
+                created_at_ms: 4,
+                issuer_node_id: Some("node-1".into()),
+            },
+            PendingDirectTurn {
+                call_ref: "local-queued".into(),
+                content: "offline q".into(),
+                reply: "offline a".into(),
+                created_at_ms: 6,
+                issuer_node_id: None,
+            },
+        ];
+
+        assert!(direct_turn_already_in_thread(&messages, "local-imported"));
+        assert!(!direct_turn_already_in_thread(&messages, "local-queued"));
+        let visible = visible_pending_direct_turns(&messages, &pending);
+        assert_eq!(visible.len(), 1);
+        assert_eq!(visible[0].call_ref, "local-queued");
+
+        let ctx = build_direct_context(&bot, &messages, &pending, "next question");
+        assert_eq!(ctx[0].role, "system");
+        assert!(ctx[0].content.contains("Ops Bot"));
+        assert!(ctx[0].content.contains("不能执行工具"));
+        let contents: Vec<&str> = ctx.iter().skip(1).map(|m| m.content.as_str()).collect();
+        assert_eq!(
+            contents,
+            vec![
+                "already imported",
+                "imported answer",
+                "offline q",
+                "offline a",
+                "next question",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_changed_endpoint_requires_confirmation_for_an_existing_bot_draft() {
+        let mut state = DesktopState::default();
+        let mut drafts = DraftStore::default();
+        let target = ChatTarget::Bot("b".into());
+        let scope = state.network_scope_key();
+        drafts.set_text(&scope, &target, "hello".into());
+        assert!(!drafts.destination_changed(&state, "b"));
+        state.bot_direct.insert(
+            "b".into(),
+            BotDirectState {
+                key_loaded: true,
+                endpoint: Some(BotDirectEndpoint::default()),
+                ..Default::default()
+            },
+        );
+        assert!(drafts.destination_changed(&state, "b"));
+        let queued = state.direct_destination("b").cloned().unwrap();
+        drafts.set_destination(&scope, "b", Some(queued.clone()));
+        assert!(!drafts.destination_changed(&state, "b"));
+        state
+            .bot_direct
+            .get_mut("b")
+            .unwrap()
+            .endpoint
+            .as_mut()
+            .unwrap()
+            .api_model = "other".into();
+        assert_ne!(state.direct_destination("b"), Some(&queued));
+        assert!(drafts.destination_changed(&state, "b"));
+        state.bot_direct.get_mut("b").unwrap().endpoint = Some(queued);
+        state.connected = true;
+        assert!(drafts.destination_changed(&state, "b"));
+        assert_eq!(drafts.text(&scope, &target), "hello");
+    }
+
+    #[test]
+    fn direct_fallback_state_only_routes_direct_when_authorized_and_applicable() {
+        let mut state = BotDirectState::default();
+        assert!(!state.should_use_direct(false));
+        assert!(!state.should_use_direct(true));
+
+        state.endpoint = Some(BotDirectEndpoint::default());
+        assert!(!state.should_use_direct(false));
+
+        state.key_loaded = true;
+        assert!(state.should_use_direct(false));
+        assert!(!state.should_use_direct(true));
+
+        state.mode = DirectFallbackMode::PreferDirect;
+        assert!(state.should_use_direct(true));
+        assert!(state.should_use_direct(false));
     }
 }

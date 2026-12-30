@@ -1,3 +1,4 @@
+import { BotsProvider } from '@vibeface/client/bots-context.tsx'
 import type { DisplayScope, Tabs } from '@vibeface/client/identity/context.tsx'
 import { decodeLastSeen, displayLastSeen, projectLastSeen } from './last-seen'
 import { createContext, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
@@ -80,7 +81,17 @@ export function useSettingsAttention(): { recovery: boolean; count: number } {
 export function LiveWorkspace({ children }: { children: ReactNode }) {
   // A factory reset remounts everything below, back to the welcome page.
   const [run, setRun] = useState(0)
-  return <DeviceProvider key={run} platform={mobilePlatform} restart={() => setRun((count) => count + 1)}><Device>{children}</Device></DeviceProvider>
+  return (
+    <DeviceProvider key={run} platform={mobilePlatform} restart={() => setRun((count) => count + 1)}>
+      <BotSession>{children}</BotSession>
+    </DeviceProvider>
+  )
+}
+
+// Keep pending receipts through a transport loss, but never across device identities.
+function BotSession({ children }: { children: ReactNode }) {
+  const { identity } = useDevice()
+  return <BotsProvider key={identity?.deviceId}><Device>{children}</Device></BotsProvider>
 }
 
 function useConnection(): { session: Session; connection: Connection } {

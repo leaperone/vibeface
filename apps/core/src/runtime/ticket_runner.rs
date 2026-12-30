@@ -280,7 +280,18 @@ fn spawn_tree(
     label: &str,
 ) -> Result<(KillTreeOnDrop, tokio::process::Child)> {
     let key = format!("vf-ticket-{label}-{}", uuid::Uuid::new_v4());
-    let (tree, child) = Tree::spawn(cmd, &key, true)?;
+    let (tree, child) = Tree::spawn(cmd, &key, true).map_err(|error| {
+        if error
+            .downcast_ref::<std::io::Error>()
+            .is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+        {
+            return anyhow::Error::new(vibeface_bridge::failure::ExecFailure::new(
+                FailureKind::MissingBinary,
+                "provider executable was not found",
+            ));
+        }
+        error
+    })?;
     Ok((KillTreeOnDrop(tree), child))
 }
 

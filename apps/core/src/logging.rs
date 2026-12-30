@@ -715,6 +715,7 @@ pub fn blank_credentials_in(value: &mut Value) -> bool {
                         | "instructions"
                         | "text"
                         | "content"
+                        | "reply"
                         | "title"
                         | "prompt"
                         | "reason"

@@ -1,23 +1,26 @@
 //! Background worker connecting Vibeface Desktop to the personal network via
-//! `vibeface_client::Client` for persistent Bots, Tickets, and Devices, while keeping the
-//! local-only private assistant isolated in memory/local profile storage.
+//! `vibeface_client::Client` for persistent Bots, Tickets, and Devices, with per-Bot opt-in
+//! local HTTPS direct fallback (memory-only keys, scoped continuity, and once-only `bot_import_turn`
+//! / `bot_import_status` replication on reconnect).
 use crate::{
     host::DesktopHost,
     ui::{
-        AssistantProviderMode, DesktopState, FrozenWrite, FrozenWritePayload, LocalAssistantConfig,
-        WriteKey, WriteStatus,
+        BotDirectEndpoint, DesktopState, DirectFallbackMode, FrozenWrite, FrozenWritePayload,
+        PendingDirectTurn, WriteKey, WriteStatus,
     },
     views::bots_state::{
         BotDecideReconcile, BotUpdateReconcile, OlderRefreshTargets, ThreadMergeMode,
-        begin_manual_retry, begin_new_write, begin_reconcile, discard_write_if_allowed,
-        finish_reconcile_failed, finish_reconcile_not_found, finish_write_err, finish_write_ok,
-        mark_in_flight_uncertain, merge_bot_list, merge_bot_profile, merge_bot_thread_with_mode,
-        next_older_refresh_cursor, reconcile_bot_create_match, reconcile_bot_decide_match,
-        reconcile_bot_send_match, reconcile_bot_update_match, reconcile_proposal_writes,
-        reconcile_ticket_match, should_poll_active, turn_ids_in_thread,
+        begin_manual_retry, begin_new_write, begin_reconcile, build_direct_context,
+        build_import_turn_request, discard_write_if_allowed, finish_reconcile_failed,
+        finish_reconcile_not_found, finish_write_err, finish_write_ok, mark_in_flight_uncertain,
+        merge_bot_list, merge_bot_profile, merge_bot_thread_with_mode, next_older_refresh_cursor,
+        reconcile_bot_create_match, reconcile_bot_decide_match, reconcile_bot_send_match,
+        reconcile_bot_update_match, reconcile_proposal_writes, reconcile_ticket_match, short_id,
+        should_poll_active, turn_ids_in_thread, validate_direct_text, validate_https_endpoint,
     },
 };
 use anyhow::{Context, Result, ensure};
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet, HashSet},
@@ -32,15 +35,15 @@ use tokio::{
 };
 use vibeface_bridge::platform::privatefs;
 use vibeface_client::{
-    BotProfile, ChatMessage, Client, ClientKey, NodeChatRequest, Refused, TicketState,
-    replay::Vector,
+    BotProfile, BotThread, ChatMessage, Client, ClientKey, Refused, TicketState, replay::Vector,
 };
+use zeroize::Zeroizing;
 
 const POLL_INTERVAL: Duration = Duration::from_secs(2);
 const MAX_CONSECUTIVE_POLLS: u32 = 60;
 const DEFAULT_THREAD_LIMIT: usize = 50;
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub enum Command {
     Refresh,
     RefreshBots,
@@ -63,12 +66,30 @@ pub enum Command {
         ticket_id: String,
         tail: bool,
     },
-    SendLocalChat {
-        request_id: u64,
-        text: String,
+    AuthorizeBotDirect {
+        network_generation: u64,
+        bot_id: String,
+        base_url: String,
+        model: String,
+        api_key: Zeroizing<String>,
+        mode: DirectFallbackMode,
     },
-    ClearLocalChat,
-    SaveAssistantConfig(LocalAssistantConfig),
+    ClearBotDirectKey {
+        bot_id: String,
+    },
+    SetBotDirectMode {
+        bot_id: String,
+        mode: DirectFallbackMode,
+    },
+    SendBotDirectChat {
+        network_generation: u64,
+        bot_id: String,
+        endpoint: BotDirectEndpoint,
+        content: String,
+    },
+    SyncBotDirectTurns {
+        bot_id: String,
+    },
     LoadNodeSettings(Option<String>),
     ConfigureNodeRoots {
         target_node: Option<String>,
@@ -116,6 +137,11 @@ impl WriteQueue {
             return Err("后台连接已关闭，操作未发出。".into());
         }
         Ok(())
+    }
+
+    pub(crate) fn reserve_direct(&mut self, generation: u64, bot_id: &str) -> bool {
+        self.0
+            .insert((generation, WriteKey::BotSend(bot_id.to_owned())))
     }
 
     pub(crate) fn processed(&mut self, generation: u64, key: WriteKey) {
@@ -166,10 +192,41 @@ pub enum Event {
         new_ticket_id: String,
         call_ref: String,
     },
-    LocalChatAccepted {
-        request_id: u64,
+    BotDirectTurnCompleted {
+        bot_id: String,
     },
     WriteDiscarded(WriteKey),
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+struct DirectFallbackStore {
+    #[serde(default)]
+    scopes: BTreeMap<String, ScopedDirectStore>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+struct ScopedDirectStore {
+    #[serde(default)]
+    bots: Vec<BotProfile>,
+    #[serde(default)]
+    per_bot: BTreeMap<String, PersistedBotDirect>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+struct PersistedBotDirect {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    endpoint: Option<BotDirectEndpoint>,
+    #[serde(default)]
+    mode: DirectFallbackMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    recent_thread: Option<BotThread>,
+    #[serde(default)]
+    pending_turns: Vec<PendingDirectTurn>,
+}
+
+fn scope_storage_key(network_id: &str, device_id: &str) -> String {
+    serde_json::to_string(&(network_id, device_id))
+        .unwrap_or_else(|_| format!("{network_id}::{device_id}"))
 }
 
 pub struct Backend {
@@ -179,6 +236,9 @@ pub struct Backend {
     identity: Option<ClientKey>,
     pushes: Option<broadcast::Receiver<Value>>,
     state: DesktopState,
+    direct_keys: BTreeMap<(String, String, String), Zeroizing<String>>,
+    direct_store: DirectFallbackStore,
+    direct_store_unreadable: bool,
     recent_bot_writes: BTreeMap<String, BotProfile>,
     bot_list_seq: u64,
     bot_thread_seq: BTreeMap<String, u64>,
@@ -217,6 +277,9 @@ impl Backend {
                 identity: None,
                 pushes: None,
                 state: initial,
+                direct_keys: BTreeMap::new(),
+                direct_store: DirectFallbackStore::default(),
+                direct_store_unreadable: false,
                 recent_bot_writes: BTreeMap::new(),
                 bot_list_seq: 0,
                 bot_thread_seq: BTreeMap::new(),
@@ -225,12 +288,14 @@ impl Backend {
                 events: event_tx,
                 snapshots: snap_tx,
             };
-            backend.load_local_assistant();
+            backend.load_direct_store();
             backend.publish();
 
             let mut poll_timer = tokio::time::interval(POLL_INTERVAL);
             poll_timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
+            let mut reconnect_after = 0u32;
+            let mut reconnect_delay = 1u32;
             loop {
                 let has_pushes = backend.pushes.is_some();
                 tokio::select! {
@@ -243,6 +308,8 @@ impl Backend {
                         backend.poll_ticks = 0;
                         let submitted = match &cmd {
                             Command::SubmitWrite { payload, network_generation } => Some((*network_generation, payload.write_key())),
+                            Command::SendBotDirectChat { network_generation, bot_id, .. } =>
+                                Some((*network_generation, WriteKey::BotSend(bot_id.clone()))),
                             _ => None,
                         };
                         if let Err(err) = backend.handle(cmd).await {
@@ -264,6 +331,22 @@ impl Backend {
                         backend.publish();
                     }
                     _ = poll_timer.tick() => {
+                        if !backend.state.connected && backend.state.bot_direct.values().any(|d| !d.pending_turns.is_empty() && !d.unsaved) {
+                            if reconnect_after > 0 {
+                                reconnect_after -= 1;
+                            } else {
+                                if backend.ensure_client().await.is_err() {
+                                    reconnect_after = reconnect_delay;
+                                    reconnect_delay = (reconnect_delay * 2).min(30);
+                                } else {
+                                    backend.refresh_live_state(true).await;
+                                }
+                                backend.publish();
+                            }
+                        } else {
+                            reconnect_after = 0;
+                            reconnect_delay = 1;
+                        }
                         if should_poll_active(&backend.state) && backend.poll_ticks < MAX_CONSECUTIVE_POLLS {
                             backend.poll_ticks += 1;
                             backend.refresh_live_state(true).await;
@@ -283,37 +366,304 @@ impl Backend {
         let _ = self.events.send(Event::StateUpdated);
     }
 
-    fn assistant_file(&self) -> PathBuf {
-        self.profile_dir.join("assistant-chat.json")
+    fn direct_store_file(&self) -> PathBuf {
+        self.profile_dir.join("bot-direct-fallback.json")
     }
 
-    fn load_local_assistant(&mut self) {
-        let path = self.assistant_file();
-        if let Ok(bytes) = std::fs::read(&path)
-            && let Ok(val) = serde_json::from_slice::<Value>(&bytes)
-        {
-            if let Ok(mut cfg) =
-                serde_json::from_value::<LocalAssistantConfig>(val["config"].clone())
-            {
-                // Model API keys are never persisted or loaded from disk.
-                cfg.api_key.clear();
-                self.state.assistant_config = cfg;
-            }
-            if let Ok(msgs) = serde_json::from_value(val["messages"].clone()) {
-                self.state.chat_messages = msgs;
-            }
+    fn load_direct_store(&mut self) {
+        let path = self.direct_store_file();
+        match std::fs::read(path) {
+            Ok(bytes) => match serde_json::from_slice(&bytes) {
+                Ok(store) => self.direct_store = store,
+                Err(_) => self.direct_store_unreadable = true,
+            },
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => self.direct_store_unreadable = true,
         }
     }
 
-    fn save_local_assistant(&self) -> Result<()> {
-        let _ = privatefs::create_dir(&self.profile_dir);
-        let payload = json!({
-            "config": self.state.assistant_config,
-            "messages": self.state.chat_messages,
-        });
-        let bytes = serde_json::to_vec_pretty(&payload)?;
-        privatefs::write_atomic(&self.assistant_file(), &bytes)?;
+    fn save_direct_store(&self) -> Result<()> {
+        ensure!(
+            !self.direct_store_unreadable,
+            "本机对话读取失败，已停止写入。"
+        );
+        privatefs::create_dir(&self.profile_dir)?;
+        let bytes = serde_json::to_vec_pretty(&self.direct_store)?;
+        privatefs::write_atomic(&self.direct_store_file(), &bytes)?;
         Ok(())
+    }
+
+    fn current_scope(&self) -> Option<(String, String)> {
+        Some((
+            self.state.network_id.clone()?,
+            self.state.client_device_id.clone()?,
+        ))
+    }
+
+    fn hydrate_direct_scope(&mut self) {
+        let Some((net, dev)) = self.current_scope() else {
+            return;
+        };
+        let skey = scope_storage_key(&net, &dev);
+        let Some(scoped) = self.direct_store.scopes.get(&skey).cloned() else {
+            return;
+        };
+        if self.state.bots.is_empty() && !scoped.bots.is_empty() {
+            self.state.bots = scoped.bots;
+            if self.state.selected_bot_id.is_none() {
+                self.state.selected_bot_id = self.state.bots.first().map(|b| b.bot_id.clone());
+            }
+        }
+        for (bot_id, persisted) in scoped.per_bot {
+            if !self.state.bot_threads.contains_key(&bot_id)
+                && let Some(recent) = persisted.recent_thread
+                && recent.bot.bot_id == bot_id
+            {
+                self.state.bot_threads.insert(bot_id.clone(), recent);
+            }
+            let key_loaded =
+                self.direct_keys
+                    .contains_key(&(net.clone(), dev.clone(), bot_id.clone()));
+            let entry = self.state.bot_direct.entry(bot_id).or_default();
+            entry.endpoint = persisted.endpoint;
+            entry.mode = persisted.mode;
+            entry.key_loaded = key_loaded;
+            entry.pending_turns = persisted.pending_turns;
+        }
+    }
+
+    fn remember_bots_in_direct_store(&mut self) {
+        let Some((net, dev)) = self.current_scope() else {
+            return;
+        };
+        let skey = scope_storage_key(&net, &dev);
+        let scoped = self.direct_store.scopes.entry(skey).or_default();
+        let live_ids: HashSet<&str> = self.state.bots.iter().map(|b| b.bot_id.as_str()).collect();
+        let mut merged = self.state.bots.clone();
+        for cached in &scoped.bots {
+            if !live_ids.contains(cached.bot_id.as_str())
+                && scoped
+                    .per_bot
+                    .get(&cached.bot_id)
+                    .is_some_and(|p| !p.pending_turns.is_empty() || p.endpoint.is_some())
+            {
+                merged.push(cached.clone());
+            }
+        }
+        self.state.bots.clone_from(&merged);
+        if scoped.bots != merged {
+            scoped.bots = merged;
+            let _ = self.save_direct_store();
+        }
+    }
+
+    fn remember_thread_in_direct_store(&mut self, bot_id: &str, thread: &BotThread) {
+        let Some((net, dev)) = self.current_scope() else {
+            return;
+        };
+        let skey = scope_storage_key(&net, &dev);
+        let start = thread.messages.len().saturating_sub(24);
+        let recent = BotThread {
+            bot: thread.bot.clone(),
+            messages: thread.messages[start..]
+                .iter()
+                .map(|m| {
+                    let mut copy = m.clone();
+                    copy.proposals.clear();
+                    copy
+                })
+                .collect(),
+            next_before: None,
+            pending: None,
+        };
+        let scoped = self.direct_store.scopes.entry(skey).or_default();
+        let entry = scoped.per_bot.entry(bot_id.to_owned()).or_default();
+        if entry.recent_thread.as_ref() != Some(&recent) {
+            entry.recent_thread = Some(recent);
+            let _ = self.save_direct_store();
+        }
+    }
+
+    async fn sync_all_pending_direct_turns(&mut self, client: &Client) {
+        let bot_ids: Vec<String> = self
+            .state
+            .bot_direct
+            .iter()
+            .filter(|(_, d)| !d.pending_turns.is_empty() && !d.syncing)
+            .map(|(id, _)| id.clone())
+            .collect();
+        for bot_id in bot_ids {
+            self.sync_bot_direct_turns(client, &bot_id).await;
+        }
+    }
+
+    async fn sync_bot_direct_turns(&mut self, client: &Client, bot_id: &str) {
+        let Some((net, dev)) = self.current_scope() else {
+            return;
+        };
+        let Some(connected_node_id) = self.state.connected_node_id.clone() else {
+            return;
+        };
+        if !client.connection().is_open() {
+            return;
+        }
+        if self
+            .state
+            .bot_direct
+            .get(bot_id)
+            .is_none_or(|d| d.pending_turns.is_empty() || d.syncing || d.unsaved)
+        {
+            return;
+        }
+
+        let skey = scope_storage_key(&net, &dev);
+        if let Some(d) = self.state.bot_direct.get_mut(bot_id) {
+            d.syncing = true;
+            d.sync_error = None;
+        }
+        self.publish();
+
+        loop {
+            if !client.connection().is_open()
+                || self.current_scope().as_ref() != Some(&(net.clone(), dev.clone()))
+            {
+                break;
+            }
+            let Some(pair) = self
+                .direct_store
+                .scopes
+                .get(&skey)
+                .and_then(|s| s.per_bot.get(bot_id))
+                .and_then(|p| p.pending_turns.first())
+                .cloned()
+            else {
+                break;
+            };
+
+            let req = build_import_turn_request(bot_id, &pair);
+            let already_stored = if let Some(issuer) = pair.issuer_node_id.clone() {
+                match client.bot_import_status(&req).await {
+                    Ok(ack) if ack.stored => true,
+                    Ok(_) => {
+                        if issuer != connected_node_id {
+                            if let Some(d) = self.state.bot_direct.get_mut(bot_id) {
+                                d.sync_error = Some(format!(
+                                    "等待原受理节点 {} 确认同步，避免重复导入。",
+                                    short_id(&issuer)
+                                ));
+                            }
+                            break;
+                        }
+                        false
+                    }
+                    Err(err) => {
+                        if let Some(d) = self.state.bot_direct.get_mut(bot_id) {
+                            d.sync_error = Some(format!("核对本机对话同步状态失败：{err:#}"));
+                        }
+                        break;
+                    }
+                }
+            } else {
+                // Record the issuing Node durably BEFORE sending `bot_import_turn` so any
+                // interrupted write always reconciles via `bot_import_status` on reconnect.
+                if let Some(front) = self
+                    .direct_store
+                    .scopes
+                    .get_mut(&skey)
+                    .and_then(|s| s.per_bot.get_mut(bot_id))
+                    .and_then(|p| p.pending_turns.first_mut())
+                    && front.call_ref == pair.call_ref
+                {
+                    front.issuer_node_id = Some(connected_node_id.clone());
+                }
+                if let Err(err) = self.save_direct_store() {
+                    if let Some(front) = self
+                        .direct_store
+                        .scopes
+                        .get_mut(&skey)
+                        .and_then(|s| s.per_bot.get_mut(bot_id))
+                        .and_then(|p| p.pending_turns.first_mut())
+                    {
+                        front.issuer_node_id = None;
+                    }
+                    if let Some(d) = self.state.bot_direct.get_mut(bot_id) {
+                        d.sync_error = Some(format!("写入同步记录失败，已中止导入：{err:#}"));
+                    }
+                    break;
+                }
+                if let Some(d) = self.state.bot_direct.get_mut(bot_id)
+                    && let Some(front) = d.pending_turns.first_mut()
+                    && front.call_ref == pair.call_ref
+                {
+                    front.issuer_node_id = Some(connected_node_id.clone());
+                }
+                false
+            };
+
+            if !already_stored && let Err(err) = client.bot_import_turn(&req).await {
+                if let Some(d) = self.state.bot_direct.get_mut(bot_id) {
+                    d.sync_error = Some(format!("导入本机对话到节点失败：{err:#}"));
+                }
+                break;
+            }
+
+            let refreshed = self
+                .fetch_bot_thread_read_only(
+                    client,
+                    bot_id,
+                    None,
+                    Some(DEFAULT_THREAD_LIMIT),
+                    OlderRefreshTargets::for_background_poll(),
+                )
+                .await;
+            // The client verified the exact receipt. The newest page need not contain this turn.
+            if refreshed.is_err() {
+                if let Some(d) = self.state.bot_direct.get_mut(bot_id) {
+                    d.sync_error = Some("等待节点同步最新对话。".into());
+                }
+                break;
+            }
+
+            if let Some(persisted) = self
+                .direct_store
+                .scopes
+                .get_mut(&skey)
+                .and_then(|s| s.per_bot.get_mut(bot_id))
+                && persisted
+                    .pending_turns
+                    .first()
+                    .is_some_and(|p| p.call_ref == pair.call_ref)
+            {
+                let removed = persisted.pending_turns.remove(0);
+                let remaining = persisted.pending_turns.clone();
+                if let Err(err) = self.save_direct_store() {
+                    if let Some(p) = self
+                        .direct_store
+                        .scopes
+                        .get_mut(&skey)
+                        .and_then(|s| s.per_bot.get_mut(bot_id))
+                    {
+                        p.pending_turns.insert(0, removed);
+                    }
+                    if let Some(d) = self.state.bot_direct.get_mut(bot_id) {
+                        d.sync_error = Some(format!("更新本机待同步队列失败：{err:#}"));
+                    }
+                    break;
+                }
+                if let Some(d) = self.state.bot_direct.get_mut(bot_id) {
+                    d.pending_turns = remaining;
+                    d.sync_error = None;
+                }
+                self.publish();
+            } else {
+                break;
+            }
+        }
+
+        if let Some(d) = self.state.bot_direct.get_mut(bot_id) {
+            d.syncing = false;
+        }
+        self.publish();
     }
 
     fn handle_disconnect(&mut self) {
@@ -354,16 +704,32 @@ impl Backend {
             .context("桌面客户端身份尚未解锁；请先通过配对或 CLI 加入个人网络。")?;
         let endpoint = key.remembered_endpoint()?;
         let next_network_id = key.network_id().map(str::to_owned);
+        let next_device_id = Some(key.device_id().to_owned());
         let next_node_id = Some(endpoint.node_id().to_owned());
+        let was_connected = self.state.connected;
 
-        if self.state.network_id.is_some() && self.state.network_id != next_network_id {
-            self.state
-                .clear_network_scoped(next_network_id.clone(), next_node_id.clone());
+        let scope_changed = (self.state.network_id.is_some()
+            && self.state.network_id != next_network_id)
+            || (self.state.client_device_id.is_some()
+                && self.state.client_device_id != next_device_id);
+        if scope_changed {
+            self.direct_keys.clear();
+            self.state.clear_network_scoped(
+                next_network_id.clone(),
+                next_device_id.clone(),
+                next_node_id.clone(),
+            );
             self.recent_bot_writes.clear();
             self.bot_thread_seq.clear();
+            self.hydrate_direct_scope();
         } else {
+            let first_scope = self.state.network_id.is_none() && next_network_id.is_some();
             self.state.network_id = next_network_id;
+            self.state.client_device_id = next_device_id;
             self.state.connected_node_id = next_node_id;
+            if first_scope {
+                self.hydrate_direct_scope();
+            }
         }
 
         let client = Client::connect_endpoint(&endpoint, &key).await?;
@@ -376,6 +742,9 @@ impl Backend {
         );
         self.identity = Some(key);
         self.client = Some(client.clone());
+        if !was_connected {
+            self.sync_all_pending_direct_turns(&client).await;
+        }
         Ok(client)
     }
 
@@ -456,6 +825,7 @@ impl Backend {
         }
         let merged = merge_bot_list(fetched, &mut self.recent_bot_writes);
         self.state.bots = merged;
+        self.remember_bots_in_direct_store();
         self.state.bots_error = None;
         self.reconcile_passive_bots();
         if let Some(selected) = self.state.selected_bot_id.as_deref()
@@ -491,6 +861,7 @@ impl Backend {
         };
         let merged = merge_bot_thread_with_mode(self.state.bot_threads.get(bot_id), fetched, mode);
         merge_bot_profile(&mut self.state.bots, merged.bot.clone());
+        self.remember_thread_in_direct_store(bot_id, &merged);
         self.state.bot_threads.insert(bot_id.to_owned(), merged);
         self.state.bot_thread_error.remove(bot_id);
 
@@ -896,6 +1267,13 @@ impl Backend {
                     }
                     Err(err) => {
                         let is_refused = err.downcast_ref::<Refused>().is_some();
+                        let err = if is_refused
+                            && req.decision == vibeface_client::BotDecision::Dispatch
+                        {
+                            anyhow::anyhow!("工单创建失败。")
+                        } else {
+                            err
+                        };
                         finish_write_err(
                             &mut self.state.writes,
                             key,
@@ -931,6 +1309,11 @@ impl Backend {
                     }
                     Err(err) => {
                         let is_refused = err.downcast_ref::<Refused>().is_some();
+                        let err = if is_refused {
+                            anyhow::anyhow!("工单创建失败。")
+                        } else {
+                            err
+                        };
                         finish_write_err(
                             &mut self.state.writes,
                             key,
@@ -1491,6 +1874,22 @@ impl Backend {
                     self.state.network_generation == network_generation,
                     "个人网络已切换，已取消旧网络的写入请求。"
                 );
+                if let FrozenWritePayload::BotSend(req) = &payload
+                    && self
+                        .state
+                        .bot_direct
+                        .get(&req.bot_id)
+                        .is_some_and(|d| !d.pending_turns.is_empty())
+                {
+                    self.sync_bot_direct_turns(&client, &req.bot_id).await;
+                    ensure!(
+                        self.state
+                            .bot_direct
+                            .get(&req.bot_id)
+                            .is_none_or(|d| d.pending_turns.is_empty()),
+                        "当前仍有未导入节点的本机直连对话，请先完成同步后再通过节点发送。"
+                    );
+                }
                 let accepting_node_id = self
                     .state
                     .connected_node_id
@@ -1556,78 +1955,266 @@ impl Backend {
                 let logs = result?;
                 self.state.ticket_logs = Some(logs);
             }
-            Command::SendLocalChat { request_id, text } => {
-                let trimmed = text.trim();
-                if trimmed.is_empty() || self.state.chat_busy {
+            Command::AuthorizeBotDirect {
+                network_generation,
+                bot_id,
+                base_url,
+                model,
+                api_key,
+                mode,
+            } => {
+                ensure!(
+                    self.state.network_generation == network_generation,
+                    "网络已变化，请重新选择 Bot。"
+                );
+                let Some((net, dev)) = self.current_scope() else {
+                    anyhow::bail!("尚未加入个人网络，无法为 Bot 授权本机直连。");
+                };
+                ensure!(
+                    self.state.bots.iter().any(|b| b.bot_id == bot_id)
+                        || self.state.bot_threads.contains_key(&bot_id),
+                    "未找到目标 Bot，无法授权本机直连。"
+                );
+                let endpoint =
+                    validate_https_endpoint(&base_url, &model).map_err(anyhow::Error::msg)?;
+                let trimmed_key = api_key.trim();
+                ensure!(
+                    !trimmed_key.is_empty(),
+                    "请填写 API Key（仅存当前内存，不落盘）。"
+                );
+                let skey = scope_storage_key(&net, &dev);
+                let persisted = self
+                    .direct_store
+                    .scopes
+                    .entry(skey)
+                    .or_default()
+                    .per_bot
+                    .entry(bot_id.clone())
+                    .or_default();
+                let previous = persisted.clone();
+                persisted.endpoint = Some(endpoint.clone());
+                persisted.mode = mode;
+                if let Err(error) = self.save_direct_store() {
+                    if let Some(item) = self
+                        .direct_store
+                        .scopes
+                        .get_mut(&scope_storage_key(&net, &dev))
+                        .and_then(|scope| scope.per_bot.get_mut(&bot_id))
+                    {
+                        *item = previous;
+                    }
+                    return Err(error);
+                }
+                self.direct_keys.insert(
+                    (net.clone(), dev.clone(), bot_id.clone()),
+                    Zeroizing::new(trimmed_key.to_owned()),
+                );
+                let entry = self.state.bot_direct.entry(bot_id).or_default();
+                entry.endpoint = Some(endpoint);
+                entry.mode = mode;
+                entry.key_loaded = true;
+                entry.error = None;
+                let _ = self.events.send(Event::Notice {
+                    text:
+                        "已为当前 Bot 授权本机 HTTPS 直连（API Key 仅存当前内存，不落盘不同步）。"
+                            .into(),
+                    error: false,
+                });
+            }
+            Command::ClearBotDirectKey { bot_id } => {
+                if let Some((net, dev)) = self.current_scope() {
+                    self.direct_keys
+                        .remove(&(net.clone(), dev.clone(), bot_id.clone()));
+                    let skey = scope_storage_key(&net, &dev);
+                    if let Some(persisted) = self
+                        .direct_store
+                        .scopes
+                        .get_mut(&skey)
+                        .and_then(|s| s.per_bot.get_mut(&bot_id))
+                    {
+                        persisted.mode = DirectFallbackMode::WhenDisconnected;
+                        let _ = self.save_direct_store();
+                    }
+                }
+                if let Some(entry) = self.state.bot_direct.get_mut(&bot_id) {
+                    entry.key_loaded = false;
+                    entry.mode = DirectFallbackMode::WhenDisconnected;
+                    entry.error = None;
+                }
+                let _ = self.events.send(Event::Notice {
+                    text: "已清除当前 Bot 的内存 API Key 并停用本机直连。".into(),
+                    error: false,
+                });
+            }
+            Command::SetBotDirectMode { bot_id, mode } => {
+                if let Some((net, dev)) = self.current_scope() {
+                    let skey = scope_storage_key(&net, &dev);
+                    let persisted = self
+                        .direct_store
+                        .scopes
+                        .entry(skey)
+                        .or_default()
+                        .per_bot
+                        .entry(bot_id.clone())
+                        .or_default();
+                    persisted.mode = mode;
+                    self.save_direct_store()?;
+                }
+                let entry = self.state.bot_direct.entry(bot_id).or_default();
+                entry.mode = mode;
+            }
+            Command::SendBotDirectChat {
+                network_generation,
+                bot_id,
+                endpoint,
+                content,
+            } => {
+                ensure!(
+                    self.state.network_generation == network_generation,
+                    "网络已变化，请重新选择 Bot。"
+                );
+                ensure!(
+                    !self
+                        .state
+                        .writes
+                        .get(&WriteKey::BotSend(bot_id.clone()))
+                        .is_some_and(WriteStatus::is_locked),
+                    "请先确认上一条消息的发送状态。"
+                );
+                let Some((net, dev)) = self.current_scope() else {
+                    anyhow::bail!("尚未加入个人网络，无法发送本机直连消息。");
+                };
+                if self
+                    .state
+                    .bot_direct
+                    .get(&bot_id)
+                    .is_some_and(|d| d.busy || d.unsaved)
+                {
                     return Ok(());
                 }
-                let mut outgoing = self.state.chat_messages.clone();
-                outgoing.push(ChatMessage {
-                    role: "user".into(),
-                    content: trimmed.to_owned(),
-                });
-                self.state.chat_busy = true;
-                self.state.chat_error = None;
+                ensure!(
+                    self.state.direct_destination(&bot_id) == Some(&endpoint),
+                    "回复服务已变化，请确认后再发送。"
+                );
+                let api_key = self
+                    .direct_keys
+                    .get(&(net.clone(), dev.clone(), bot_id.clone()))
+                    .cloned()
+                    .context("未找到当前 Bot 的内存 API Key，请重新授权。")?;
+                let validated_content =
+                    validate_direct_text(&content, "消息内容").map_err(anyhow::Error::msg)?;
+                let bot = self
+                    .state
+                    .bot_threads
+                    .get(&bot_id)
+                    .map(|t| t.bot.clone())
+                    .or_else(|| self.state.bots.iter().find(|b| b.bot_id == bot_id).cloned())
+                    .context("未找到目标 Bot 资料。")?;
+                let existing_messages = self
+                    .state
+                    .bot_threads
+                    .get(&bot_id)
+                    .map(|t| t.messages.as_slice())
+                    .unwrap_or(&[]);
+                let pending_turns = self
+                    .state
+                    .bot_direct
+                    .get(&bot_id)
+                    .map(|d| d.pending_turns.as_slice())
+                    .unwrap_or(&[]);
+                let context = build_direct_context(
+                    &bot,
+                    existing_messages,
+                    pending_turns,
+                    &validated_content,
+                );
+
+                if let Some(d) = self.state.bot_direct.get_mut(&bot_id) {
+                    d.busy = true;
+                    d.error = None;
+                }
                 self.publish();
-                let cfg = self.state.assistant_config.clone();
-                let reply = match cfg.mode {
-                    AssistantProviderMode::LocalApiKey => {
-                        call_local_openai_compatible(&cfg, &outgoing).await
-                    }
-                    AssistantProviderMode::NodeAgent => {
-                        let client = match self.ensure_client().await {
-                            Ok(c) => c,
-                            Err(err) => {
-                                self.state.chat_busy = false;
-                                self.state.chat_error = Some(format!("{err:#}"));
-                                return Err(err);
-                            }
+
+                let result = call_bot_direct_https(&endpoint, api_key.as_str(), &context).await;
+                if let Some(d) = self.state.bot_direct.get_mut(&bot_id) {
+                    d.busy = false;
+                }
+
+                match result {
+                    Ok(reply) => {
+                        if self.current_scope().as_ref() != Some(&(net.clone(), dev.clone())) {
+                            return Ok(());
+                        }
+                        let turn = PendingDirectTurn {
+                            call_ref: format!("local-{}", uuid::Uuid::new_v4()),
+                            content: validated_content,
+                            reply,
+                            created_at_ms: chrono::Utc::now().timestamp_millis(),
+                            issuer_node_id: None,
                         };
-                        client
-                            .node_chat(NodeChatRequest {
-                                target_node: cfg.node_target.clone(),
-                                agent: cfg.node_agent.clone(),
-                                model: cfg.node_model.clone(),
-                                cwd: None,
-                                system_prompt: None,
-                                include_recent_tickets: cfg.include_recent_tickets,
-                                messages: outgoing.clone(),
-                            })
-                            .await
-                            .map(|r| r.text)
-                    }
-                };
-                self.state.chat_busy = false;
-                match reply {
-                    Ok(content) => {
-                        outgoing.push(ChatMessage {
-                            role: "assistant".into(),
-                            content,
+                        let skey = scope_storage_key(&net, &dev);
+                        {
+                            let persisted = self
+                                .direct_store
+                                .scopes
+                                .entry(skey.clone())
+                                .or_default()
+                                .per_bot
+                                .entry(bot_id.clone())
+                                .or_default();
+                            persisted.pending_turns.push(turn.clone());
+                        }
+                        let unsaved = self.save_direct_store().is_err();
+                        let updated_queue = self
+                            .direct_store
+                            .scopes
+                            .get(&skey)
+                            .and_then(|s| s.per_bot.get(&bot_id))
+                            .map(|p| p.pending_turns.clone())
+                            .unwrap_or_default();
+                        if let Some(d) = self.state.bot_direct.get_mut(&bot_id) {
+                            d.pending_turns = updated_queue;
+                            d.unsaved = unsaved;
+                            d.error = None;
+                        }
+                        let _ = self.events.send(Event::BotDirectTurnCompleted {
+                            bot_id: bot_id.clone(),
                         });
-                        self.state.chat_messages = outgoing;
-                        self.state.chat_error = None;
-                        let _ = self.save_local_assistant();
-                        let _ = self.events.send(Event::LocalChatAccepted { request_id });
+                        self.publish();
+                        if !unsaved
+                            && self.state.connected
+                            && let Some(client) = self.client.clone()
+                        {
+                            self.sync_bot_direct_turns(&client, &bot_id).await;
+                        }
                     }
                     Err(err) => {
-                        self.state.chat_error = Some(format!("{err:#}"));
+                        let msg = format!("{err:#}");
+                        if let Some(d) = self.state.bot_direct.get_mut(&bot_id) {
+                            d.error = Some(msg);
+                        }
                         return Err(err);
                     }
                 }
             }
-            Command::ClearLocalChat => {
-                self.state.chat_messages.clear();
-                self.state.chat_error = None;
-                self.save_local_assistant()?;
-            }
-            Command::SaveAssistantConfig(cfg) => {
-                self.state.assistant_config = cfg;
-                self.save_local_assistant()?;
-                let _ = self.events.send(Event::Notice {
-                    text: "本机私密助手配置已更新（API Key 仅保存在当前内存，不会写入磁盘）。"
-                        .into(),
-                    error: false,
-                });
+            Command::SyncBotDirectTurns { bot_id } => {
+                if self
+                    .state
+                    .bot_direct
+                    .get(&bot_id)
+                    .is_some_and(|d| d.unsaved)
+                {
+                    self.save_direct_store()
+                        .context("回复尚未保存，请检查本机存储空间。")?;
+                    if let Some(d) = self.state.bot_direct.get_mut(&bot_id) {
+                        d.unsaved = false;
+                    }
+                    if !self.state.connected {
+                        return Ok(());
+                    }
+                }
+                let client = self.ensure_client().await?;
+                self.sync_bot_direct_turns(&client, &bot_id).await;
             }
             Command::LoadNodeSettings(target) => {
                 let client = self.ensure_client().await?;
@@ -1732,39 +2319,52 @@ async fn recv_push(
     }
 }
 
-async fn call_local_openai_compatible(
-    cfg: &LocalAssistantConfig,
+async fn call_bot_direct_https(
+    endpoint: &BotDirectEndpoint,
+    api_key: &str,
     messages: &[ChatMessage],
 ) -> Result<String> {
+    let endpoint = validate_https_endpoint(&endpoint.api_base_url, &endpoint.api_model)
+        .map_err(anyhow::Error::msg)?;
     ensure!(
-        !cfg.api_key.trim().is_empty(),
-        "请先填写本机 API Key（仅存当前内存，不落盘）。"
+        !api_key.trim().is_empty(),
+        "请先授权本机 HTTPS API Key（仅存当前内存，不落盘）。"
     );
-    let url = format!(
-        "{}/chat/completions",
-        cfg.api_base_url.trim_end_matches('/')
+    ensure!(
+        !messages.iter().any(|m| m.content.contains(api_key.trim())),
+        "消息包含 API Key，请先移除。"
     );
+    let url = format!("{}/chat/completions", endpoint.api_base_url);
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(60))
+        .redirect(reqwest::redirect::Policy::none())
         .build()?;
+    // Strictly chat-only: never pass tools, tool_choice, or functions on local direct turns.
     let body = json!({
-        "model": cfg.api_model,
+        "model": endpoint.api_model,
         "messages": messages,
     });
     let resp = client
         .post(&url)
-        .bearer_auth(cfg.api_key.trim())
+        .bearer_auth(api_key.trim())
         .json(&body)
         .send()
         .await
-        .context("本机直连 API 请求失败")?;
+        .context("本机 HTTPS 直连请求失败")?;
     let status = resp.status();
-    let val: Value = resp.json().await.context("本机直连 API 返回了无效 JSON")?;
-    ensure!(status.is_success(), "本机直连 API 错误（HTTP {status}）");
-    val["choices"][0]["message"]["content"]
+    let val: Value = resp
+        .json()
+        .await
+        .context("本机 HTTPS 直连返回了无效 JSON")?;
+    ensure!(status.is_success(), "本机 HTTPS 直连错误（HTTP {status}）");
+    let reply = val["choices"][0]["message"]["content"]
         .as_str()
-        .map(str::to_owned)
-        .context("本机直连 API 响应缺少消息正文")
+        .context("本机 HTTPS 直连响应缺少消息正文")?;
+    ensure!(
+        !reply.contains(api_key.trim()),
+        "回复包含 API Key，已停止保存。"
+    );
+    validate_direct_text(reply, "模型回复").map_err(anyhow::Error::msg)
 }
 
 #[cfg(test)]
@@ -1804,5 +2404,45 @@ mod submission_tests {
         drop(rx);
         assert!(queue.submit(&tx, 2, request("never-sent")).is_err());
         assert!(queue.submit(&tx, 2, request("released")).is_err());
+    }
+
+    #[test]
+    fn direct_fallback_store_isolates_scopes_and_never_stores_credentials() {
+        let mut store = DirectFallbackStore::default();
+        let key_a = scope_storage_key("net-1", "dev-a");
+        let key_b = scope_storage_key("net-1", "dev-b");
+        assert_ne!(key_a, key_b);
+
+        let entry = store
+            .scopes
+            .entry(key_a.clone())
+            .or_default()
+            .per_bot
+            .entry("bot-1".into())
+            .or_default();
+        entry.endpoint = Some(BotDirectEndpoint {
+            api_base_url: "https://api.openai.com/v1".into(),
+            api_model: "gpt-4.1-mini".into(),
+        });
+        entry.pending_turns.push(PendingDirectTurn {
+            call_ref: "local-1".into(),
+            content: "hi".into(),
+            reply: "hello".into(),
+            created_at_ms: 100,
+            issuer_node_id: Some("node-1".into()),
+        });
+
+        let raw = serde_json::to_string(&store).unwrap();
+        assert!(!raw.contains("api_key"));
+        assert!(!raw.contains("secret"));
+        assert!(!store.scopes.contains_key(&key_b));
+
+        let decoded: DirectFallbackStore = serde_json::from_str(&raw).unwrap();
+        assert_eq!(
+            decoded.scopes[&key_a].per_bot["bot-1"].pending_turns[0]
+                .issuer_node_id
+                .as_deref(),
+            Some("node-1")
+        );
     }
 }

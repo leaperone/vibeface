@@ -16,6 +16,7 @@ import { notificationPreferences } from '@vibeface/client/workspace/system-notif
 import { clearConversationCacheMemory } from '@vibeface/client/workspace/conversation-cache.ts'
 import LanBrowser from '../../modules/lan-browser'
 import { privateFiles } from './files'
+import { removeAssistantKey } from './assistant-key'
 import { runEraseHooks } from './erase-hooks'
 import { notificationOpenings } from './notification-opens'
 import { nativeDeliveryReservations } from './delivery-reservations'
@@ -208,6 +209,7 @@ export const mobilePlatform: Platform = {
   lan,
   async erase() {
     await privateFiles.erase(async () => {
+      await removeAssistantKey()
       await transport.forgetClient()
       await Notifications.dismissAllNotificationsAsync()
       await Notifications.clearLastNotificationResponseAsync()

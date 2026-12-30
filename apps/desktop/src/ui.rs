@@ -4,8 +4,8 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use vibeface_client::{
     BotCreateRequest, BotDecideRequest, BotDecision, BotIntent, BotProfile, BotSendRequest,
-    BotThread, BotUpdateRequest, ChatMessage, NodeInfo, TicketCreateRequest, TicketDetail,
-    TicketLogsResponse, TicketState, TicketSummary,
+    BotThread, BotUpdateRequest, NodeInfo, TicketCreateRequest, TicketDetail, TicketLogsResponse,
+    TicketState, TicketSummary,
 };
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -13,7 +13,6 @@ pub enum Route {
     Chat,
     Tickets,
     TicketDetail(String),
-    Assistant,
     Devices,
     Node,
 }
@@ -24,7 +23,6 @@ impl Route {
             Route::Chat => "对话",
             Route::Tickets => "工单",
             Route::TicketDetail(_) => "工单详情",
-            Route::Assistant => "本机私密助手",
             Route::Devices => "设备与节点",
             Route::Node => "本机节点",
         }
@@ -34,43 +32,63 @@ impl Route {
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum ChatTarget {
     Bot(String),
-    LocalAssistant,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DirectFallbackMode {
+    /// Use Node normally; fall back to the authorized HTTPS endpoint when disconnected.
+    #[default]
+    WhenDisconnected,
+    /// Always use the authorized endpoint for this Bot’s chat turns.
+    PreferDirect,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum AssistantProviderMode {
-    /// Direct OpenAI-compatible HTTP request from this client using an in-memory API key only.
-    LocalApiKey,
-    /// Stateless forwarding through an online Node (`node_chat`, zero DB rows).
-    NodeAgent,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct LocalAssistantConfig {
-    pub mode: AssistantProviderMode,
+pub struct BotDirectEndpoint {
     pub api_base_url: String,
-    #[serde(skip_serializing, default)]
-    pub api_key: String,
     pub api_model: String,
-    pub node_target: Option<String>,
-    pub node_agent: Option<String>,
-    pub node_model: Option<String>,
-    pub include_recent_tickets: bool,
 }
 
-impl Default for LocalAssistantConfig {
+impl Default for BotDirectEndpoint {
     fn default() -> Self {
         Self {
-            mode: AssistantProviderMode::LocalApiKey,
             api_base_url: "https://api.openai.com/v1".into(),
-            api_key: String::new(),
             api_model: "gpt-4.1-mini".into(),
-            node_target: None,
-            node_agent: None,
-            node_model: None,
-            include_recent_tickets: false,
         }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingDirectTurn {
+    pub call_ref: String,
+    pub content: String,
+    pub reply: String,
+    pub created_at_ms: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub issuer_node_id: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct BotDirectState {
+    pub endpoint: Option<BotDirectEndpoint>,
+    pub mode: DirectFallbackMode,
+    pub key_loaded: bool,
+    pub unsaved: bool,
+    pub busy: bool,
+    pub syncing: bool,
+    pub error: Option<String>,
+    pub sync_error: Option<String>,
+    pub pending_turns: Vec<PendingDirectTurn>,
+}
+
+impl BotDirectState {
+    pub fn is_authorized(&self) -> bool {
+        self.key_loaded && self.endpoint.is_some()
+    }
+
+    pub fn should_use_direct(&self, connected: bool) -> bool {
+        self.is_authorized() && (!connected || self.mode == DirectFallbackMode::PreferDirect)
     }
 }
 
@@ -464,6 +482,7 @@ pub struct DesktopState {
     pub connected: bool,
     pub status_label: String,
     pub network_id: Option<String>,
+    pub client_device_id: Option<String>,
     pub connected_node_id: Option<String>,
     pub network_generation: u64,
     pub refreshing: bool,
@@ -485,10 +504,8 @@ pub struct DesktopState {
     pub ticket_logs: Option<TicketLogsResponse>,
     pub ticket_logs_loading: bool,
     pub writes: BTreeMap<WriteKey, WriteStatus>,
-    pub chat_messages: Vec<ChatMessage>,
-    pub chat_busy: bool,
-    pub chat_error: Option<String>,
-    pub assistant_config: LocalAssistantConfig,
+    pub direct_defaults: BotDirectEndpoint,
+    pub bot_direct: BTreeMap<String, BotDirectState>,
     pub node_settings_json: BTreeMap<String, String>,
     pub probe_results_json: BTreeMap<String, String>,
     pub last_invite_link: Option<String>,
@@ -496,15 +513,57 @@ pub struct DesktopState {
 }
 
 impl DesktopState {
-    /// Clears all network-scoped state when switching personal networks while preserving
-    /// device-local private assistant configuration and history.
+    pub fn direct_destination(&self, bot_id: &str) -> Option<&BotDirectEndpoint> {
+        self.bot_direct
+            .get(bot_id)
+            .filter(|_| self.use_direct_for(bot_id))?
+            .endpoint
+            .as_ref()
+    }
+
+    pub fn use_direct_for(&self, bot_id: &str) -> bool {
+        let failed = self
+            .bot_threads
+            .get(bot_id)
+            .and_then(|thread| thread.messages.last())
+            .is_some_and(|message| message.role == vibeface_client::BotRole::Error);
+        let agent = self
+            .bots
+            .iter()
+            .find(|b| b.bot_id == bot_id)
+            .map(|b| b.agent.as_str());
+        let mut online = self
+            .nodes
+            .iter()
+            .filter(|n| !n.revoked && (n.local || n.online))
+            .peekable();
+        let available = online.peek().is_none()
+            || agent.is_none_or(|name| {
+                online.any(|node| {
+                    node.capabilities
+                        .as_ref()
+                        .and_then(|caps| caps["execution"].as_array())
+                        .is_none_or(|agents| agents.iter().any(|a| a == name))
+                })
+            });
+        self.bot_direct.get(bot_id).is_some_and(|direct| {
+            direct.should_use_direct(
+                self.connected && available && !failed && direct.pending_turns.is_empty(),
+            )
+        })
+    }
+
+    /// Clears all network- and device-scoped state when switching personal networks or client
+    /// identities so Bots, drafts, cached threads, and fallback states never leak across scopes.
     pub fn clear_network_scoped(
         &mut self,
         next_network_id: Option<String>,
+        next_client_device_id: Option<String>,
         next_connected_node_id: Option<String>,
     ) {
         self.network_generation = self.network_generation.wrapping_add(1);
         self.network_id = next_network_id;
+        self.client_device_id = next_client_device_id;
         self.connected_node_id = next_connected_node_id;
         self.nodes.clear();
         self.bots.clear();
@@ -521,6 +580,7 @@ impl DesktopState {
         self.ticket_logs = None;
         self.ticket_logs_loading = false;
         self.writes.clear();
+        self.bot_direct.clear();
         self.node_settings_json.clear();
         self.probe_results_json.clear();
         self.last_invite_link = None;
@@ -529,8 +589,8 @@ impl DesktopState {
     }
 
     pub fn network_scope_key(&self) -> String {
-        self.network_id
-            .clone()
-            .unwrap_or_else(|| "disconnected".to_owned())
+        let net = self.network_id.as_deref().unwrap_or("disconnected");
+        let dev = self.client_device_id.as_deref().unwrap_or("unknown-device");
+        format!("{net}::{dev}")
     }
 }

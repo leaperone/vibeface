@@ -793,6 +793,8 @@ fn cli_capabilities() -> Value {
             { "method": "bot_update", "command": "bot update", "kind": "write" },
             { "method": "bot_send", "command": "bot send", "kind": "write" },
             { "method": "bot_decide", "command": "bot decide", "kind": "write" },
+            { "method": "bot_import_turn", "command": "bot import-turn", "kind": "write" },
+            { "method": "bot_import_status", "command": "bot import-status", "kind": "read" },
             { "method": "node_chat", "command": "chat", "kind": "write" },
             { "method": "pending_joins", "command": "client pending-joins", "kind": "read" },
             { "method": "approve_join", "command": "client approve", "kind": "write" }
@@ -1697,7 +1699,7 @@ mod tests {
     fn cli_capabilities_maps_all_bot_and_ticket_operations() {
         let caps = cli_capabilities();
         let ops = caps["operations"].as_array().unwrap();
-        assert_eq!(ops.len(), 19);
+        assert_eq!(ops.len(), 21);
         for (method, command, kind) in [
             ("bot_list", "bot list", "read"),
             ("bot_create", "bot create", "write"),
@@ -1705,6 +1707,8 @@ mod tests {
             ("bot_update", "bot update", "write"),
             ("bot_send", "bot send", "write"),
             ("bot_decide", "bot decide", "write"),
+            ("bot_import_turn", "bot import-turn", "write"),
+            ("bot_import_status", "bot import-status", "read"),
             ("ticket_create", "ticket create", "write"),
             ("ticket_list", "ticket list", "read"),
             ("ticket_get", "ticket get", "read"),

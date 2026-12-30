@@ -3,7 +3,7 @@ import { useBotsStore } from '@vibeface/client/bots-context.tsx'
 import { useDevice } from '@vibeface/client/identity/context.tsx'
 import { Badge } from '@vibeface/uiarc/badge/badge.tsx'
 import { Button } from '@vibeface/uiarc/button/button.tsx'
-import { KeyRound, ListChecks, MessageSquare, MonitorSmartphone, Settings } from 'lucide-react'
+import { ListChecks, MessageSquare, MonitorSmartphone, Settings } from 'lucide-react'
 import { useEffect, type ReactNode } from 'react'
 
 const primaryNav = [
@@ -71,24 +71,6 @@ export function TicketsShell({ children }: { children: ReactNode }) {
                 </Link>
               )
             })}
-            <div className="mt-4 border-t border-subtle pt-3">
-              <Link
-                to="/chat"
-                className={`flex items-center justify-between gap-2 rounded-control px-3 py-2 text-xs font-medium transition-colors ${
-                  pathname.startsWith('/chat')
-                    ? 'bg-surface-muted text-foreground'
-                    : 'text-secondary hover:bg-surface-muted hover:text-foreground'
-                }`}
-              >
-                <span className="inline-flex items-center gap-2">
-                  <KeyRound className="h-3.5 w-3.5 shrink-0" />
-                  本地助手
-                </span>
-                <Badge tone="neutral" size="sm">
-                  仅本机
-                </Badge>
-              </Link>
-            </div>
           </nav>
           <Button variant="ghost" size="sm" onClick={disconnect}>
             断开连接

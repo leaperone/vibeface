@@ -2,16 +2,21 @@
 //! - Persistent shared Bots per personal network (multi-Bot picker, create/update profile,
 //!   paginated conversation thread, editable ticket proposals with explicit confirmation/dismissal,
 //!   reconciliation-safe linked ticket cards, real composer with Chat & Ticket Draft intents).
-//! - Distinct Local Private Assistant mode (in-memory API key only, never synced or persisted).
+//! - Per-Bot opt-in local HTTPS OpenAI API fallback when disconnected/unavailable (in-memory API
+//!   key scoped by network/device/bot, chat-only with no tools, once-only reconnect import via
+//!   `bot_import_turn` / `bot_import_status`).
 use crate::{
     app::{BotEditorMode, Desktop},
     theme::Palette,
-    ui::{ChatTarget, Route, WriteKey, WriteStatus},
+    ui::{
+        BotDirectState, ChatTarget, DirectFallbackMode, PendingDirectTurn, Route, WriteKey,
+        WriteStatus,
+    },
     views::{
         backend::Command,
         bots_state::{
             ALLOWED_AGENTS, can_retry_ticket, display_node_name, resolve_ticket_target, short_id,
-            ticket_badge_label,
+            ticket_badge_label, visible_pending_direct_turns,
         },
     },
 };
@@ -35,7 +40,6 @@ impl Desktop {
         let rail = self.render_chat_rail(palette, cx);
         let main = match (&self.bot_editor_mode, self.effective_chat_target()) {
             (BotEditorMode::Create, _) => self.render_bot_editor_panel(None, palette, cx),
-            (_, Some(ChatTarget::LocalAssistant)) => self.render_local_assistant_pane(palette, cx),
             (_, Some(ChatTarget::Bot(bot_id))) => self.render_bot_thread_pane(&bot_id, palette, cx),
             (_, None) => self.render_no_bot_empty_pane(palette, cx),
         };
@@ -62,7 +66,6 @@ impl Desktop {
     fn render_chat_rail(&self, palette: Palette, cx: &mut Context<Self>) -> AnyElement {
         let active_target = self.effective_chat_target();
         let is_creating = matches!(self.bot_editor_mode, BotEditorMode::Create);
-        let is_local_active = !is_creating && active_target == Some(ChatTarget::LocalAssistant);
 
         let header = div()
             .flex()
@@ -141,9 +144,15 @@ impl Desktop {
                     .border_color(palette.border)
                     .text_xs()
                     .text_color(palette.text_muted)
-                    .child("未连接个人网络，暂无法读取共享 Bot。你仍可使用下方本机私密助手。"),
+                    .child(if self.state.bots.is_empty() {
+                        "未连接个人网络，暂无法读取 Bot。"
+                    } else {
+                        "离线模式：展示上次同步的 Bot，可在对应 Bot 内启用本机 API。"
+                    }),
             );
-        } else if self.state.bots_loading && self.state.bots.is_empty() {
+        }
+
+        if self.state.connected && self.state.bots_loading && self.state.bots.is_empty() {
             bot_list = bot_list.child(
                 div()
                     .px_2()
@@ -152,7 +161,8 @@ impl Desktop {
                     .text_color(palette.text_muted)
                     .child("正在加载个人网络 Bot…"),
             );
-        } else if let Some(err) = &self.state.bots_error
+        } else if self.state.connected
+            && let Some(err) = &self.state.bots_error
             && self.state.bots.is_empty()
         {
             bot_list = bot_list.child(
@@ -166,7 +176,7 @@ impl Desktop {
                     .text_color(palette.danger)
                     .child(format!("Bot 列表加载失败：{err}")),
             );
-        } else if self.state.bots.is_empty() {
+        } else if self.state.connected && self.state.bots.is_empty() {
             bot_list = bot_list.child(
                 div()
                     .p_3()
@@ -201,6 +211,9 @@ impl Desktop {
                     .bot_threads
                     .get(&bot.bot_id)
                     .is_some_and(|t| t.pending.is_some());
+                let direct_state = self.state.bot_direct.get(&bot.bot_id);
+                let has_pending_import = direct_state.is_some_and(|d| !d.pending_turns.is_empty());
+                let using_direct = self.state.use_direct_for(&bot.bot_id);
                 let has_uncertain = self.state.writes.iter().any(|(key, status)| {
                     status.is_uncertain()
                         && match key {
@@ -219,6 +232,10 @@ impl Desktop {
                 };
                 let status_tag = if has_uncertain {
                     Some(("未确认", palette.warning))
+                } else if has_pending_import {
+                    Some(("待同步", palette.warning))
+                } else if using_direct {
+                    Some(("本机 API", palette.accent))
                 } else if has_pending_reply {
                     Some(("回复中", palette.accent))
                 } else {
@@ -281,57 +298,6 @@ impl Desktop {
             }
         }
 
-        let local_section = div()
-            .pt_2()
-            .border_t_1()
-            .border_color(palette.border)
-            .flex()
-            .flex_col()
-            .gap_1()
-            .child(
-                div()
-                    .px_2()
-                    .py_1()
-                    .text_xs()
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(palette.text_muted)
-                    .child("仅本机客户端"),
-            )
-            .child(
-                div()
-                    .id("chat-target-local-assistant")
-                    .px_3()
-                    .py_2()
-                    .rounded_md()
-                    .cursor_pointer()
-                    .bg(if is_local_active {
-                        palette.selected
-                    } else {
-                        palette.surface
-                    })
-                    .border_1()
-                    .border_color(palette.border)
-                    .flex()
-                    .flex_col()
-                    .gap_1()
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.switch_chat_target(ChatTarget::LocalAssistant, window, cx);
-                    }))
-                    .child(
-                        div()
-                            .text_sm()
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(palette.foreground)
-                            .child("本机私密助手"),
-                    )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(palette.text_muted)
-                            .child("直连 API Key · 仅存当前内存 · 不同步"),
-                    ),
-            );
-
         div()
             .flex()
             .flex_col()
@@ -349,7 +315,6 @@ impl Desktop {
                     .overflow_y_scrollbar()
                     .child(bot_list),
             )
-            .child(local_section)
             .into_any_element()
     }
 
@@ -383,7 +348,7 @@ impl Desktop {
                         div()
                             .text_sm()
                             .text_color(palette.muted)
-                            .child("个人网络 Bot 的对话、记忆与工单提案会在你的设备间同步。你也可以随时直接新建工单，或切换到仅本机的私密助手。"),
+                            .child("每个 Bot 在个人网络内保持一条持续对话线程；离线或节点不可用时，可在对应 Bot 内授权本机 HTTPS API Key 继续聊天并在重连后同步。"),
                     )
                     .child(
                         div()
@@ -408,20 +373,6 @@ impl Desktop {
                                     .w_auto()
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.open_direct_ticket_creator(cx);
-                                    })),
-                            )
-                            .child(
-                                Button::new("empty-open-local")
-                                    .label("打开本机私密助手")
-                                    .ghost()
-                                    .small()
-                                    .w_auto()
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.switch_chat_target(
-                                            ChatTarget::LocalAssistant,
-                                            window,
-                                            cx,
-                                        );
                                     })),
                             ),
                     ),
@@ -754,8 +705,13 @@ impl Desktop {
             &self.bot_editor_mode,
             BotEditorMode::Edit { bot_id: editing, .. } if editing == bot_id
         );
+        let direct_state = self.state.bot_direct.get(bot_id);
+        let is_direct_panel_open =
+            self.local_config_open && self.local_config_bot_id.as_deref() == Some(bot_id);
+        let use_direct = self.state.use_direct_for(bot_id);
 
         let bot_for_edit = bot.clone();
+        let direct_bot_id = bot.bot_id.clone();
         let refresh_bot_id = bot.bot_id.clone();
 
         let mut meta_parts = vec![format!("代理：{}", bot.agent)];
@@ -811,6 +767,22 @@ impl Desktop {
                     .flex()
                     .flex_wrap()
                     .gap_2()
+                    .child(
+                        Button::new("bot-header-direct")
+                            .label(if is_direct_panel_open {
+                                "收起直连"
+                            } else if direct_state.is_some_and(BotDirectState::is_authorized) {
+                                "本机 API（已授权）"
+                            } else {
+                                "本机 API"
+                            })
+                            .small()
+                            .w_auto()
+                            .selected(is_direct_panel_open || use_direct)
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.toggle_bot_direct_panel(&direct_bot_id, window, cx);
+                            })),
+                    )
                     .child(
                         Button::new("bot-header-edit")
                             .label(if is_editing_this_bot { "收起设置" } else { "编辑设置" })
@@ -869,8 +841,104 @@ impl Desktop {
                     .border_color(palette.warning)
                     .text_xs()
                     .text_color(palette.warning)
-                    .child("当前处于离线状态：仅展示上次同步的内容，无法发送新消息或确认提案。"),
+                    .child(if use_direct {
+                        "当前由本机 API 回复，重连后同步聊天。"
+                    } else {
+                        "节点离线，可在右上角配置本机 API 继续聊。"
+                    }),
             );
+        }
+
+        if is_direct_panel_open {
+            body = body.child(self.render_bot_direct_panel(&bot, direct_state, palette, cx));
+        }
+
+        if let Some(err) = direct_state.and_then(|d| d.error.as_ref()) {
+            body = body.child(
+                div()
+                    .p_3()
+                    .rounded_md()
+                    .bg(palette.surface)
+                    .border_1()
+                    .border_color(palette.danger)
+                    .text_xs()
+                    .text_color(palette.danger)
+                    .child(format!("本机 API 发送失败（草稿已保留）：{err}")),
+            );
+        }
+
+        if let Some(direct) = direct_state
+            && (!direct.pending_turns.is_empty() || direct.sync_error.is_some())
+        {
+            let sync_bot_id = bot.bot_id.clone();
+            let summary = if direct.unsaved {
+                "回复尚未保存，请检查本机存储空间。".to_owned()
+            } else if direct.pending_turns.is_empty() {
+                "本机同步状态".to_owned()
+            } else {
+                format!("有 {} 轮对话待同步", direct.pending_turns.len())
+            };
+            let mut sync_card = div()
+                .p_3()
+                .rounded_md()
+                .bg(palette.surface_muted)
+                .border_1()
+                .border_color(if direct.sync_error.is_some() {
+                    palette.danger
+                } else {
+                    palette.warning
+                })
+                .flex()
+                .flex_row()
+                .justify_between()
+                .items_center()
+                .gap_2()
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .flex_1()
+                        .min_w_0()
+                        .gap_1()
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(if direct.sync_error.is_some() {
+                                    palette.danger
+                                } else {
+                                    palette.warning
+                                })
+                                .child(summary),
+                        )
+                        .when_some(direct.sync_error.clone(), |col, err| {
+                            col.child(div().text_xs().text_color(palette.danger).child(err))
+                        }),
+                );
+            if direct.unsaved || (self.state.connected && !direct.pending_turns.is_empty()) {
+                sync_card = sync_card.child(
+                    Button::new("bot-direct-sync-now")
+                        .label(if direct.unsaved {
+                            "重试保存"
+                        } else if direct.syncing {
+                            "同步中…"
+                        } else {
+                            "立即同步"
+                        })
+                        .small()
+                        .w_auto()
+                        .disabled(direct.syncing)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.send(
+                                Command::SyncBotDirectTurns {
+                                    bot_id: sync_bot_id.clone(),
+                                },
+                                cx,
+                            );
+                        })),
+                );
+            }
+            body = body.child(sync_card);
         }
 
         if is_editing_this_bot {
@@ -924,7 +992,12 @@ impl Desktop {
                 );
             }
 
-            if thread.messages.is_empty() {
+            let pending_turns = direct_state
+                .map(|d| d.pending_turns.as_slice())
+                .unwrap_or(&[]);
+            let visible_pending = visible_pending_direct_turns(&thread.messages, pending_turns);
+
+            if thread.messages.is_empty() && visible_pending.is_empty() {
                 body = body.child(
                     div()
                         .p_4()
@@ -939,6 +1012,9 @@ impl Desktop {
             } else {
                 for msg in &thread.messages {
                     body = body.child(self.render_bot_message(&bot.bot_id, msg, palette, cx));
+                }
+                for turn in visible_pending {
+                    body = body.child(self.render_pending_direct_turn(&bot.bot_id, turn, palette));
                 }
             }
 
@@ -989,6 +1065,12 @@ impl Desktop {
                     .text_color(palette.text_muted)
                     .child("正在加载 Bot 对话记录…"),
             );
+        } else if let Some(direct) = direct_state
+            && !direct.pending_turns.is_empty()
+        {
+            for turn in &direct.pending_turns {
+                body = body.child(self.render_pending_direct_turn(&bot.bot_id, turn, palette));
+            }
         }
 
         let composer_dock = self.render_bot_composer(&bot.bot_id, thread.as_ref(), palette, cx);
@@ -1738,6 +1820,244 @@ impl Desktop {
         }
     }
 
+    fn render_pending_direct_turn(
+        &self,
+        bot_id: &str,
+        turn: &PendingDirectTurn,
+        palette: Palette,
+    ) -> AnyElement {
+        div()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .child(
+                div()
+                    .p_3()
+                    .rounded_md()
+                    .bg(palette.selected)
+                    .border_1()
+                    .border_color(palette.border)
+                    .flex()
+                    .flex_col()
+                    .min_w_0()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(palette.text_muted)
+                            .child("你（本机 API · 待同步）"),
+                    )
+                    .child(
+                        div()
+                            .text_sm()
+                            .text_color(palette.foreground)
+                            .child(turn.content.clone()),
+                    ),
+            )
+            .child(
+                div()
+                    .p_3()
+                    .rounded_md()
+                    .bg(palette.surface)
+                    .border_1()
+                    .border_color(palette.border)
+                    .flex()
+                    .flex_col()
+                    .min_w_0()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(palette.accent)
+                            .child("Bot（本机 API · 待同步）"),
+                    )
+                    .child(div().min_w_0().child(self.render_markdown_or_text(
+                        &format!("direct:{bot_id}:{}", turn.call_ref),
+                        &turn.reply,
+                    ))),
+            )
+            .into_any_element()
+    }
+
+    fn render_bot_direct_panel(
+        &self,
+        bot: &BotProfile,
+        direct: Option<&BotDirectState>,
+        palette: Palette,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let is_authorized = direct.is_some_and(BotDirectState::is_authorized);
+        let bot_id_mode_offline = bot.bot_id.clone();
+        let bot_id_mode_now = bot.bot_id.clone();
+        let bot_id_clear = bot.bot_id.clone();
+        let bot_id_auth = bot.bot_id.clone();
+
+        let mut panel = div()
+            .p_4()
+            .rounded_md()
+            .bg(palette.surface)
+            .border_1()
+            .border_color(palette.border)
+            .flex()
+            .flex_col()
+            .gap_3()
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .justify_between()
+                    .items_center()
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(palette.foreground)
+                            .child("回复方式"),
+                    )
+                    .child(
+                        Button::new("bot-direct-close")
+                            .label("收起")
+                            .ghost()
+                            .small()
+                            .w_auto()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.local_config_open = false;
+                                this.local_config_error = None;
+                                cx.notify();
+                            })),
+                    ),
+            )
+            .child(
+                div()
+                    .p_2()
+                    .rounded_md()
+                    .bg(palette.surface_muted)
+                    .border_1()
+                    .border_color(palette.border)
+                    .text_xs()
+                    .text_color(palette.muted)
+                    .child("授权后，此 Bot 可将名称、指令、记忆、项目背景与最近对话发给所填服务。问答在重连后同步。密钥只留在内存，退出后清除。"),
+            );
+
+        if let Some(endpoint) = direct.and_then(|d| d.endpoint.as_ref())
+            && is_authorized
+        {
+            panel = panel.child(div().text_xs().text_color(palette.success).child(format!(
+                "已授权内存密钥 · {} · 模型 {}",
+                endpoint.api_base_url, endpoint.api_model
+            )));
+        }
+
+        if let Some(err) = &self.local_config_error {
+            panel = panel.child(
+                div()
+                    .p_2()
+                    .rounded_md()
+                    .bg(palette.surface_muted)
+                    .border_1()
+                    .border_color(palette.danger)
+                    .text_xs()
+                    .text_color(palette.danger)
+                    .child(err.clone()),
+            );
+        }
+
+        let mode_row = div()
+            .flex()
+            .flex_wrap()
+            .gap_2()
+            .child(
+                Button::new("bot-direct-mode-disconnected")
+                    .label("自动")
+                    .small()
+                    .w_auto()
+                    .selected(self.local_fallback_mode == DirectFallbackMode::WhenDisconnected)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.set_bot_direct_mode(
+                            bot_id_mode_offline.clone(),
+                            DirectFallbackMode::WhenDisconnected,
+                            cx,
+                        );
+                    })),
+            )
+            .child(
+                Button::new("bot-direct-mode-prefer")
+                    .label("始终直连")
+                    .small()
+                    .w_auto()
+                    .selected(self.local_fallback_mode == DirectFallbackMode::PreferDirect)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.set_bot_direct_mode(
+                            bot_id_mode_now.clone(),
+                            DirectFallbackMode::PreferDirect,
+                            cx,
+                        );
+                    })),
+            );
+
+        let mut actions = div().flex().flex_wrap().justify_end().gap_2();
+        if is_authorized {
+            actions = actions.child(
+                Button::new("bot-direct-clear-key")
+                    .label("清除密钥并停用")
+                    .danger()
+                    .small()
+                    .w_auto()
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.clear_bot_direct_key(bot_id_clear.clone(), cx);
+                    })),
+            );
+        }
+        actions = actions.child(
+            Button::new("bot-direct-authorize")
+                .label(if is_authorized {
+                    "更新授权"
+                } else {
+                    "授权并启用"
+                })
+                .primary()
+                .small()
+                .w_auto()
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.authorize_bot_direct(bot_id_auth.clone(), cx);
+                })),
+        );
+
+        panel
+            .child(
+                self.labeled_field(
+                    "HTTPS Base URL（仅允许 https://）",
+                    Input::new(&self.local_base_url_input)
+                        .aria_label("HTTPS Base URL")
+                        .into_any_element(),
+                    palette,
+                ),
+            )
+            .child(
+                self.labeled_field(
+                    "模型",
+                    Input::new(&self.local_model_input)
+                        .aria_label("直连模型")
+                        .into_any_element(),
+                    palette,
+                ),
+            )
+            .child(
+                self.labeled_field(
+                    "API Key（仅当前内存，不落盘不同步）",
+                    Input::new(&self.local_api_key_input)
+                        .aria_label("API Key")
+                        .into_any_element(),
+                    palette,
+                ),
+            )
+            .child(self.labeled_field("触发时机", mode_row.into_any_element(), palette))
+            .child(actions)
+            .into_any_element()
+    }
+
     fn render_bot_composer(
         &self,
         bot_id: &str,
@@ -1751,6 +2071,9 @@ impl Desktop {
         let is_uncertain = write_status.is_some_and(WriteStatus::is_uncertain);
         let empty = self.composer.read(cx).value().trim().is_empty();
         let reply_pending = thread.is_some_and(|t| t.pending.is_some());
+        let direct_state = self.state.bot_direct.get(bot_id);
+        let use_direct = self.state.use_direct_for(bot_id);
+        let direct_busy = direct_state.is_some_and(|d| d.busy);
 
         let mut dock = div()
             .p_3()
@@ -1773,7 +2096,57 @@ impl Desktop {
             dock = dock.child(banner);
         }
 
+        let changed = self.drafts.destination_changed(&self.state, bot_id);
+        if changed && !is_uncertain && !in_flight && !direct_busy {
+            let id = bot_id.to_owned();
+            let destination = self.state.direct_destination(bot_id).map_or_else(
+                || "节点".to_owned(),
+                |d| format!("{} · {}", d.api_base_url, d.api_model),
+            );
+            dock = dock.child(
+                Button::new("confirm-chat-destination")
+                    .label(format!("确认草稿改发至 {destination}"))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.drafts.set_destination(
+                            &this.state.network_scope_key(),
+                            &id,
+                            this.state.direct_destination(&id).cloned(),
+                        );
+                        cx.notify();
+                    })),
+            );
+        }
         if !is_uncertain {
+            let status_hint = if use_direct && direct_busy {
+                "正在回复…"
+            } else if use_direct {
+                "本机 API · 仅聊天 · Enter 发送"
+            } else if in_flight {
+                "正在提交消息…"
+            } else if reply_pending {
+                "等待 Bot 回复中"
+            } else if !self.state.connected {
+                "离线（草稿暂存本机，可在上方开启本机 API）"
+            } else {
+                "Enter 发送对话 · Shift+Enter 换行"
+            };
+            let send_disabled = changed
+                || direct_state.is_some_and(|d| d.unsaved)
+                || if use_direct {
+                    direct_busy || in_flight || empty
+                } else {
+                    !self.state.connected || in_flight || is_uncertain || empty
+                };
+            let send_label = if use_direct && direct_busy {
+                "回复中…"
+            } else if use_direct {
+                "直连发送"
+            } else if in_flight {
+                "发送中…"
+            } else {
+                "发送"
+            };
+
             dock = dock
                 .child(
                     Textarea::new(&self.composer)
@@ -1790,16 +2163,12 @@ impl Desktop {
                         .child(
                             div()
                                 .text_xs()
-                                .text_color(palette.text_muted)
-                                .child(if in_flight {
-                                    "正在提交消息…"
-                                } else if reply_pending {
-                                    "等待 Bot 回复中"
-                                } else if !self.state.connected {
-                                    "离线（草稿仅暂存于本机）"
+                                .text_color(if use_direct {
+                                    palette.accent
                                 } else {
-                                    "Enter 发送对话 · Shift+Enter 换行"
-                                }),
+                                    palette.text_muted
+                                })
+                                .child(status_hint),
                         )
                         .child(
                             div()
@@ -1813,6 +2182,7 @@ impl Desktop {
                                         .w_auto()
                                         .disabled(
                                             !self.state.connected
+                                                || use_direct
                                                 || in_flight
                                                 || is_uncertain
                                                 || empty,
@@ -1823,16 +2193,11 @@ impl Desktop {
                                 )
                                 .child(
                                     Button::new("composer-send-chat")
-                                        .label(if in_flight { "发送中…" } else { "发送" })
+                                        .label(send_label)
                                         .primary()
                                         .small()
                                         .w_auto()
-                                        .disabled(
-                                            !self.state.connected
-                                                || in_flight
-                                                || is_uncertain
-                                                || empty,
-                                        )
+                                        .disabled(send_disabled)
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             this.submit_composer(BotIntent::Chat, cx);
                                         })),
@@ -1842,264 +2207,6 @@ impl Desktop {
         }
 
         dock.into_any_element()
-    }
-
-    fn render_local_assistant_pane(&self, palette: Palette, cx: &mut Context<Self>) -> AnyElement {
-        let has_key = !self.state.assistant_config.api_key.trim().is_empty();
-        let empty = self.composer.read(cx).value().trim().is_empty();
-
-        let header = div()
-            .px_4()
-            .py_3()
-            .border_b_1()
-            .border_color(palette.border)
-            .bg(palette.surface)
-            .flex()
-            .flex_row()
-            .justify_between()
-            .items_center()
-            .gap_3()
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_1()
-                    .child(
-                        div()
-                            .text_base()
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(palette.foreground)
-                            .child("本机私密助手（仅当前客户端）"),
-                    )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(palette.text_muted)
-                            .child(format!(
-                                "直连自定义 API · 模型 {} · API Key {}",
-                                self.state.assistant_config.api_model,
-                                if has_key {
-                                    "已载入当前内存"
-                                } else {
-                                    "未填写"
-                                }
-                            )),
-                    ),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .gap_2()
-                    .child(
-                        Button::new("local-toggle-config")
-                            .label(if self.local_config_open {
-                                "收起接口配置"
-                            } else {
-                                "接口与密钥"
-                            })
-                            .small()
-                            .w_auto()
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.local_config_open = !this.local_config_open;
-                                cx.notify();
-                            })),
-                    )
-                    .child(
-                        Button::new("local-clear-chat")
-                            .label("清空本机记录")
-                            .ghost()
-                            .small()
-                            .w_auto()
-                            .disabled(self.state.chat_busy || self.state.chat_messages.is_empty())
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.send(Command::ClearLocalChat, cx);
-                            })),
-                    ),
-            );
-
-        let mut body = div().flex().flex_col().gap_3().p_4().child(
-            div()
-                .p_3()
-                .rounded_md()
-                .bg(palette.surface_muted)
-                .border_1()
-                .border_color(palette.border)
-                .text_xs()
-                .text_color(palette.muted)
-                .child("隐私边界：本模式独立于个人网络 Bot。对话记录仅存于本机客户端目录，API Key 仅保存在当前进程内存，退出即清除，绝不落盘或同步到任何节点。"),
-        );
-
-        if self.local_config_open || !has_key {
-            body = body.child(
-                div()
-                    .p_3()
-                    .rounded_md()
-                    .bg(palette.surface)
-                    .border_1()
-                    .border_color(palette.border)
-                    .flex()
-                    .flex_col()
-                    .gap_2()
-                    .child(
-                        self.labeled_field(
-                            "Base URL",
-                            Input::new(&self.local_base_url_input)
-                                .aria_label("Base URL")
-                                .into_any_element(),
-                            palette,
-                        ),
-                    )
-                    .child(
-                        self.labeled_field(
-                            "模型",
-                            Input::new(&self.local_model_input)
-                                .aria_label("本机助手模型")
-                                .into_any_element(),
-                            palette,
-                        ),
-                    )
-                    .child(
-                        self.labeled_field(
-                            "API Key（仅当前内存，不落盘不同步）",
-                            Input::new(&self.local_api_key_input)
-                                .aria_label("API Key")
-                                .into_any_element(),
-                            palette,
-                        ),
-                    )
-                    .child(
-                        div().flex().justify_end().child(
-                            Button::new("local-save-config")
-                                .label("应用配置")
-                                .primary()
-                                .small()
-                                .w_auto()
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.save_local_assistant_config(cx);
-                                    this.local_config_open = false;
-                                })),
-                        ),
-                    ),
-            );
-        }
-
-        if let Some(err) = &self.state.chat_error {
-            body = body.child(
-                div()
-                    .p_3()
-                    .rounded_md()
-                    .bg(palette.surface)
-                    .border_1()
-                    .border_color(palette.danger)
-                    .text_xs()
-                    .text_color(palette.danger)
-                    .child(format!("发送失败（输入草稿已保留）：{err}")),
-            );
-        }
-
-        if self.state.chat_messages.is_empty() {
-            body = body.child(
-                div()
-                    .p_4()
-                    .rounded_md()
-                    .bg(palette.surface)
-                    .border_1()
-                    .border_color(palette.border)
-                    .text_sm()
-                    .text_color(palette.text_muted)
-                    .child("暂无本机私密对话。填写上方 API Key 并应用后即可直接对话。"),
-            );
-        } else {
-            for (index, msg) in self.state.chat_messages.iter().enumerate() {
-                let is_user = msg.role == "user";
-                let content_el: AnyElement = if is_user {
-                    div()
-                        .text_sm()
-                        .text_color(palette.foreground)
-                        .child(msg.content.clone())
-                        .into_any_element()
-                } else {
-                    self.render_markdown_or_text(&format!("local:{index}"), &msg.content)
-                };
-                body = body.child(
-                    div()
-                        .p_3()
-                        .rounded_md()
-                        .bg(if is_user {
-                            palette.selected
-                        } else {
-                            palette.surface
-                        })
-                        .border_1()
-                        .border_color(palette.border)
-                        .flex()
-                        .flex_col()
-                        .min_w_0()
-                        .gap_1()
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(palette.text_muted)
-                                .child(if is_user { "你" } else { "本机助手" }),
-                        )
-                        .child(div().min_w_0().child(content_el)),
-                );
-            }
-        }
-
-        let footer = div()
-            .p_3()
-            .border_t_1()
-            .border_color(palette.border)
-            .bg(palette.surface)
-            .flex()
-            .flex_col()
-            .gap_2()
-            .child(
-                Textarea::new(&self.composer)
-                    .min_h(px(76.))
-                    .aria_label("输入本机私密助手消息"),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .justify_between()
-                    .items_center()
-                    .child(div().text_xs().text_color(palette.text_muted).child(
-                        if self.state.chat_busy {
-                            "正在请求本机直连 API…"
-                        } else {
-                            "仅本机生效 · Enter 发送 · Shift+Enter 换行"
-                        },
-                    ))
-                    .child(
-                        Button::new("local-send-btn")
-                            .label(if self.state.chat_busy {
-                                "等待回复…"
-                            } else {
-                                "发送"
-                            })
-                            .primary()
-                            .small()
-                            .w_auto()
-                            .disabled(self.state.chat_busy || empty)
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.submit_composer(BotIntent::Chat, cx);
-                            })),
-                    ),
-            );
-
-        div()
-            .flex()
-            .flex_col()
-            .size_full()
-            .min_w_0()
-            .child(header)
-            .child(div().flex_1().min_h_0().overflow_y_scrollbar().child(body))
-            .child(footer)
-            .into_any_element()
     }
 
     pub(crate) fn render_uncertain_write_banner(

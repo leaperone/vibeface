@@ -39,7 +39,8 @@ pub(super) fn authorize(
             ensure!(pending, "this proposal already has a decision");
         }
         // The other Node's profile update or initial profile may not have been pulled yet.
-        BotRecord::Question { .. } | BotRecord::Profile { .. } => {}
+        BotRecord::Question { .. } | BotRecord::Profile { .. } | BotRecord::ImportedTurn { .. } => {
+        }
     }
     Ok(())
 }
@@ -98,7 +99,7 @@ pub(super) fn project(db: &Connection, entry: &JournalEntry, record: &BotRecord)
         BotRecord::Question { position, request } => {
             db.execute(
                 "INSERT INTO bot_turns(network_id,bot_id,turn_id,author,call_ref,position,content,created_at_ms) VALUES(?,?,?,?,?,?,?,?)",
-                params![net,bot,turn_id_for(author,request),author,request.call_ref,position,request.content,now],
+                params![net,bot,turn_id_for(author,&request.bot_id,&request.call_ref),author,request.call_ref,position,request.content,now],
             )?;
         }
         BotRecord::Reply {
@@ -154,6 +155,24 @@ pub(super) fn project(db: &Connection, entry: &JournalEntry, record: &BotRecord)
                 ],
             )?;
             ensure!(changed == 1, "proposal is no longer pending");
+        }
+        BotRecord::ImportedTurn { position, request } => {
+            db.execute(
+                "INSERT INTO bot_turns(network_id,bot_id,turn_id,author,call_ref,position,content,created_at_ms,reply,failed,replied_at_ms) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+                params![
+                    net,
+                    bot,
+                    turn_id_for(author, &request.bot_id, &request.call_ref),
+                    author,
+                    request.call_ref,
+                    position,
+                    request.content,
+                    now,
+                    request.reply,
+                    false,
+                    now
+                ],
+            )?;
         }
     }
     Ok(())
@@ -237,6 +256,29 @@ impl Store {
         Ok(seen)
     }
 
+    pub(crate) fn bot_import_status(
+        &self,
+        network: &str,
+        req: &BotImportTurnRequest,
+    ) -> Result<BotImportTurnResponse> {
+        req.validate().map_err(anyhow::Error::msg)?;
+        let mut record = BotRecord::ImportedTurn {
+            position: 1,
+            request: req.clone(),
+        };
+        let mut value = serde_json::to_value(&record)?;
+        if crate::logging::blank_credentials_in(&mut value) {
+            record = serde_json::from_value(value)?;
+        }
+        record.validate(network)?;
+        let stored = self.bot_seen(network, &record)?;
+        Ok(BotImportTurnResponse {
+            bot_id: req.bot_id.clone(),
+            call_ref: req.call_ref.clone(),
+            stored,
+        })
+    }
+
     /// Runs on the single StoreActor writer. Admission, deduplication and append never await.
     pub(crate) fn append_bot(
         &mut self,
@@ -280,6 +322,16 @@ impl Store {
                     |r| Ok((r.get(0)?, r.get(1)?)),
                 )?;
                 ensure!(!busy, "this Bot is already answering on this Node");
+                *position = last.checked_add(1).context("Bot turn limit reached")?;
+            }
+            BotRecord::ImportedTurn { position, request } => {
+                self.bot_profile(network, &request.bot_id)?;
+                let last: i64 = self.connection.query_row(
+                    "SELECT COALESCE(MAX(position),0) FROM bot_turns
+                     WHERE network_id=?1 AND bot_id=?2",
+                    params![network, request.bot_id],
+                    |r| r.get(0),
+                )?;
                 *position = last.checked_add(1).context("Bot turn limit reached")?;
             }
             BotRecord::Decision { .. } | BotRecord::Reply { .. } => {}

@@ -20,11 +20,11 @@ The native app keeps Bot conversations, device identity, and delivery state conn
 
 ## Operating Context
 
-People use the mobile app one-handed and while switching between a Bot conversation, task details, device setup, and recovery. The home list, chat composer, workspace screens, sheets, and native navigation are the primary operating surfaces. The root tabs remain 消息, 任务 and 设置. Pending decisions stay in the task screen, and channels remain reachable through their existing entry paths.
+People use the mobile app one-handed and while switching between a Bot conversation, task details, device setup, and recovery. The home list, chat composer, workspace screens, sheets, and native navigation are the primary operating surfaces. The root tabs are 消息 and 设置. The inbox lists named Bots. Tap a conversation title to switch Bots or choose who replies. The Node uses the Bot's configured provider. The phone can use its own HTTPS model service, either explicitly or when the Node is offline after permission for that Bot. The same conversation continues in either mode. Completed phone exchanges sync as history only. People can review a proposed ticket in a conversation, or open the ticket list from Settings. Settings also holds device management.
 
 ## Capabilities and Constraints
 
-The app supports Bot conversations, tasks, channels, device joining, recovery, settings, attachments, and local/offline state. Account, device, event, attachment, route, and command data stays within the person's network. Unknown write results must be reconciled before retrying. iOS safe-area and reduced-transparency behavior, Android insets and system Back, and 44px/48dp touch targets must remain intact.
+The app supports Bot conversations, tickets, device joining, recovery, settings, sharing, and local/offline state. Account, device, event, attachment, route, and command data stays within the person's network. Unknown write results must be reconciled before retrying. iOS safe-area and reduced-transparency behavior, Android insets and system Back, and 44px/48dp touch targets must remain intact.
 
 ## Brand Commitments
 

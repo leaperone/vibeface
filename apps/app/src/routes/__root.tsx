@@ -6,6 +6,7 @@ import { registerShell } from '@/lib/offline'
 import { webPlatform } from '@/lib/platform'
 import { themeScript } from '@/lib/theme'
 import { installValidityMessages } from '@/lib/validity'
+import { DirectBotsProvider } from '@/features/bots/direct-bots-context'
 import { HeadContent,Outlet,Scripts,createRootRoute } from '@tanstack/react-router'
 import { BotsProvider } from '@vibeface/client/bots-context.tsx'
 import { DeviceProvider } from '@vibeface/client/identity/context.tsx'
@@ -56,7 +57,11 @@ function AppNotFound() {
 function RootLayout() {
   return (
     <DeviceProvider platform={webPlatform}>
-      <BotsProvider><Outlet /></BotsProvider>
+      <BotsProvider>
+        <DirectBotsProvider>
+          <Outlet />
+        </DirectBotsProvider>
+      </BotsProvider>
       <Toaster />
     </DeviceProvider>
   )

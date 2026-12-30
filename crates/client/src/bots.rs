@@ -4,10 +4,10 @@ use anyhow::{Context as _, Result};
 #[cfg(test)]
 use serde_json::json;
 pub use vibeface_protocol::bots::{
-    ALLOWED_BOT_AGENTS, BotCreateRequest, BotDecideRequest, BotDecision, BotGetRequest, BotIntent,
-    BotListRequest, BotListResponse, BotMessage, BotProfile, BotProposal, BotRole, BotSendRequest,
-    BotThread, BotUpdateRequest, DEFAULT_BOT_AGENT, ProposalState, TicketDraft, is_valid_bot_agent,
-    validate_bot_agent,
+    ALLOWED_BOT_AGENTS, BotCreateRequest, BotDecideRequest, BotDecision, BotGetRequest,
+    BotImportTurnRequest, BotImportTurnResponse, BotIntent, BotListRequest, BotListResponse,
+    BotMessage, BotProfile, BotProposal, BotRole, BotSendRequest, BotThread, BotUpdateRequest,
+    DEFAULT_BOT_AGENT, ProposalState, TicketDraft, is_valid_bot_agent, validate_bot_agent,
 };
 
 impl Client {
@@ -85,6 +85,43 @@ impl Client {
         serde_json::from_value(value).context(vibeface_protocol::OutcomeUnknown(
             "invalid bot_send response; check the original request".into(),
         ))
+    }
+
+    pub async fn bot_import_turn(
+        &self,
+        req: &BotImportTurnRequest,
+    ) -> Result<BotImportTurnResponse> {
+        req.validate().map_err(anyhow::Error::msg)?;
+        let value = self
+            .rpc("bot_import_turn", serde_json::to_value(req)?)
+            .await?;
+        let ack: BotImportTurnResponse =
+            serde_json::from_value(value).context(vibeface_protocol::OutcomeUnknown(
+                "invalid import receipt; check bot import-status".into(),
+            ))?;
+        if !ack.stored || ack.bot_id != req.bot_id || ack.call_ref != req.call_ref {
+            return Err(vibeface_protocol::OutcomeUnknown(
+                "unconfirmed import; check bot import-status".into(),
+            )
+            .into());
+        }
+        Ok(ack)
+    }
+
+    pub async fn bot_import_status(
+        &self,
+        req: &BotImportTurnRequest,
+    ) -> Result<BotImportTurnResponse> {
+        req.validate().map_err(anyhow::Error::msg)?;
+        let value = self
+            .rpc("bot_import_status", serde_json::to_value(req)?)
+            .await?;
+        let ack: BotImportTurnResponse = serde_json::from_value(value)?;
+        anyhow::ensure!(
+            ack.bot_id == req.bot_id && ack.call_ref == req.call_ref,
+            "import receipt mismatch"
+        );
+        Ok(ack)
     }
 
     pub async fn bot_decide(&self, req: BotDecideRequest) -> Result<BotThread> {

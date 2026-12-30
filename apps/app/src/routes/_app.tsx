@@ -1,3 +1,4 @@
+import { canUseOfflineBotHome } from '@/features/bots/offline-access'
 import { TicketsShell } from '@/features/tickets/tickets-shell'
 import { createFileRoute, Navigate, Outlet, useRouterState } from '@tanstack/react-router'
 import { accessOf } from '@vibeface/client/identity/access.ts'
@@ -9,9 +10,25 @@ import { Loader2 } from 'lucide-react'
 export const Route = createFileRoute('/_app')({ component: AppLayout })
 
 function AppLayout() {
-  const { ready, phase, entries, initialInvitation, joining, link, disconnect, retryNow } = useDevice()
-  const returnTo = useRouterState({
-    select: (state) => (state.location.pathname === '/connect' ? null : state.location.href),
+  const {
+    ready,
+    phase,
+    entries,
+    initialInvitation,
+    joining,
+    recovery,
+    recovered,
+    identity,
+    displayScope,
+    link,
+    disconnect,
+    retryNow,
+  } = useDevice()
+  const { pathname, returnTo } = useRouterState({
+    select: (state) => ({
+      pathname: state.location.pathname,
+      returnTo: state.location.pathname === '/connect' ? null : state.location.href,
+    }),
   })
   const access = accessOf({
     ready: Boolean(ready),
@@ -27,7 +44,20 @@ function AppLayout() {
     return <Navigate to="/connect" search={returnTo === '/' ? {} : { redirect: returnTo }} replace />
   }
 
-  if (!ready) {
+  const allowOfflineHome = canUseOfflineBotHome({
+    pathname,
+    ready: Boolean(ready),
+    accessKind: access.kind,
+    phase,
+    savedEntries: entries.length,
+    joining: Boolean(joining),
+    recovery: Boolean(recovery),
+    recovered: Boolean(recovered),
+    identityDeviceId: identity?.deviceId ?? null,
+    displayScope,
+  })
+
+  if (!ready && !allowOfflineHome) {
     return (
       <div className="flex min-h-dvh items-center justify-center p-6">
         <EmptyState

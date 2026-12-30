@@ -2052,7 +2052,7 @@ export function createBotsStore(options: BotsStoreOptions = {}): BotsStore {
             pendingRequest: uncertain ? request : null,
             error: uncertain
               ? `${botErrorMessage(error, request.decision === 'dispatch' ? '派发工单' : '忽略提议')}请先刷新，查看草稿处理结果。`
-              : botErrorMessage(error, request.decision === 'dispatch' ? '派发工单' : '忽略提议'),
+              : request.decision === 'dispatch' ? '工单创建失败。' : botErrorMessage(error, '忽略提议'),
             uncertain,
             reconciled: false,
             reconciling: false,

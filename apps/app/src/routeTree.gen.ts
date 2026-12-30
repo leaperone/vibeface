@@ -13,7 +13,6 @@ import { Route as AppRouteImport } from './routes/_app'
 import { Route as ConnectRouteImport } from './routes/connect'
 import { Route as JoinRouteImport } from './routes/join'
 import { Route as AppIndexRouteImport } from './routes/_app/index'
-import { Route as AppChatRouteImport } from './routes/_app/chat'
 import { Route as AppSettingsRouteImport } from './routes/_app/settings'
 import { Route as AppDevicesIndexRouteImport } from './routes/_app/devices.index'
 import { Route as AppDevicesDeviceIdRouteImport } from './routes/_app/devices.$deviceId'
@@ -38,11 +37,6 @@ const JoinRoute = JoinRouteImport.update({
 const AppIndexRoute = AppIndexRouteImport.update({
   id: '/',
   path: '/',
-  getParentRoute: () => AppRoute,
-} as any)
-const AppChatRoute = AppChatRouteImport.update({
-  id: '/chat',
-  path: '/chat',
   getParentRoute: () => AppRoute,
 } as any)
 const AppSettingsRoute = AppSettingsRouteImport.update({
@@ -80,7 +74,6 @@ export interface FileRoutesByFullPath {
   '/': typeof AppIndexRoute
   '/connect': typeof ConnectRoute
   '/join': typeof JoinRoute
-  '/chat': typeof AppChatRoute
   '/settings': typeof AppSettingsRoute
   '/devices/$deviceId': typeof AppDevicesDeviceIdRoute
   '/settings/logs': typeof AppSettingsLogsRoute
@@ -91,7 +84,6 @@ export interface FileRoutesByFullPath {
 export interface FileRoutesByTo {
   '/connect': typeof ConnectRoute
   '/join': typeof JoinRoute
-  '/chat': typeof AppChatRoute
   '/settings': typeof AppSettingsRoute
   '/': typeof AppIndexRoute
   '/devices/$deviceId': typeof AppDevicesDeviceIdRoute
@@ -105,7 +97,6 @@ export interface FileRoutesById {
   '/_app': typeof AppRouteWithChildren
   '/connect': typeof ConnectRoute
   '/join': typeof JoinRoute
-  '/_app/chat': typeof AppChatRoute
   '/_app/settings': typeof AppSettingsRoute
   '/_app/': typeof AppIndexRoute
   '/_app/devices/$deviceId': typeof AppDevicesDeviceIdRoute
@@ -120,7 +111,6 @@ export interface FileRouteTypes {
     | '/'
     | '/connect'
     | '/join'
-    | '/chat'
     | '/settings'
     | '/devices/$deviceId'
     | '/settings/logs'
@@ -131,7 +121,6 @@ export interface FileRouteTypes {
   to:
     | '/connect'
     | '/join'
-    | '/chat'
     | '/settings'
     | '/'
     | '/devices/$deviceId'
@@ -144,7 +133,6 @@ export interface FileRouteTypes {
     | '/_app'
     | '/connect'
     | '/join'
-    | '/_app/chat'
     | '/_app/settings'
     | '/_app/'
     | '/_app/devices/$deviceId'
@@ -188,13 +176,6 @@ declare module '@tanstack/react-router' {
       path: '/'
       fullPath: '/'
       preLoaderRoute: typeof AppIndexRouteImport
-      parentRoute: typeof AppRoute
-    }
-    '/_app/chat': {
-      id: '/_app/chat'
-      path: '/chat'
-      fullPath: '/chat'
-      preLoaderRoute: typeof AppChatRouteImport
       parentRoute: typeof AppRoute
     }
     '/_app/settings': {
@@ -243,7 +224,6 @@ declare module '@tanstack/react-router' {
 }
 
 interface AppRouteChildren {
-  AppChatRoute: typeof AppChatRoute
   AppSettingsRoute: typeof AppSettingsRoute
   AppIndexRoute: typeof AppIndexRoute
   AppDevicesDeviceIdRoute: typeof AppDevicesDeviceIdRoute
@@ -254,7 +234,6 @@ interface AppRouteChildren {
 }
 
 const AppRouteChildren: AppRouteChildren = {
-  AppChatRoute: AppChatRoute,
   AppSettingsRoute: AppSettingsRoute,
   AppIndexRoute: AppIndexRoute,
   AppDevicesDeviceIdRoute: AppDevicesDeviceIdRoute,
