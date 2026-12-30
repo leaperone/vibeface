@@ -38,9 +38,9 @@ import {
   type RpcCaller,
   type TicketSummary,
 } from '@vibeface/client/tickets.ts'
-import { router } from 'expo-router'
+import { router, usePreventRemove } from 'expo-router'
 import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
-import { View } from 'react-native'
+import { Alert, View } from 'react-native'
 import { NodePicker } from './node-picker'
 
 interface MobileProposalCardProps {
@@ -95,6 +95,16 @@ export function MobileProposalCard({
     agent: proposal.draft.agent,
     model: proposal.draft.model ?? null,
   }))
+  const initialDraft = useRef(localDraft)
+  const hasEdits = (Object.keys(initialDraft.current) as (keyof TicketDraft)[]).some(
+    field => initialDraft.current[field] !== localDraft[field],
+  )
+  usePreventRemove(proposal.state === 'pending' && hasEdits && !decisionState.busy && !decisionState.uncertain, ({ repeat }) => {
+    Alert.alert('放弃工单修改？', '离开对话会丢失这张工单尚未提交的修改。', [
+      { text: '继续编辑', style: 'cancel' },
+      { text: '放弃修改', style: 'destructive', onPress: () => { setDraft(initialDraft.current); repeat() } },
+    ])
+  })
   const draft = proposalDraftForReview(localDraft, decisionState)
   const [validationError, setValidationError] = useState<string | null>(null)
   const [ticketBusy, setTicketBusy] = useState(false)

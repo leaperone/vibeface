@@ -8,6 +8,8 @@ type Session = {
   pending: Turn | null
   error: string | null
   destination: string | null
+  draftTarget?: string
+  node?: { targetNode?: string; nodeAgent?: string }
 }
 const empty: Session = { messages: [], draft: '', pending: null, error: null, destination: null }
 const LocalSession = createContext<[Session, Dispatch<SetStateAction<Session>>] | null>(null)

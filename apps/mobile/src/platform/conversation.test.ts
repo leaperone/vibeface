@@ -18,6 +18,7 @@ function local() {
   const hooks = hookHarness(true)
   let data = { messages: [], pending: null, draft: '', error: null, destination: null }
   const calls: ChatMessage[][] = []
+  const modes: string[] = []
   const load = moduleLoader(createContext({}), name => {
     if (name === 'react') return hooks.react
     if (name === 'react/jsx-runtime') return { jsx, jsxs: jsx }
@@ -31,7 +32,7 @@ function local() {
     if (name === '@vibeface/client/identity/context.tsx') return { useDevice: () => ({ ready: {} }) }
     if (name === '@/platform/assistant-key') return {
       loadAssistantKey: async () => ({ apiBaseUrl: 'https://example.com', apiModel: 'test' }),
-      assistantRequest: async () => ({}),
+      assistantRequest: async ({ mode }: { mode: string }) => { modes.push(mode); return {} },
     }
     if (name === '@vibeface/client/assistant-chat.ts') return {
       DEFAULT_ASSISTANT_CONFIG,
@@ -53,7 +54,13 @@ function local() {
   function composer() { return render().find(item => item.type === 'ChatComposer')!.props }
   function settings() { render().find(item => item.type === 'Screen')!.props.options.headerRight().props.onPress() }
   render()
-  return { render, composer, settings, calls, session: () => data }
+  function switchToNode() {
+    settings()
+    render().find(item => item.type === 'Segmented')!.props.onChange('node_agent')
+    settings()
+  }
+  async function reopen() { hooks.remount(); render(); await tick() }
+  return { render, composer, settings, calls, modes, session: () => data, switchToNode, reopen }
 }
 
 test('a configured assistant opens in chat, guards double taps, and sends only message text and roles', async () => {
@@ -70,9 +77,7 @@ test('a configured assistant opens in chat, guards double taps, and sends only m
   assert.equal(JSON.stringify(app.calls[0]), '[{"role":"user","content":"hello"}]')
   assert.equal(app.session().messages.length, 2)
   assert.equal(app.composer().value, '')
-  app.settings()
-  app.render().find(item => item.type === 'Segmented')!.props.onChange('node_agent')
-  app.settings()
+  app.switchToNode()
   app.composer().onChangeText('another question')
   assert.equal(app.composer().canSend, false)
   app.composer().onSend()
@@ -115,4 +120,48 @@ test('a local draft survives navigation but a late reply cannot cross a network 
   render()
   update((prev: object) => ({ ...prev, draft: 'late reply' }))
   assert.equal(render()[0].draft, '')
+})
+
+test('a node draft keeps its destination across switching away, including after the first request fails', async () => {
+  const app = local()
+  await tick()
+  app.switchToNode()
+  app.composer().onChangeText('fail')
+  await app.reopen()
+  assert.equal(app.composer().value, 'fail')
+  app.composer().onSend()
+  await tick()
+  await app.reopen()
+  assert.equal(app.composer().value, 'fail')
+  app.composer().onSend()
+  await tick()
+  assert.deepEqual(app.modes, ['node_agent', 'node_agent'])
+})
+
+test('changing the destination of an unsent draft requires confirmation', async () => {
+  const app = local()
+  await tick()
+  app.composer().onChangeText('private')
+  app.switchToNode()
+  assert.equal(app.composer().canSend, false)
+  app.composer().onSend()
+  await tick()
+  assert.equal(app.calls.length, 0)
+})
+
+test('the node message limit stops the next request and leaves the draft available', async () => {
+  const app = local()
+  await tick()
+  app.switchToNode()
+  for (let i = 0; i < 32; i++) {
+    app.composer().onChangeText('hello')
+    app.composer().onSend()
+    await tick()
+  }
+  app.composer().onChangeText('keep this')
+  assert.equal(app.composer().canSend, false)
+  app.composer().onSend()
+  await tick()
+  assert.equal(app.calls.length, 32)
+  assert.equal(app.composer().value, 'keep this')
 })

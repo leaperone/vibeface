@@ -18,7 +18,7 @@ import { SafeAreaView } from 'react-native-safe-area-context'
 function LocalAssistant() {
   const [{ messages, draft, pending, error }] = useLocalSession()
   const last = messages.at(-1)
-  const preview = pending ? '正在思考…' : error ? '发送失败，草稿已保留' : draft.trim() ? '有未发送的草稿' : last ? '继续本机对话' : '临时对话，不同步到其他设备'
+  const preview = pending ? '正在思考…' : error ? '未收到回复，草稿已保留' : draft.trim() ? '有未发送的草稿' : last ? '继续本机对话' : '临时对话，不同步到其他设备'
   return (
     <Pressable accessibilityRole="button" onPress={() => router.push('/chat')}
       className="min-h-16 flex-row items-center gap-3 rounded-control px-3 py-3 active:bg-surface-muted">
