@@ -2,22 +2,39 @@ import { Button } from '@/components/arc/button'
 import { Skeleton } from '@/components/arc/feedback'
 import { Icon } from '@/components/arc/icon'
 import { PopoverPanel } from '@/components/arc/popover'
-import { ChatComposer, ChatLayout, ChatMessageRow, ConversationTitle, requestPhoneModeConsent } from '@/features/chat/conversation'
 import { AlertPanel } from '@/components/arc/surface'
 import { Text } from '@/components/arc/text'
 import { BotFace, ScreenFaces } from '@/components/bot-face'
-import { useWorkspace } from '@/data/context'
 import { OfflineBar } from '@/components/connection-pill'
-import { botSettingsExitAction, ticketDraftAvailability } from '@/features/bots/bot-settings-state'
-import { activeDraftTarget, draftNeedsConfirmation, nodeCanReply, phoneReplies, sameDraftTarget, type DraftTarget } from '@vibeface/client/bot-history.ts'
-import { askPhone, usePhoneBots } from '@/features/bots/phone-context'
+import { toast } from '@/components/kit'
+import { useWorkspace } from '@/data/context'
 import { MobileBotForm, type MobileBotFormHandle, type MobileBotFormStatus, type MobileBotFormValues } from '@/features/bots/bot-form'
+import { botSettingsExitAction, ticketDraftAvailability } from '@/features/bots/bot-settings-state'
+import { askPhone, usePhoneBots } from '@/features/bots/phone-context'
 import { MobileProposalCard } from '@/features/bots/proposal-card'
+import {
+  MessageActionSheet,
+  PinnedMessagesModal,
+  PinnedStrip,
+} from '@/features/chat/bot-im-overlays'
+import {
+  createPinStore,
+  formatQuoteForDraft,
+  isEphemeralMessageId,
+  pinScopeKey,
+  resolvePinnedMessage,
+  type PinScope,
+  type PinnedMessageRecord,
+} from '@/features/chat/bot-im-pins'
+import { useBotTimeline } from '@/features/chat/use-bot-timeline'
+import { ChatComposer, ChatLayout, ChatMessageRow, ConversationTitle, requestPhoneModeConsent } from '@/features/chat/conversation'
 import { listTime, showMessageTime } from '@/lib/time'
 import { cn } from '@/lib/utils'
+import { storage } from '@/platform/storage'
 import type { Mood } from '@vibeface/client/avatar/face.ts'
 import { moodOf } from '@vibeface/client/avatar/mood.ts'
-import { BOT_AGENT_LABELS, isBotAgent, type TicketDraft } from '@vibeface/client/bots.ts'
+import { activeDraftTarget, draftNeedsConfirmation, nodeCanReply, phoneReplies, sameDraftTarget, type DraftTarget } from '@vibeface/client/bot-history.ts'
+import { BOT_AGENT_LABELS, isBotAgent, type BotMessage, type TicketDraft } from '@vibeface/client/bots.ts'
 import { useBots } from '@vibeface/client/bots-context.tsx'
 import {
   emptyComposerState,
@@ -25,16 +42,20 @@ import {
   emptyThreadState,
 } from '@vibeface/client/bots-store.ts'
 import { useDevice } from '@vibeface/client/identity/context.tsx'
+import { useClipboardAction } from '@/lib/use-clipboard'
+import * as Haptics from 'expo-haptics'
 import { Stack, useFocusEffect, useLocalSearchParams, usePreventRemove, useRouter } from 'expo-router'
 import {
   ArrowDown,
+  ArrowUp,
   ClipboardList,
   Ellipsis,
   Plus,
   ScrollText,
+  Undo2,
   X,
 } from 'lucide-react-native'
-import { useCallback, useEffect, useRef, useState, type ComponentRef } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState, type ComponentRef } from 'react'
 import {
   ActionSheetIOS,
   Alert,
@@ -43,18 +64,18 @@ import {
   Modal,
   Platform,
   Pressable,
-  type TextInput,
   RefreshControl,
   ScrollView,
+  Share,
   View,
-  type LayoutChangeEvent,
-  type NativeScrollEvent,
-  type NativeSyntheticEvent,
+  type AccessibilityActionEvent,
+  type AccessibilityActionInfo,
+  type TextInput,
 } from 'react-native'
 import { useReducedMotion } from 'react-native-reanimated'
 import { SafeAreaView, useSafeAreaInsets } from 'react-native-safe-area-context'
 
-const NEAR_BOTTOM_THRESHOLD_PX = 96
+const pinStore = createPinStore(storage)
 
 const QUICK_PROMPTS = {
   project: [
@@ -68,11 +89,16 @@ const QUICK_PROMPTS = {
 } as const
 
 export default function BotThreadScreen() {
+  const { networkId, deviceId } = useWorkspace()
+  const { botId } = useLocalSearchParams<{ botId: string }>()
+  const scope = JSON.stringify([networkId, deviceId, botId])
+  return <BotConversation key={scope} botId={botId} scopeKey={scope} pinScope={{ networkId, deviceId, botId }} />
+}
+
+function BotConversation({ botId, scopeKey, pinScope }: { botId: string; scopeKey: string; pinScope: PinScope }) {
   const router = useRouter()
-  const workspace = useWorkspace()
   const insets = useSafeAreaInsets()
   const reduced = useReducedMotion()
-  const { botId } = useLocalSearchParams<{ botId: string }>()
   const { ready } = useDevice()
   const { state, store } = useBots()
   const phone = usePhoneBots()
@@ -89,26 +115,15 @@ export default function BotThreadScreen() {
   const formRef = useRef<MobileBotFormHandle | null>(null)
   const input = useRef<ComponentRef<typeof TextInput>>(null)
 
-  // Long chat scroll management state & refs.
-  const scrollRef = useRef<ComponentRef<typeof ScrollView> | null>(null)
-  const layoutHeightRef = useRef(0)
-  const contentHeightRef = useRef(0)
-  const scrollOffsetRef = useRef(0)
-  const nearBottomRef = useRef(true)
-  const positionedScopeRef = useRef<string | null>(null)
-  const lastHeadIdRef = useRef<string | null>(null)
-  const lastTailIdRef = useRef<string | null>(null)
-  const lastPendingRef = useRef<string | null>(null)
-  const prependAnchorRef = useRef<{
-    contentHeight: number
-    offsetY: number
-    prevHeadId: string | null
-  } | null>(null)
+  const canPin = Boolean(pinScopeKey(pinScope))
+  const clipboard = useClipboardAction(scopeKey)
   const sendInFlightRef = useRef(false)
-  const [isNearBottom, setIsNearBottom] = useState(true)
-  const [hasUnreadBelow, setHasUnreadBelow] = useState(false)
 
-  const scopeKey = botId ? JSON.stringify([workspace.networkId, workspace.deviceId, botId]) : null
+  const [actionMessage, setActionMessage] = useState<BotMessage | null>(null)
+  const [selecting, setSelecting] = useState(false)
+  const [pins, setPins] = useState<PinnedMessageRecord[]>(() => pinStore.load(pinScope))
+  const [activePinIndex, setActivePinIndex] = useState(0)
+  const [pinsModalOpen, setPinsModalOpen] = useState(false)
 
   const rpc = useCallback(
     (method: string, params: Record<string, unknown>) => ready!.rpc(method, params),
@@ -118,12 +133,7 @@ export default function BotThreadScreen() {
   useEffect(() => {
     setEditing(Boolean(phone?.settings.has(botId)))
     setPlusOpen(false)
-    positionedScopeRef.current = null
-    prependAnchorRef.current = null
-    nearBottomRef.current = true
-    setIsNearBottom(true)
-    setHasUnreadBelow(false)
-  }, [scopeKey, phone?.settings, botId])
+  }, [phone?.settings, botId])
 
   useEffect(() => {
     if (botId) {
@@ -203,100 +213,13 @@ export default function BotThreadScreen() {
   const updateState = botId ? state.updateStateByBot[botId] : undefined
 
   const messages = local?.messages ?? thread?.messages ?? []
-  const firstMsgId = messages[0]?.message_id ?? null
-  const lastMsgId = messages.length > 0 ? messages[messages.length - 1].message_id : null
+  const settingsVisible = Boolean(editing && activeBot)
 
-  const scrollToLatest = useCallback((animated = true) => {
-    scrollRef.current?.scrollToEnd({ animated })
-    nearBottomRef.current = true
-    setIsNearBottom(true)
-    setHasUnreadBelow(false)
-  }, [])
-
-  const handleLayout = useCallback((event: LayoutChangeEvent) => {
-    const height = event.nativeEvent.layout.height
-    if (layoutHeightRef.current && height < layoutHeightRef.current && nearBottomRef.current && input.current?.isFocused()) {
-      scrollRef.current?.scrollToEnd({ animated: false })
-    }
-    layoutHeightRef.current = height
-  }, [])
-
-  const handleScroll = useCallback((event: NativeSyntheticEvent<NativeScrollEvent>) => {
-    const { contentOffset, contentSize, layoutMeasurement } = event.nativeEvent
-    scrollOffsetRef.current = contentOffset.y
-    contentHeightRef.current = contentSize.height
-    layoutHeightRef.current = layoutMeasurement.height
-    const distance = contentSize.height - contentOffset.y - layoutMeasurement.height
-    const near = distance <= NEAR_BOTTOM_THRESHOLD_PX
-    nearBottomRef.current = near
-    setIsNearBottom(near)
-    if (near) setHasUnreadBelow(false)
-  }, [])
-
-  const handleContentSizeChange = useCallback(
-    (_width: number, nextHeight: number) => {
-      contentHeightRef.current = nextHeight
-      if (!scopeKey || (!thread && !lastMsgId)) return
-
-      // Initial open: position on latest message immediately.
-      if (positionedScopeRef.current !== scopeKey) {
-        positionedScopeRef.current = scopeKey
-        lastHeadIdRef.current = firstMsgId
-        lastTailIdRef.current = lastMsgId
-        lastPendingRef.current = thread?.pending ?? null
-        prependAnchorRef.current = null
-        scrollRef.current?.scrollToEnd({ animated: false })
-        nearBottomRef.current = true
-        setIsNearBottom(true)
-        setHasUnreadBelow(false)
-        return
-      }
-
-      // Preserve viewport position when older messages are prepended.
-      if (prependAnchorRef.current && firstMsgId !== prependAnchorRef.current.prevHeadId) {
-        const anchor = prependAnchorRef.current
-        const delta = Math.max(0, nextHeight - anchor.contentHeight)
-        const targetY = Math.max(0, anchor.offsetY + delta)
-        scrollRef.current?.scrollTo({ y: targetY, animated: false })
-        scrollOffsetRef.current = targetY
-        const distance = nextHeight - targetY - layoutHeightRef.current
-        const near = distance <= NEAR_BOTTOM_THRESHOLD_PX
-        nearBottomRef.current = near
-        setIsNearBottom(near)
-        prependAnchorRef.current = null
-        lastHeadIdRef.current = firstMsgId
-      }
-    },
-    [scopeKey, thread, firstMsgId, lastMsgId],
-  )
-
-  // Follow new messages / pending only when already near bottom; otherwise surface unread jump button.
-  useEffect(() => {
-    if (!scopeKey || positionedScopeRef.current !== scopeKey) return
-    const tailAdvanced =
-      lastMsgId !== lastTailIdRef.current ||
-      Boolean(thread?.pending && thread.pending !== lastPendingRef.current)
-    if (tailAdvanced) {
-      if (nearBottomRef.current) {
-        scrollRef.current?.scrollToEnd({ animated: true })
-        setHasUnreadBelow(false)
-      } else {
-        setHasUnreadBelow(true)
-      }
-      lastTailIdRef.current = lastMsgId
-      lastPendingRef.current = thread?.pending ?? null
-    }
-  }, [scopeKey, thread, lastMsgId, thread?.pending])
-
-  async function handleLoadOlder() {
-    if (!botId || threadState.loadingOlder) return
-    prependAnchorRef.current = {
-      contentHeight: contentHeightRef.current,
-      offsetY: scrollOffsetRef.current,
-      prevHeadId: firstMsgId,
-    }
-    await store.loadOlderMessages(botId)
-  }
+  const timeline = useBotTimeline({
+    botId, scope: scopeKey, hidden: settingsVisible, reduced, messages, store, history: phone?.history,
+  })
+  const scrollControls = timeline.controls
+  const pinnedIds = useMemo(() => new Set(pins.map(pin => resolvePinnedMessage(pin, messages)?.message_id)), [pins, messages])
 
   async function handleUpdate(values: MobileBotFormValues, revision?: string) {
     if (!activeBot || !state.connected) return
@@ -336,17 +259,18 @@ export default function BotThreadScreen() {
     sendInFlightRef.current = true
     try {
       if (direct) {
-        const sent = activeBot ? await phone?.history.send(activeBot, thread, askPhone) : false
-        if (sent) scrollToLatest(true)
+        if (!activeBot) return
+        timeline.send()
+        await phone?.history.send(activeBot, thread, askPhone)
         return
       }
       if (local?.pending) return
       if (ticketMode) {
         if (!nodeDraft.uncertain && phone && !phone.history.saveTicketDraft(botId, '')) return
+        timeline.send()
         const sent = await store.sendMessage(botId)
         if (sent) {
           store.setDraftIntent(botId, 'chat')
-          scrollToLatest(true)
         } else if (store.getState().composers[botId]?.text === composer.text && !store.getState().composers[botId]?.uncertain) {
           phone?.history.saveTicketDraft(botId, composer.text)
         }
@@ -357,14 +281,12 @@ export default function BotThreadScreen() {
         if (phone && !phone.history.clearDraft(botId)) return
         store.setDraftText(botId, composer.text)
       }
+      timeline.send()
       const sent = await store.sendMessage(botId)
       const after = store.getState()
       const result = after.composers[botId]
       if (!sent && phone && after.networkId === state.networkId && !result?.uncertain && result?.text === composer.text) {
         phone.history.draft(botId, composer.text, { kind: 'node' })
-      }
-      if (sent) {
-        scrollToLatest(true)
       }
     } finally {
       sendInFlightRef.current = false
@@ -446,6 +368,116 @@ export default function BotThreadScreen() {
 
   const now = Date.now()
   const composerLocked = Boolean(local?.unsaved) || composer.sending || composer.uncertain || composer.reconciling
+  const canQuoteMessage = Boolean(botId) && !ticketMode && !composerLocked
+  const quoteDisabledReason = ticketMode
+    ? '工单草稿模式下不可引用'
+    : composerLocked
+      ? '当前无法编辑草稿'
+      : undefined
+  const botDisplayName = activeBot?.name ?? 'Bot'
+
+  function openMessageActions(message: BotMessage) {
+    Keyboard.dismiss()
+    void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium).catch(() => {})
+    setSelecting(false)
+    setActionMessage(message)
+  }
+
+  async function handleCopyMessage(message: BotMessage) {
+    setActionMessage(null)
+    if (await clipboard.copy(message.content)) toast('已复制消息', 'success')
+  }
+
+  useEffect(() => {
+    if (clipboard.error) toast(clipboard.error, 'danger')
+  }, [clipboard.error])
+
+  function handleSelectText(message: BotMessage) {
+    setSelecting(true)
+    setActionMessage(message)
+  }
+
+  function handleQuoteMessage(message: BotMessage) {
+    if (!canQuoteMessage) return
+    const authorLabel =
+      message.role === 'user' ? '你' : message.role === 'error' ? '回复异常' : botDisplayName
+    const nextDraft = formatQuoteForDraft(composer.text, message.content, authorLabel)
+    setText(nextDraft)
+    setActionMessage(null)
+    requestAnimationFrame(() => input.current?.focus())
+  }
+
+  function handleTogglePin(message: BotMessage) {
+    if (!canPin || isEphemeralMessageId(message.message_id)) return
+    timeline.cancelSearch()
+    const result = pinStore.toggle(pinScope, message, messages)
+    setActionMessage(null)
+    if (!result.persisted) {
+      toast('无法保存置顶，请检查手机存储', 'danger')
+      return
+    }
+    setPins(result.pins)
+    setActivePinIndex(0)
+    void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light).catch(() => {})
+    toast(result.pinned ? '已置顶消息' : '已取消置顶', 'success')
+  }
+
+  function handleUnpinKey(pinKey: string) {
+    if (!canPin) return
+    timeline.cancelSearch()
+    const result = pinStore.remove(pinScope, pinKey)
+    if (!result.persisted) {
+      toast('无法更新置顶列表，请检查手机存储', 'danger')
+      return
+    }
+    setPins(result.pins)
+    setActivePinIndex((prev) => (result.pins.length === 0 ? 0 : prev % result.pins.length))
+    if (result.pins.length === 0) setPinsModalOpen(false)
+    toast('已取消置顶', 'neutral')
+  }
+
+  async function handleShareMessage(message: BotMessage) {
+    setActionMessage(null)
+    if (!message.content.trim()) return
+    try {
+      await Share.share({ message: message.content })
+    } catch {
+      toast('分享失败，请重试', 'danger')
+    }
+  }
+
+  async function navigateToPin(pin: PinnedMessageRecord) {
+    setPinsModalOpen(false)
+    if (timeline.locating === pin.key) {
+      timeline.cancelSearch()
+      return
+    }
+    if (await timeline.locate(pin)) {
+      const index = pins.findIndex(p => p.key === pin.key)
+      setActivePinIndex((index + 1) % pins.length)
+    }
+  }
+
+  function handleMessageAccessibilityAction(message: BotMessage, event: AccessibilityActionEvent) {
+    switch (event.nativeEvent.actionName) {
+      case 'activate':
+        openMessageActions(message)
+        break
+      case 'copy':
+        void handleCopyMessage(message)
+        break
+      case 'selectText':
+        handleSelectText(message)
+        break
+      case 'quote':
+        handleQuoteMessage(message)
+        break
+      case 'togglePin':
+        handleTogglePin(message)
+        break
+    }
+  }
+
   const ticketAction = ticketDraftAvailability({
     connected: state.connected,
     unsaved: Boolean(local?.unsaved),
@@ -553,15 +585,25 @@ export default function BotThreadScreen() {
           </ScrollView>
         ) : null}
         {/* Keep proposal edits and scroll position mounted while settings cover the conversation. */}
-        <View style={{ flex: 1, display: editing && activeBot ? 'none' : 'flex' }}>
+        <View style={{ flex: 1, display: settingsVisible ? 'none' : 'flex' }}>
           <ScreenFaces>
+            <PinnedStrip
+              pins={pins}
+              activeIndex={activePinIndex}
+              messages={messages}
+              locatingKey={timeline.locating}
+              now={now}
+              onPressActive={(pin) => void navigateToPin(pin)}
+              onOpenList={() => { Keyboard.dismiss(); setPinsModalOpen(true) }}
+            />
             <View className="relative flex-1">
               <ScrollView
-                ref={scrollRef}
+                {...timeline.scrollProps}
                 className="flex-1"
                 contentContainerClassName={cn(
                   'w-full max-w-3xl self-center gap-4 px-4 pb-5 pt-4',
                   showEmpty && 'grow justify-center',
+                  messages.length > 0 && 'pb-16',
                 )}
                 keyboardDismissMode="interactive"
                 keyboardShouldPersistTaps="handled"
@@ -576,10 +618,6 @@ export default function BotThreadScreen() {
                     />
                   ) : undefined
                 }
-                onLayout={handleLayout}
-                onScroll={handleScroll}
-                scrollEventThrottle={16}
-                onContentSizeChange={handleContentSizeChange}
               >
                 {threadState.replicaLagging ? (
                   <AlertPanel>
@@ -601,13 +639,21 @@ export default function BotThreadScreen() {
                     <Button
                       variant="secondary"
                       size="sm"
-                      onPress={() => void handleLoadOlder()}
+                      onPress={() => void timeline.loadOlder()}
                       disabled={threadState.loadingOlder}
                     >
-                      <Text>{threadState.loadingOlder ? '加载更早消息中…' : '加载更早消息'}</Text>
+                      <Text>
+                        {threadState.loadingOlder
+                          ? '加载更早消息中…'
+                          : threadState.olderError
+                            ? '重试加载更早消息'
+                            : '加载更早消息'}
+                      </Text>
                     </Button>
                     {threadState.olderError ? (
-                      <Text className="text-xs text-danger">{threadState.olderError}</Text>
+                      <Text role="alert" className="text-center text-xs text-danger">
+                        {threadState.olderError}
+                      </Text>
                     ) : null}
                   </View>
                 ) : null}
@@ -660,10 +706,42 @@ export default function BotThreadScreen() {
                   </View>
                 ) : (
                   messages.map((message, index) => {
+                    const pinned = pinnedIds.has(message.message_id)
+                    const canPinThis = canPin && !isEphemeralMessageId(message.message_id)
+                    const rowTime = showMessageTime(messages, index)
+                      ? listTime(message.created_at_ms, now)
+                      : undefined
+                    const actions: AccessibilityActionInfo[] = [
+                      { name: 'activate', label: '打开消息操作菜单' },
+                      { name: 'copy', label: '复制消息' },
+                      { name: 'selectText', label: '选择文本' },
+                      ...(canQuoteMessage ? [{ name: 'quote', label: '引用到输入框' }] : []),
+                      ...(canPinThis ? [{ name: 'togglePin', label: pinned ? '取消置顶' : '置顶消息' }] : []),
+                    ]
+                    const sender =
+                      message.role === 'user'
+                        ? '你'
+                        : message.role === 'error'
+                          ? '回复异常'
+                          : botDisplayName
                     return (
-                      <View key={message.message_id} className="gap-3">
-                        <ChatMessageRow role={message.role} content={message.content} time={showMessageTime(messages, index) ? listTime(message.created_at_ms, now) : undefined}
-                          avatar={<BotFace bot={{ bot_id: botId, avatar: null }} mood="idle" size={28} still />} />
+                      <View
+                        key={message.message_id}
+                        className="gap-3"
+                        onLayout={(event) => timeline.rowLayout(message.message_id, event)}
+                      >
+                        <ChatMessageRow
+                          role={message.role}
+                          content={message.content}
+                          time={rowTime}
+                          pinned={pinned}
+                          highlighted={timeline.highlight === message.message_id}
+                          onLongPress={() => openMessageActions(message)}
+                          accessibilityLabel={`${sender}${pinned ? '，已置顶' : ''}：${message.content}`}
+                          accessibilityActions={actions}
+                          onAccessibilityAction={(event) => handleMessageAccessibilityAction(message, event)}
+                          avatar={<BotFace bot={{ bot_id: botId, avatar: null }} mood="idle" size={28} still />}
+                        />
 
                         {message.proposals.map((proposal) => {
                           const key = `${botId}:${proposal.proposal_id}`
@@ -731,19 +809,53 @@ export default function BotThreadScreen() {
                 ) : null}
               </ScrollView>
 
-              {!isNearBottom && messages.length > 0 ? (
-                <View pointerEvents="box-none" className="absolute bottom-3 right-4">
-                  <Button
-                    variant="secondary"
-                    size="sm"
-                    iconOnly={!hasUnreadBelow}
-                    className="rounded-pill bg-surface"
-                    accessibilityLabel={hasUnreadBelow ? '有新消息，跳到最新' : '跳到最新'}
-                    onPress={() => scrollToLatest(true)}
-                  >
-                    <Icon as={ArrowDown} className="size-4" />
-                    {hasUnreadBelow ? <Text>新消息</Text> : null}
-                  </Button>
+              {scrollControls.showReturnPrior || scrollControls.showJumpTop || scrollControls.showJumpLatest ? (
+                <View pointerEvents="box-none" className="absolute bottom-2 right-3 flex-row items-center gap-1">
+                  {scrollControls.showReturnPrior ? (
+                    <Button
+                      variant="secondary"
+                      size="sm"
+                      iconOnly
+                      className="rounded-pill bg-surface"
+                      accessibilityLabel="返回跳转前的阅读位置"
+                      onPress={timeline.back}
+                    >
+                      <Icon as={Undo2} className="size-4" />
+                    </Button>
+                  ) : null}
+                  {scrollControls.showJumpTop ? (
+                    <Button
+                      variant="secondary"
+                      size="sm"
+                      iconOnly
+                      className="rounded-pill bg-surface"
+                      accessibilityLabel="回到已加载历史顶部"
+                      onPress={timeline.top}
+                    >
+                      <Icon as={ArrowUp} className="size-4" />
+                    </Button>
+                  ) : null}
+                  {scrollControls.showJumpLatest ? (
+                    <Button
+                      variant="secondary"
+                      size="sm"
+                      iconOnly={scrollControls.unreadCount === 0}
+                      className="rounded-pill bg-surface"
+                      accessibilityLabel={
+                        scrollControls.unreadCount > 0
+                          ? `有 ${scrollControls.unreadCount} 条新消息，跳到最新`
+                          : '跳到最新'
+                      }
+                      onPress={timeline.latest}
+                    >
+                      <Icon as={ArrowDown} className="size-4" />
+                      {scrollControls.unreadCount > 0 ? (
+                        <Text style={{ fontVariant: ['tabular-nums'] }}>
+                          {scrollControls.unreadCount > 99 ? '99+' : scrollControls.unreadCount}
+                        </Text>
+                      ) : null}
+                    </Button>
+                  ) : null}
                 </View>
               ) : null}
             </View>
@@ -881,6 +993,33 @@ export default function BotThreadScreen() {
             ) : null}
           </ScreenFaces>
         </View>
+        <MessageActionSheet
+          message={actionMessage}
+          selecting={selecting}
+          botName={botDisplayName}
+          pinned={actionMessage ? pinnedIds.has(actionMessage.message_id) : false}
+          canPin={Boolean(actionMessage && canPin && !isEphemeralMessageId(actionMessage.message_id))}
+          canQuote={canQuoteMessage}
+          quoteDisabledReason={quoteDisabledReason}
+          timeLabel={actionMessage ? listTime(actionMessage.created_at_ms, now) : undefined}
+          onClose={() => setActionMessage(null)}
+          onCopy={(msg) => void handleCopyMessage(msg)}
+          onSelectText={handleSelectText}
+          onQuote={handleQuoteMessage}
+          onTogglePin={handleTogglePin}
+          onShare={(msg) => void handleShareMessage(msg)}
+        />
+        {pinsModalOpen ? <PinnedMessagesModal
+          visible
+          pins={pins}
+          messages={messages}
+          botName={botDisplayName}
+          locatingKey={timeline.locating}
+          now={now}
+          onSelect={(pin) => void navigateToPin(pin)}
+          onUnpin={handleUnpinKey}
+          onClose={() => setPinsModalOpen(false)}
+        /> : null}
       </ChatLayout>
     </SafeAreaView>
   )
