@@ -1,7 +1,8 @@
 import { parseBotProfile, parseBotThread, type BotMessage, type BotProfile, type BotThread } from './bots.ts'
 import type { ChatMessage } from './assistant-chat.ts'
-import type { NodeInfo } from './nodes.ts'
+import { utf8ByteLength } from './lib/byte-size.ts'
 import type { KeyValue } from './lib/platform.ts'
+import type { NodeInfo } from './nodes.ts'
 
 export type PhoneModel = { apiBaseUrl: string; apiModel: string }
 export type ReplyMode = 'auto' | 'node' | 'phone'
@@ -25,8 +26,7 @@ export type PhoneLink = {
   refresh: (id: string) => Promise<void>
 }
 const initial = (): Recordings => ({ queue: [], draft: '' })
-const byteLength = (value: string) => new TextEncoder().encode(value).length
-const validText = (value: string) => typeof value === 'string' && value.trim() && byteLength(value) <= 32768
+const validText = (value: string) => typeof value === 'string' && value.trim() && utf8ByteLength(value) <= 32768
 
 function decodeDraftTarget(raw: unknown): DraftTarget | undefined {
   if (raw === undefined || raw === null) return undefined
@@ -86,14 +86,14 @@ function withSavedTail(saved: BotMessage[], incoming: BotMessage[]) {
   return [...incoming, ...missing]
 }
 
-export function phoneContext(bot: BotProfile, messages: BotMessage[], content: string): ChatMessage[] {
+function phoneContext(bot: BotProfile, messages: BotMessage[], content: string): ChatMessage[] {
   const history: ChatMessage[] = []
   let budget = 64000
   for (let index = messages.length - 1; index >= Math.max(0, messages.length - 24); index--) {
     const message = messages[index]
     if (message.role === 'user' && messages[index + 1]?.role === 'error') continue
     if (message.role === 'error' || message.message_id.startsWith('report-')) continue
-    budget -= byteLength(message.content)
+    budget -= utf8ByteLength(message.content)
     if (budget < 0) break
     history.unshift({ role: message.role, content: message.content })
   }
