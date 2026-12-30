@@ -95,6 +95,7 @@ function mountReconnectHarness(options: {
   lastEntry: ConnectionEntry
   entrances: unknown[]
   requestHandler: (entry: ConnectionEntry, method: string, params?: unknown) => Promise<unknown>
+  withLan?: boolean
 }) {
   const hooks = createHookHarness()
   const storage = new Map<string, string>([
@@ -173,10 +174,22 @@ function mountReconnectHarness(options: {
   const { DeviceProvider } = load(resolve(identityDir, 'context.tsx')) as {
     DeviceProvider: (props: Record<string, unknown>) => { props: { value: Record<string, any> } }
   }
+  let emitLan: (sightings: Array<{ tag: string; addrs: string[] }>) => void = () => {}
   const platform = {
     self: '这台手机',
     foreground: () => true,
     onForeground: () => () => {},
+    ...(options.withLan
+      ? {
+          lan: {
+            watch(listener: (sightings: Array<{ tag: string; addrs: string[] }>) => void) {
+              emitLan = listener
+              return () => {}
+            },
+            names: (tag: string, net: string, id: string) => net === networkId && tag === id,
+          },
+        }
+      : {}),
     storage: {
       getItem: (key: string) => storage.get(key) ?? null,
       setItem: (key: string, value: string) => { storage.set(key, value) },
@@ -222,7 +235,7 @@ function mountReconnectHarness(options: {
     }
     for (let i = 0; i < 6; i += 1) await settle()
   }
-  return { render, dials, makeChannel, fireTimers, unmount: hooks.unmount }
+  return { render, dials, makeChannel, fireTimers, emitLan: (sightings: Array<{ tag: string; addrs: string[] }>) => emitLan(sightings), unmount: hooks.unmount }
 }
 
 test('reconnectThrough races public member node at 250ms while last-used node stalls and aborts the slow dial', async () => {
@@ -386,5 +399,104 @@ test('when a raced winner fails info with a transport error, aborted candidates 
     const device = harness.render()
     assert.equal(device.phase, 'ready')
     assert.equal(device.ready?.entry.device_id, nodeA)
+  } finally { harness.unmount() }
+})
+
+test('a subscription can start during the identity check but cannot publish a mismatched network', async () => {
+  const lastEntry: ConnectionEntry = { kind: 'gateway', address: 'https://mac.example.com', device_id: nodeA }
+  const entrances = [
+    { device_id: nodeA, seq: 1, gateway_url: 'https://mac.example.com', public: true, direct: [], last_ok_ms: 10 },
+  ]
+  let infoCount = 0
+  let subscribeStarted = false
+  const postAuthInfo = deferred<unknown>()
+  const harness = mountReconnectHarness({
+    lastEntry,
+    entrances,
+    requestHandler: async (entry, method) => {
+      if (method === 'info') {
+        infoCount += 1
+        if (infoCount === 1) {
+          return { device_id: entry.device_id, name: 'Mac', version: 'test', initialized: true, network_id: networkId }
+        }
+        return postAuthInfo.promise
+      }
+      if (method === 'authenticate') {
+        return { principal: { network_id: networkId, device_id: clientId, source: 'membership', can_manage: true, epoch: 1 }, state: {}, now_ms: Date.now() }
+      }
+      if (method === 'subscribe') {
+        subscribeStarted = true
+        return { vector: {}, replay: 'exact' }
+      }
+      if (method === 'entrances') return { entrances: [], gateways: [] }
+      return {}
+    },
+  })
+  try {
+    harness.render()
+    await settle()
+    await harness.fireTimers(0)
+    harness.dials[0].resolve(harness.makeChannel(harness.dials[0].entry))
+    for (let i = 0; i < 8; i += 1) await settle()
+
+    assert.equal(infoCount, 2, 'post-auth info has started')
+    assert.equal(subscribeStarted, true, 'subscribe overlaps concurrently while post-auth info is still pending')
+    assert.equal(harness.render().ready, null, 'ready must not publish before post-auth info check passes')
+
+    // Returning a mismatched network_id from post-auth info must reject authentication rather than publishing ready.
+    postAuthInfo.resolve({ device_id: nodeA, name: 'Mac', version: 'test', initialized: true, network_id: 'f'.repeat(64) })
+    for (let i = 0; i < 8; i += 1) await settle()
+    const device = harness.render()
+    assert.equal(device.ready, null)
+    assert.equal(device.phase, 'unpaired')
+  } finally { harness.unmount() }
+})
+
+test('a matching LAN sighting restarts a delayed reconnect', async () => {
+  const lastEntry: ConnectionEntry = { kind: 'gateway', address: 'https://mac.example.com', device_id: nodeA }
+  const entrances = [
+    { device_id: nodeA, seq: 1, gateway_url: 'https://mac.example.com', public: true, direct: [], last_ok_ms: 10 },
+  ]
+  const harness = mountReconnectHarness({
+    lastEntry,
+    entrances,
+    withLan: true,
+    requestHandler: async (entry, method) => {
+      if (method === 'info') return { device_id: entry.device_id, name: 'Mac', version: 'test', initialized: true, network_id: networkId }
+      if (method === 'authenticate') return { principal: { network_id: networkId, device_id: clientId, source: 'membership', can_manage: true, epoch: 1 }, state: {}, now_ms: Date.now() }
+      if (method === 'subscribe') return { vector: {}, replay: 'exact' }
+      if (method === 'entrances') return { entrances: [], gateways: [] }
+      return {}
+    },
+  })
+  try {
+    harness.render()
+    await settle()
+    await harness.fireTimers(0)
+    // Fail the entire first attempt so reconnect enters backoff timer wait.
+    harness.dials[0].reject(new Error('offline'))
+    await settle()
+    if (harness.dials[1]) harness.dials[1].reject(new Error('relay offline'))
+    for (let i = 0; i < 6; i += 1) await settle()
+    const failedCount = harness.dials.length
+    assert.ok(failedCount >= 1)
+
+    // Unrelated LAN sighting must not wake the backoff timer.
+    harness.emitLan([{ tag: '9'.repeat(64), addrs: ['192.168.1.99:7001'] }])
+    await harness.fireTimers(0)
+    assert.equal(harness.dials.length, failedCount)
+
+    // Matching LAN sighting for our member Node wakes retryNow (0ms timer) and dials LAN first.
+    harness.emitLan([{ tag: nodeA, addrs: ['192.168.1.5:7001'] }])
+    await harness.fireTimers(0)
+    assert.equal(harness.dials.length, failedCount + 1)
+    assert.equal(harness.dials[failedCount].entry.kind, 'lan')
+    assert.equal(harness.dials[failedCount].entry.device_id, nodeA)
+    harness.dials[failedCount].resolve(harness.makeChannel(harness.dials[failedCount].entry))
+    for (let i = 0; i < 8; i += 1) await settle()
+
+    const device = harness.render()
+    assert.equal(device.phase, 'ready')
+    assert.equal(device.ready?.entry.kind, 'lan')
   } finally { harness.unmount() }
 })

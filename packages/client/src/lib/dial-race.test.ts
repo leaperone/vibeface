@@ -179,3 +179,35 @@ test('withFallbackRelays appends target and other member relays by recency witho
     ],
   )
 })
+
+test('takeDialBatch races a known public fallback at 250ms behind a private LAN web address and races stored LAN behind a relay', () => {
+  const nodeA = 'a'.repeat(64)
+  const entrances: Entrance[] = [
+    { device_id: nodeA, seq: 1, gateway_url: 'http://computer.example.invalid:4790', public: false, direct: ['192.0.2.5:7001'], last_ok_ms: 10 },
+  ]
+  const privateHead: ConnectionEntry[] = [
+    { kind: 'gateway', address: 'http://computer.example.invalid:4790', device_id: nodeA },
+    { kind: 'gateway', address: 'https://node.vibeface.dev', device_id: nodeA },
+  ]
+  const privateBatch = takeDialBatch(privateHead, entrances).batch
+  assert.deepEqual(
+    privateBatch.map(item => [item.entry.kind === 'gateway' ? item.entry.address : 'lan', item.delayMs]),
+    [
+      ['http://computer.example.invalid:4790', 0],
+      ['https://node.vibeface.dev', RACE_HEAD_START_MS],
+    ],
+  )
+
+  const relayHead: ConnectionEntry[] = [
+    { kind: 'gateway', address: 'https://node.vibeface.dev', device_id: nodeA },
+    { kind: 'lan', addrs: ['192.0.2.5:7001'], device_id: nodeA },
+  ]
+  const relayBatch = takeDialBatch(relayHead, entrances).batch
+  assert.deepEqual(
+    relayBatch.map(item => [item.entry.kind === 'gateway' ? item.entry.address : 'lan', item.delayMs]),
+    [
+      ['https://node.vibeface.dev', 0],
+      ['lan', RACE_HEAD_START_MS],
+    ],
+  )
+})

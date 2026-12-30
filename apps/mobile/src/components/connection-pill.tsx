@@ -1,9 +1,10 @@
 import { PopoverPanel } from '@/components/arc/popover'
-import { useRouter } from 'expo-router'
-import { ArrowRightLeft, Copy, LoaderCircle, Lock, Route, RotateCw, ShieldCheck, WifiOff, type LucideIcon } from 'lucide-react-native'
+import { useRouter, usePathname } from 'expo-router'
+import * as Network from 'expo-network'
+import { ArrowRightLeft, Copy, LifeBuoy, LoaderCircle, Lock, Route, RotateCw, ShieldCheck, WifiOff, type LucideIcon } from 'lucide-react-native'
 import { useEffect, useRef, useState } from 'react'
 import { useReducedMotion } from 'react-native-reanimated'
-import { Modal, Pressable, useWindowDimensions, View, type HostInstance } from 'react-native'
+import { Alert, Modal, Pressable, useWindowDimensions, View, type HostInstance } from 'react-native'
 import { useDevice } from '@vibeface/client/identity/context.tsx'
 import { connectionCapsuleLabels, warmReconnectBanner } from '@vibeface/client/lib/link.ts'
 import { offlineCopy } from '@vibeface/client/identity/copy.ts'
@@ -15,6 +16,8 @@ import { toneText, type Tone } from '@/components/kit'
 import { useWorkspace } from '@/data/context'
 import { useLive } from '@/data/live'
 import type { Connection } from '@/data/types'
+import { diagnosticSummary, prepareConnectionDiagnosis } from '@/features/bots/connection-diagnostics'
+import { usePhoneBots } from '@/features/bots/phone-context'
 import { cn } from '@/lib/utils'
 
 const looks: Record<Connection['state'], { label: string; icon: LucideIcon; tone: Tone }> = {
@@ -57,10 +60,50 @@ function ConnectionPill({ connection }: { connection: Connection }) {
   </View>
 }
 
+function useConnectionDiagnosis(connection: Connection) {
+  const router = useRouter()
+  const device = useDevice()
+  const { session } = useWorkspace()
+  const phone = usePhoneBots()
+  const path = usePathname()
+  const canDiagnose = session.phase === 'ready' && ['offline', 'connecting', 'reconnecting'].includes(connection.state)
+  const current = useRef(phone?.history)
+  useEffect(() => {
+    current.current = canDiagnose ? phone?.history : undefined
+    return () => { current.current = undefined }
+  }, [canDiagnose, phone?.history])
+
+  async function startDiagnosis() {
+    if (!canDiagnose) return
+    const history = phone?.history
+    const status = await Network.getNetworkStateAsync().catch(() => null)
+    if (history !== current.current) return
+    const network = !status ? '未知' : status.isConnected === false ? '无网络'
+      : status.type === Network.NetworkStateType.WIFI ? 'Wi-Fi'
+      : status.type === Network.NetworkStateType.CELLULAR ? '蜂窝网络' : '其他网络'
+    const summary = diagnosticSummary({ connection, link: device.link, queued: device.queued, network })
+    const preferred = path.startsWith('/bot/') ? path.slice(5) : undefined
+    const result = prepareConnectionDiagnosis(history, summary, preferred)
+    const botId = result.botId
+    const open = () => {
+      if (botId && history === current.current && preferred !== botId) router.push({ pathname: '/bot/[botId]', params: { botId } })
+    }
+    if (result.kind === 'draft') return open()
+    Alert.alert('排查连接', result.advice, [
+      { text: '知道了', style: 'cancel' },
+      ...(connection.retryAt ? [{ text: '重试连接', onPress: device.retryNow }] : []),
+      ...(botId && preferred !== botId ? [{ text: '打开对话', onPress: open }] : []),
+    ])
+  }
+
+  return { canDiagnose, startDiagnosis }
+}
+
 /** The connection as a header icon tinted by state; tapping drops the full pill below it. */
 export function ConnectionMenu({ connection }: { connection: Connection }) {
   const router = useRouter()
   const { members } = useWorkspace()
+  const { canDiagnose, startDiagnosis } = useConnectionDiagnosis(connection)
   const entry = members.find(member => member.entry && member.kind === 'node')
   const look = looks[connection.state]
   const button = useRef<HostInstance>(null)
@@ -85,6 +128,9 @@ export function ConnectionMenu({ connection }: { connection: Connection }) {
         {entry ? <Button variant="ghost" onPress={() => { setOpen(false); router.push(`/device/${entry.device_id}`) }}>
           <Icon as={Route} /><Text>查看连接路径</Text>
         </Button> : null}
+        {canDiagnose ? <Button variant="ghost" onPress={() => { setOpen(false); startDiagnosis() }}>
+          <Icon as={LifeBuoy} /><Text>排查连接</Text>
+        </Button> : null}
       </PopoverPanel> : null}
     </Modal>
   </>
@@ -97,16 +143,18 @@ export function ConnectionMenu({ connection }: { connection: Connection }) {
 export function OfflineBar({ chat, className }: { chat?: boolean; className?: string }) {
   const device = useDevice()
   const { connection } = useWorkspace()
+  const { canDiagnose, startDiagnosis } = useConnectionDiagnosis(connection)
   if (connection.state === 'reconnecting') return <View role="status" accessibilityLiveRegion="polite" className={cn('min-h-11 flex-row items-center gap-2 px-3', className)}>
     <Icon as={LoaderCircle} className="size-4 text-muted" />
     <Text className="min-w-0 flex-1 text-sm text-muted">{warmReconnectBanner(device.queued)}</Text>
   </View>
   if (!unreachable(device.link)) return null
   const title = offlineCopy.title(connection.entry)
-  return <View role="status" className={cn('min-h-11 flex-row items-center gap-2 rounded-pill border border-border bg-surface ps-3 pe-1 ', className)}>
+  return <View role="status" className={cn('min-h-11 flex-row flex-wrap items-center gap-2 rounded-panel border border-border bg-surface ps-3 pe-1 py-1', className)}>
     <Icon as={WifiOff} className="size-4 text-muted" />
     <Text numberOfLines={2} className={cn('min-w-0 text-sm font-medium', chat ? 'shrink' : 'flex-1')}>{chat ? title : `${title}，${offlineCopy.hint}`}</Text>
     <Button variant="ghost" size="sm" onPress={device.retryNow}><Icon as={RotateCw} className="size-4" /><Text>{chat ? offlineCopy.retryConnect : offlineCopy.retry}</Text></Button>
+    {canDiagnose ? <Button variant="ghost" size="sm" onPress={startDiagnosis}><Icon as={LifeBuoy} className="size-4" /><Text>排查连接</Text></Button> : null}
   </View>
 }
 

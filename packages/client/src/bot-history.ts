@@ -67,6 +67,25 @@ function received(messages: BotMessage[], pair: Pair) {
   return index >= 0 && messages[index + 1]?.role === 'assistant'
 }
 
+function fresherBot(prev: BotProfile, next: BotProfile): BotProfile {
+  if (prev.revision_order > next.revision_order) return prev
+  if (prev.revision_order === next.revision_order && prev.updated_at_ms > next.updated_at_ms) return prev
+  return next
+}
+
+// A lagging replica can have an earlier page of the same conversation. Compare IDs, not device clocks.
+function withSavedTail(saved: BotMessage[], incoming: BotMessage[]) {
+  const tail = incoming.at(-1)
+  if (!tail) return saved
+  if (tail.message_id === saved.at(-1)?.message_id) return incoming
+  const overlap = saved.findIndex(message => message.message_id === tail.message_id)
+  if (overlap < 0) return incoming
+  const ids = new Set(incoming.map(m => m.message_id))
+  const missing = saved.slice(overlap + 1).filter(m => !ids.has(m.message_id))
+  if (tail.role === 'error' && !missing.some(m => m.role === 'user')) return incoming
+  return [...incoming, ...missing]
+}
+
 export function phoneContext(bot: BotProfile, messages: BotMessage[], content: string): ChatMessage[] {
   const history: ChatMessage[] = []
   let budget = 64000
@@ -88,6 +107,7 @@ export function phoneContext(bot: BotProfile, messages: BotMessage[], content: s
 // One instance per network and device. A completed pair is durable before its first import.
 export class PhoneHistory {
   private records = new Map<string, Recordings>()
+  private recentLoaded = new Set<string>()
   private listeners = new Set<() => void>()
   private sending = new Set<string>()
   private syncing = new Set<string>()
@@ -101,6 +121,7 @@ export class PhoneHistory {
   private readonly prefix: string
   private readonly storage: KeyValue
   bots: BotProfile[] = []
+  private activity = new Map<string, number>()
 
   constructor(storage: KeyValue, network: string, device: string) {
     this.storage = storage
@@ -108,6 +129,7 @@ export class PhoneHistory {
     try {
       this.bots = JSON.parse(storage.getItem(this.prefix + 'list') ?? '[]').map(parseBotProfile)
     } catch { this.bots = [] }
+    for (const bot of this.bots) this.activity.set(bot.bot_id, bot.updated_at_ms)
   }
 
   subscribe = (listener: () => void) => { this.listeners.add(listener); return () => { this.listeners.delete(listener) } }
@@ -120,8 +142,10 @@ export class PhoneHistory {
   dispose() {
     this.erased = true
     this.records.clear()
+    this.recentLoaded.clear()
     this.unsaved.clear()
     this.bots = []
+    this.activity.clear()
     this.listeners.clear()
   }
 
@@ -135,14 +159,23 @@ export class PhoneHistory {
         this.corrupt.add(id)
         data = initial()
       }
+      this.records.set(id, data)
+    }
+    return data
+  }
+
+  private readRecent(id: string): BotThread | undefined {
+    if (this.erased) return undefined
+    const data = this.read(id)
+    if (!this.recentLoaded.has(id)) {
+      this.recentLoaded.add(id)
       try {
         const raw = this.storage.getItem(this.prefix + 'recent:' + id)
         const recent = raw ? parseBotThread(JSON.parse(raw)) : undefined
         if (recent?.bot.bot_id === id) data.recent = recent
       } catch { /* A disposable snapshot must never block a pending import. */ }
-      this.records.set(id, data)
     }
-    return data
+    return data.recent
   }
 
   private change(id: string, patch: Partial<Recordings>) {
@@ -151,14 +184,19 @@ export class PhoneHistory {
     if (this.corrupt.has(id)) return false
     try {
       // Keep the 24-message cache out of each keystroke's synchronous storage write.
-      if (patch.recent) this.storage.setItem(this.prefix + 'recent:' + id, JSON.stringify(patch.recent))
-      else this.storage.setItem(this.prefix + 'bot:' + id, JSON.stringify({ ...next, recent: undefined }))
+      if (patch.recent) {
+        this.storage.setItem(this.prefix + 'recent:' + id, JSON.stringify(patch.recent))
+        this.recentLoaded.add(id)
+      } else {
+        this.storage.setItem(this.prefix + 'bot:' + id, JSON.stringify({ ...next, recent: undefined }))
+      }
       if (!patch.recent) this.volatileDraft.delete(id)
       this.records.set(id, next)
       this.notify()
       return true
     } catch {
       if (patch.recent) {
+        this.recentLoaded.add(id)
         this.records.set(id, next)
         this.notify()
         return true
@@ -172,29 +210,39 @@ export class PhoneHistory {
   list(live: BotProfile[]) {
     if (!live.length) return this.bots
     if (this.bots === live) return live
-    const ids = new Set(live.map(bot => bot.bot_id))
-    const retained = this.bots.filter(bot => {
-      if (ids.has(bot.bot_id)) return false
-      const saved = this.read(bot.bot_id)
-      return saved.model || saved.draft || saved.ticketDraft || saved.queue.length || this.unsaved.has(bot.bot_id)
+    const previous = new Map(this.bots.map(bot => [bot.bot_id, bot]))
+    const merged = live.map(bot => {
+      const saved = previous.get(bot.bot_id)
+      previous.delete(bot.bot_id)
+      return saved ? fresherBot(saved, bot) : bot
     })
-    return retained.length ? [...live, ...retained] : live
+    // The protocol has no delete operation. An incomplete replica is not a deletion.
+    return [...merged, ...previous.values()]
   }
 
   remember(live: BotProfile[], thread?: BotThread | null) {
-    const bots = this.list(live)
     if (this.erased) return
+    const activity = thread?.messages.at(-1)?.created_at_ms ?? 0
+    const bots = this.list(live).map(bot => bot.bot_id === thread?.bot.bot_id && activity > bot.updated_at_ms
+      ? { ...bot, updated_at_ms: activity } : bot)
     if (bots.length && this.bots !== bots && JSON.stringify(this.bots) !== JSON.stringify(bots)) {
       try { this.storage.setItem(this.prefix + 'list', JSON.stringify(bots)) }
       catch { return }
       this.bots = bots
+      for (const bot of bots) this.activity.set(bot.bot_id, bot.updated_at_ms)
       this.notify()
     }
     if (!thread) return
     const id = thread.bot.bot_id
-    const saved = this.read(id)
-    const recent: BotThread = { bot: thread.bot, messages: thread.messages.slice(-24).map(m => ({ ...m, proposals: [] })) }
-    if (JSON.stringify(recent) !== JSON.stringify(saved.recent)) this.change(id, { recent })
+    const prevRecent = this.readRecent(id)
+    const candidate: BotThread = { bot: thread.bot, messages: thread.messages.slice(-24).map(m => ({ ...m, proposals: [] })) }
+    const recent: BotThread = prevRecent
+      ? {
+          bot: fresherBot(prevRecent.bot, candidate.bot),
+          messages: withSavedTail(prevRecent.messages, candidate.messages).slice(-24),
+        }
+      : candidate
+    if (JSON.stringify(recent) !== JSON.stringify(prevRecent)) this.change(id, { recent })
   }
 
   clearModels(keep?: PhoneModel) {
@@ -210,16 +258,21 @@ export class PhoneHistory {
     return this.change(id, { ticketDraft: text })
   }
 
+  modelFor(id: string) {
+    return this.read(id).model
+  }
+
   lastActivity(id: string) {
     const data = this.read(id)
-    return Math.max(data.recent?.messages.at(-1)?.created_at_ms ?? 0,
+    return Math.max(this.activity.get(id) ?? 0,
       data.queue.at(-1)?.at ?? 0, this.unsaved.get(id)?.at ?? 0)
   }
 
   view(id: string, live?: BotThread | null) {
     const data = this.read(id)
-    const base = live ?? data.recent
-    const messages = [...(base?.messages ?? [])]
+    const saved = this.readRecent(id)
+    const base = live ?? saved
+    const messages = [...(live && saved ? withSavedTail(saved.messages, live.messages) : base?.messages ?? [])]
     const unsaved = this.unsaved.get(id)
     for (const pair of unsaved ? [...data.queue, unsaved] : data.queue) {
       if (received(messages, pair)) continue
@@ -300,7 +353,8 @@ export class PhoneHistory {
       this.notify()
       return false
     }
-    const context = phoneContext(bot, this.view(id, live).messages, content)
+    const cached = this.bots.find(item => item.bot_id === id)
+    const context = phoneContext(cached ? fresherBot(cached, bot) : bot, this.view(id, live).messages, content)
     const call_ref = 'phone-' + crypto.randomUUID()
     this.sending.add(id)
     this.errors.delete(id)

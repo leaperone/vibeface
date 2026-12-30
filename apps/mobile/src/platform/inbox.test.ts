@@ -56,6 +56,8 @@ test('an unreadable or disconnected list does not tell the user they have no Bot
   assert.ok(elements(failed.ListHeaderComponent).some(item => item.props.children === '读取失败'))
   assert.ok(!failed.ListEmptyComponent)
   assert.ok(!inbox({ connected: false }).list.ListEmptyComponent)
+  const empty = inbox({ connected: false, phone: { history: { list: () => [] } } }).list
+  assert.ok(elements(empty.ListEmptyComponent).some(item => String(item.props.children).includes('连上节点后会自动同步')))
   assert.ok(elements(inbox().list.ListEmptyComponent).some(item => item.props.children === '还没有 Bot'))
 })
 
@@ -108,4 +110,56 @@ test('a short exchange has one timestamp, with gaps and errors still visible', (
     created_at_ms: base + minutes * 60_000, role: i === 2 ? 'error' : 'assistant',
   }))
   assert.deepEqual(messages.map((_, i) => showMessageTime(messages, i)), [false, true, true, true])
+})
+
+test('home focus effect avoids duplicate startup refresh on connect and still refreshes when returning to the screen', () => {
+  const hooks = hookHarness(true)
+  let focusCallback = () => {}
+  const refreshCalls: Array<{ background?: boolean } | undefined> = []
+  const state: Record<string, unknown> = { connected: false, bots: [], threads: {}, composers: {} }
+  const store = {
+    resetCreateError() {},
+    getState: () => state,
+    refreshAll(opts?: { background?: boolean }) {
+      refreshCalls.push(opts)
+      return Promise.resolve()
+    },
+  }
+  const load = moduleLoader(createContext({}), name => {
+    if (name === 'react') return hooks.react
+    if (name === 'react/jsx-runtime') return { jsx, jsxs: jsx }
+    if (name === 'expo-router') return {
+      Stack: { Screen: 'Screen' },
+      useFocusEffect(cb: () => void) {
+        if (cb !== focusCallback) {
+          focusCallback = cb
+          cb()
+        }
+      },
+      router: { push() {} },
+    }
+    if (name === '@/data/context') return { useWorkspace: () => ({ connection: {} }) }
+    if (name === '@/features/bots/phone-context') return { usePhoneBots: () => null }
+    if (name === '@/lib/time') return { listTime }
+    if (name === '@vibeface/client/bots-context.tsx') return { useBots: () => ({ state, store }) }
+    return ui
+  })
+  const Home = load(fileURLToPath(new URL('../../app/index.tsx', import.meta.url))).default as () => Element
+
+  // Initial mount while offline: no refresh.
+  hooks.reset()
+  Home()
+  assert.equal(refreshCalls.length, 0)
+
+  // Transport connects while Home stays focused: useFocusEffect callback identity stays stable -> no duplicate refresh.
+  state.connected = true
+  state.bots = [{ bot_id: 'b', name: '林间', updated_at_ms: 100 }]
+  hooks.reset()
+  Home()
+  assert.equal(refreshCalls.length, 0, 'connecting while already focused must not duplicate setTransport refresh')
+
+  // Returning to Home after leaving triggers a background refresh via the focus callback.
+  focusCallback()
+  assert.equal(refreshCalls.length, 1)
+  assert.equal(refreshCalls[0]?.background, true)
 })

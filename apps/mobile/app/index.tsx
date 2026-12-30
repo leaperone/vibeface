@@ -31,8 +31,9 @@ export default function BotsHomeScreen() {
   }, [])
 
   useFocusEffect(useCallback(() => {
-    if (state.connected) void store.refreshAll({ background: store.getState().bots.length > 0 })
-  }, [state.connected, store]))
+    const current = store.getState()
+    if (current.connected && !current.listLoading) void store.refreshAll({ background: current.bots.length > 0 })
+  }, [store]))
 
   function newBot() {
     if (!state.connected) {
@@ -89,6 +90,10 @@ export default function BotsHomeScreen() {
               <Text role="heading" className="text-lg font-medium">还没有 Bot</Text>
               <Text className="text-center text-sm text-secondary">创建一个 Bot，选择由节点或手机 API 回复。</Text>
               <Button onPress={newBot}><Icon as={Plus} /><Text>新建 Bot</Text></Button>
+            </View>
+          ) : !state.connected && phone ? (
+            <View className="items-center gap-2 px-5 py-8">
+              <Text className="text-center text-secondary">这台设备还没有保存过 Bot。连上节点后会自动同步。</Text>
             </View>
           ) : undefined}
           ItemSeparatorComponent={() => <View className="ms-[72px] h-px bg-border-subtle" />}
