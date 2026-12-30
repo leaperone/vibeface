@@ -38,7 +38,7 @@ export function ConversationTitle({ name, botId, mood = 'idle' }: { name: string
   const composer = state.composers[botId]
   const locked = Boolean(local?.unsaved || local?.busy || composer?.uncertain || composer?.sending || composer?.reconciling || composer?.intent === 'ticket')
   const agent = bot && isBotAgent(bot.agent) ? BOT_AGENT_LABELS[bot.agent] : bot?.agent
-  const driver = !composer?.uncertain && composer?.intent !== 'ticket' && phoneReplies(local, state.connected) && local?.model ? '手机 · ' + local.model.apiModel : 'Node · ' + (agent ?? '节点服务')
+  const driver = !composer?.uncertain && composer?.intent !== 'ticket' && phoneReplies(local, state.connected) && local?.model ? '手机 · ' + local.model.apiModel : '节点 · ' + (agent ?? '节点服务')
   const [open, setOpen] = useState(false)
   const insets = useSafeAreaInsets()
   const reduced = useReducedMotion()
@@ -73,7 +73,7 @@ export function ConversationTitle({ name, botId, mood = 'idle' }: { name: string
     }
     const { apiBaseUrl, apiModel } = saved
     Alert.alert(mode === 'auto' ? '节点离线时用手机回复？' : '让手机直接回复？',
-      name + ' 的角色、记忆、项目背景和最近对话将发给 ' + new URL(apiBaseUrl).host + '（' + apiModel + '）。问答会同步到个人网络，密钥只留在本机。',
+      name + ' 的名称、指令、记忆、项目背景和最近对话将发给 ' + new URL(apiBaseUrl).host + '（' + apiModel + '）。问答会同步到你的其他设备，密钥只留在本机。',
       [{ text: '取消', style: 'cancel' }, { text: mode === 'auto' ? '允许自动切换' : '使用手机 API', onPress: () => {
         setDriver(mode, { apiBaseUrl, apiModel })
       } }])
@@ -105,7 +105,7 @@ export function ConversationTitle({ name, botId, mood = 'idle' }: { name: string
                   <Button variant="ghost" disabled={locked} accessibilityState={{ selected: local?.mode !== 'phone' }}
                     className="justify-start gap-3 px-3" onPress={() => setDriver('node')}>
                     <Icon as={Server} className="size-5" />
-                    <Text numberOfLines={1} className="flex-1 text-base text-foreground">Node · {agent}</Text>
+                    <Text numberOfLines={1} className="flex-1 text-base text-foreground">节点 · {agent}</Text>
                     {local?.mode !== 'phone' ? <Icon as={Check} /> : null}
                   </Button>
                   <View className="flex-row items-center">

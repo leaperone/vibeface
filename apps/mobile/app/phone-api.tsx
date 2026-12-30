@@ -71,7 +71,7 @@ export default function PhoneApiSettings() {
       <KeyboardAwareScrollView contentInsetAdjustmentBehavior="automatic" keyboardShouldPersistTaps="handled"
         bottomOffset={24} contentContainerClassName="w-full max-w-3xl self-center gap-5 px-5 py-4">
         <Text className="text-sm leading-5 text-secondary">
-          {bot ? `${mode === 'auto' ? '节点离线时，' : ''}${bot.name} 会把角色、记忆、项目背景和最近对话发给此服务。重连后同步问答。`
+          {bot ? `${mode === 'auto' ? '节点离线时，' : ''}${bot.name} 会把名称、指令、记忆、项目背景和最近对话发给此服务。重连后同步问答。`
             : '在对话顶部点 Bot 名字，选择哪些 Bot 可以使用手机 API。密钥只保存在这台设备上。'}
         </Text>
         {state === 'loading' ? <Text role="status">正在读取配置…</Text> : state === 'edit' ? (
