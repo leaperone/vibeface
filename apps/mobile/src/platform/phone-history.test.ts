@@ -538,3 +538,19 @@ test('a lagging sliding window retains the last saved turns in the open chat, ph
   }))
   assert.equal(last, 'turn 25')
 })
+
+test('an older error cannot erase a subsequent conversation or revive fallback', () => {
+  const { history, reopen } = fixture()
+  history.choose(id, model, 'auto')
+  history.clearDraft(id)
+  const turns = [thread.messages[0], thread.messages[2],
+    { ...thread.messages[0], message_id: 'next-question' },
+    { ...thread.messages[1], message_id: 'next-reply' }]
+  history.remember([bot], { bot, messages: turns })
+  const lagging = { bot, messages: turns.slice(0, 2) }
+  const view = history.view(id, lagging)
+  assert.equal(view.messages.at(-1)?.message_id, 'next-reply')
+  assert.equal(phoneReplies(view, true), false)
+  history.remember([bot], lagging)
+  assert.equal(reopen().view(id).messages.at(-1)?.message_id, 'next-reply')
+})

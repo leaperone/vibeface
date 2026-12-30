@@ -77,11 +77,13 @@ function fresherBot(prev: BotProfile, next: BotProfile): BotProfile {
 function withSavedTail(saved: BotMessage[], incoming: BotMessage[]) {
   const tail = incoming.at(-1)
   if (!tail) return saved
-  if (tail.role === 'error' || tail.message_id === saved.at(-1)?.message_id) return incoming
+  if (tail.message_id === saved.at(-1)?.message_id) return incoming
   const overlap = saved.findIndex(message => message.message_id === tail.message_id)
   if (overlap < 0) return incoming
   const ids = new Set(incoming.map(m => m.message_id))
-  return [...incoming, ...saved.slice(overlap + 1).filter(m => !ids.has(m.message_id))]
+  const missing = saved.slice(overlap + 1).filter(m => !ids.has(m.message_id))
+  if (tail.role === 'error' && !missing.some(m => m.role === 'user')) return incoming
+  return [...incoming, ...missing]
 }
 
 export function phoneContext(bot: BotProfile, messages: BotMessage[], content: string): ChatMessage[] {
