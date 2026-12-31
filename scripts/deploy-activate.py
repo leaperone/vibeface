@@ -769,7 +769,12 @@ def change_tables(db, plan, *, undo):
         raise
 
 
-def offline_tables(config, plan, *, undo=False):
+def verify_baseline(config, plan):
+    expected = table_plan(read_node_schema(config), plan['statements'])
+    require(all(plan[k] == value for k, value in expected.items()), 'offline schema differs from preflight')
+
+
+def offline_tables(config, plan, *, undo=False, check_only=False):
     """Keep the host lock in the parent. SQLite and all sidecars belong to the Node user."""
     import sqlite3
     from contextlib import closing
@@ -781,8 +786,11 @@ def offline_tables(config, plan, *, undo=False):
             os.setgroups([])
             os.setresgid(config['gid'], config['gid'], config['gid'])
             os.setresuid(config['uid'], config['uid'], config['uid'])
-            with closing(sqlite3.connect(path.as_uri() + '?mode=rw', uri=True, isolation_level=None)) as db:
-                change_tables(db, plan, undo=undo)
+            if check_only:
+                verify_baseline(config, plan)
+            else:
+                with closing(sqlite3.connect(path.as_uri() + '?mode=rw', uri=True, isolation_level=None)) as db:
+                    change_tables(db, plan, undo=undo)
         except BaseException as error:
             os.write(2, ('offline Node schema operation failed: ' + type(error).__name__ + '\n').encode())
             os._exit(1)
@@ -866,6 +874,8 @@ def activate(config, image, tag, source, version, *, rehearsed_from=None, schema
                             with archive.extractfile(member) as saved, (Path(config['data_dir']) / 'node.sqlite3').open('rb') as live:
                                 require(hashlib.file_digest(saved, 'sha256').digest() == hashlib.file_digest(live, 'sha256').digest(),
                                         'offline database backup differs')
+                        # Only arm undo after establishing ownership of the additions under node.lock.
+                        offline_tables(config, schema_plan, check_only=True)
                         journal['schema_plan'] = schema_plan
                         write_json(journal_path, journal)
                         with activation_timing('host_offline_tables'):
@@ -1319,7 +1329,11 @@ server {
             with TestCase().assertRaises(sqlite3.Error):
                 change_tables(db, table_plan(before, statements + [statements[1]]), undo=False)
             assert read_node_schema({'role': 'node', 'data_dir': str(data)}) == before
+            fixture = {'role': 'node', 'data_dir': str(data)}
+            verify_baseline(fixture, plan)
             change_tables(db, plan, undo=False)
+            with TestCase().assertRaisesRegex(ValueError, 'offline schema differs'):
+                verify_baseline(fixture, plan)
             db.execute("INSERT INTO extra VALUES('new')")
             with TestCase().assertRaisesRegex(ValueError, 'not empty'):
                 change_tables(db, plan, undo=True)
