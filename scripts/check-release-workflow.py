@@ -456,8 +456,10 @@ def check_deployment(source, entries):
           if [[ "$APPLY" == "true" ]]; then
             args+=(--origin .artifacts/node-rehearsal-origin.json)
           fi
-          sudo --preserve-env=GH_TOKEN python3 -B scripts/deploy-run.py rehearse "${args[@]}"'''
-    require(scalar(step, 'APPLY', indent=10) == '${{ inputs.apply }}'
+          sudo --preserve-env=GH_TOKEN,NODE_SCHEMA_APPROVAL python3 -B scripts/deploy-run.py rehearse "${args[@]}"'''
+    require(scalar(step, 'NODE_SCHEMA_APPROVAL', indent=10) == '${{ inputs.schema_approval }}'
+            and scalar(activate[1], 'NODE_SCHEMA_APPROVAL', indent=10) == '${{ inputs.schema_approval }}'
+            and scalar(step, 'APPLY', indent=10) == '${{ inputs.apply }}'
             and step.partition('\n        run:')[2].rstrip() == script.removeprefix('        run:'),
             'Node apply must rehearse the captured predecessor')
 

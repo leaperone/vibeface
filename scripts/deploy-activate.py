@@ -600,6 +600,8 @@ def rollback(journal, journal_path):
         with node_lock(config):
             require(hashlib.sha256((Path(config['data_dir']) / 'identity.json').read_bytes()).hexdigest()
                     == journal['identity_sha256'], 'identity changed; automatic rollback was refused')
+            if 'schema_plan' in journal:
+                offline_tables(config, journal['schema_plan'], undo=True)
     if previous and not restored:
         compose(previous, 'up', '-d', '--no-build', '--pull', 'never', 'service')
         wait_healthy(previous)
@@ -714,7 +716,81 @@ def read_node_schema(config):
         db.close()
 
 
-def activate(config, image, tag, source, version, *, rehearsed_from=None):
+def schema_digest(value):
+    return hashlib.sha256(json.dumps(value, separators=(',', ':')).encode()).hexdigest()
+
+
+def table_plan(definitions, statements):
+    """Only new tables and their own indexes can be undone without rebuilding existing tables."""
+    tables = []
+    for sql in statements:
+        table = re.match(r'CREATE TABLE ([a-zA-Z_]\w*)\s*\(', sql)
+        index = re.match(r'CREATE INDEX \w+ ON (\w+)\s*\(', sql)
+        if table:
+            tables.append(table[1])
+        else:
+            require(index and index[1] in tables, 'only new tables and their indexes can be approved')
+    require(tables and len(set(tables)) == len(tables), 'invalid new tables')
+    return {'before': schema_digest(sorted(definitions)), 'tables': tables, 'statements': statements,
+            'after': schema_digest(sorted(definitions + [sql.removesuffix(';') for sql in statements]))}
+
+
+def change_tables(db, plan, *, undo):
+    def definitions():
+        return [row[0] for row in db.execute(
+            "SELECT sql FROM sqlite_master WHERE sql IS NOT NULL AND name NOT LIKE 'sqlite_%'")]
+
+    db.execute('PRAGMA foreign_keys=ON')
+    db.execute('BEGIN IMMEDIATE')
+    try:
+        original = definitions()
+        observed = schema_digest(sorted(original))
+        if undo and observed == plan['before']:
+            db.rollback()
+            return
+        require(observed == plan['after' if undo else 'before'], 'Node schema changed after preflight')
+        if undo:
+            for table in reversed(plan['tables']):
+                require(re.fullmatch(r'[a-zA-Z_]\w*', table), 'invalid table name')
+                require(db.execute(f'SELECT 1 FROM "{table}" LIMIT 1').fetchone() is None,
+                        'new table is not empty; preserve data for reconciliation')
+                db.execute(f'DROP TABLE "{table}"')
+        else:
+            expected = table_plan(original, plan['statements'])
+            require(all(plan[k] == value for k, value in expected.items()), 'inconsistent schema plan')
+            for statement in plan['statements']:
+                db.execute(statement)
+        require(schema_digest(sorted(definitions())) == plan['before' if undo else 'after'], 'unexpected Node schema after repair')
+        require(db.execute('PRAGMA quick_check(1)').fetchone() == ('ok',)
+                and db.execute('PRAGMA foreign_key_check').fetchone() is None, 'Node database integrity check failed')
+        db.commit()
+    except BaseException:
+        db.rollback()
+        raise
+
+
+def offline_tables(config, plan, *, undo=False):
+    """Keep the host lock in the parent. SQLite and all sidecars belong to the Node user."""
+    import sqlite3
+    from contextlib import closing
+    path = checked_path(Path(config['data_dir']) / 'node.sqlite3')
+    require(path.is_file() and path.stat().st_uid == config['uid'], 'unexpected Node database owner')
+    child = os.fork()
+    if child == 0:
+        try:
+            os.setgroups([])
+            os.setresgid(config['gid'], config['gid'], config['gid'])
+            os.setresuid(config['uid'], config['uid'], config['uid'])
+            with closing(sqlite3.connect(path.as_uri() + '?mode=rw', uri=True, isolation_level=None)) as db:
+                change_tables(db, plan, undo=undo)
+        except BaseException as error:
+            os.write(2, ('offline Node schema operation failed: ' + type(error).__name__ + '\n').encode())
+            os._exit(1)
+        os._exit(0)
+    require(os.waitpid(child, 0)[1] == 0, 'offline Node schema operation failed; check journal before retrying')
+
+
+def activate(config, image, tag, source, version, *, rehearsed_from=None, schema_plan=None):
     with deployment_lock():
         directory = deployment_dir(config, create=True)
         with activation_timing('host_image_preflight'):
@@ -725,6 +801,11 @@ def activate(config, image, tag, source, version, *, rehearsed_from=None):
         if rehearsed_from is not None:
             require(node_origin(config, current) == rehearsed_from,
                     'current Node release differs from the rehearsed predecessor')
+        if schema_plan is not None:
+            require(current and config['role'] == 'node' and rehearsed_from
+                    and rehearsed_from['mode'] == 'upgrade' and current['tag'] != tag
+                    and schema_plan['approval'] == schema_digest([current['source_sha'], source, schema_plan['statements']]),
+                    'schema approval does not match the upgrade')
         fingerprint = hashlib.sha256(json.dumps([config, image, tag, source, version], sort_keys=True).encode()).hexdigest()
         if current and current['fingerprint'] == fingerprint:
             healthy(current)
@@ -778,6 +859,17 @@ def activate(config, image, tag, source, version, *, rehearsed_from=None):
                         stop(current)
                 with activation_timing('host_offline_backup'), node_lock(config):
                     backup_data(config, release / 'data.before.tar.gz')
+                    if schema_plan is not None:
+                        with tarfile.open(release / 'data.before.tar.gz', 'r:gz') as archive:
+                            member = archive.getmember('node.sqlite3')
+                            require(member.isfile() and member.size > 0, 'offline database backup is missing')
+                            with archive.extractfile(member) as saved, (Path(config['data_dir']) / 'node.sqlite3').open('rb') as live:
+                                require(hashlib.file_digest(saved, 'sha256').digest() == hashlib.file_digest(live, 'sha256').digest(),
+                                        'offline database backup differs')
+                        journal['schema_plan'] = schema_plan
+                        write_json(journal_path, journal)
+                        with activation_timing('host_offline_tables'):
+                            offline_tables(config, schema_plan)
             elif current:
                 with activation_timing('host_lease_and_stop'):
                     journal['phase'] = 'stopping_previous'; write_json(journal_path, journal)
@@ -802,13 +894,13 @@ def activate(config, image, tag, source, version, *, rehearsed_from=None):
             with activation_timing('host_rollback'):
                 rollback(journal, journal_path)
             raise
-        prune(directory, release, current, image)
+        prune(directory, release, current, image, keep_backup=schema_plan is not None)
         return {'status': 'activated', 'image': image, 'source_sha': source, 'version': version}
 
 
-def prune(directory, release, previous, image):
-    # The backups and the old release only serve a rollback; once confirmed, the host keeps the new one.
-    for name in ('nginx.before', 'data.before.tar.gz'):
+def prune(directory, release, previous, image, *, keep_backup=False):
+    # A table upgrade retains its offline backup until the next confirmed release.
+    for name in ('nginx.before',) if keep_backup else ('nginx.before', 'data.before.tar.gz'):
         (release / name).unlink(missing_ok=True)
     for old in directory.glob('release-*'):
         if old != release:
@@ -1209,6 +1301,34 @@ server {
         assert sorted(Path(temporary).iterdir()) == listing, 'reading the Node schema left files beside the database'
         with TestCase().assertRaisesRegex(ValueError, 'does not exist'):
             read_node_schema({'role': 'node', 'data_dir': str(Path(temporary) / 'absent')})
+    with tempfile.TemporaryDirectory() as temporary:
+        import sqlite3
+        from contextlib import closing
+        data = Path(temporary).resolve()
+        with closing(sqlite3.connect(data / 'node.sqlite3', isolation_level=None)) as db:
+            db.executescript("PRAGMA journal_mode=WAL; CREATE TABLE original(id TEXT); INSERT INTO original VALUES('kept');")
+            before = read_node_schema({'role': 'node', 'data_dir': str(data)})
+            statements = ['CREATE TABLE extra (id TEXT PRIMARY KEY);', 'CREATE INDEX by_id ON extra (id);']
+            plan = table_plan(before, statements)
+            with TestCase().assertRaises(ValueError):
+                table_plan(before, ['ALTER TABLE original ADD COLUMN x TEXT;'])
+            with TestCase().assertRaises(ValueError):
+                table_plan(before, ['CREATE INDEX by_id ON original (id);'])
+            with TestCase().assertRaises(ValueError):
+                change_tables(db, dict(plan, before='stale'), undo=False)
+            with TestCase().assertRaises(sqlite3.Error):
+                change_tables(db, table_plan(before, statements + [statements[1]]), undo=False)
+            assert read_node_schema({'role': 'node', 'data_dir': str(data)}) == before
+            change_tables(db, plan, undo=False)
+            db.execute("INSERT INTO extra VALUES('new')")
+            with TestCase().assertRaisesRegex(ValueError, 'not empty'):
+                change_tables(db, plan, undo=True)
+            assert db.execute('SELECT * FROM extra').fetchall() == [('new',)]
+            db.execute('DELETE FROM extra')
+            change_tables(db, plan, undo=True)
+            change_tables(db, plan, undo=True)
+            assert db.execute('SELECT * FROM original').fetchall() == [('kept',)]
+            assert read_node_schema({'role': 'node', 'data_dir': str(data)}) == before
     print('deployment activation self-test passed')
 
 
@@ -1225,6 +1345,7 @@ def main():
     parser.add_argument('--node-origin', action='store_true')
     parser.add_argument('--node-schema', action='store_true')
     parser.add_argument('--rehearsed-from', type=json.loads)
+    parser.add_argument('--schema-plan', type=json.loads)
     args = parser.parse_args()
     if args.self_test:
         self_test(); return
@@ -1234,7 +1355,7 @@ def main():
     config = validate_config(json.loads(raw))
     if args.node_schema:
         require(not any((args.node_origin, args.image, args.tag, args.source_sha, args.version, args.archive,
-                         args.archive_sha256, args.rehearsed_from)), 'unexpected options for Node schema')
+                         args.archive_sha256, args.rehearsed_from, args.schema_plan)), 'unexpected options for Node schema')
         if os.geteuid() == 0:
             # Any -wal/-shm SQLite creates must belong to the Node account, never root.
             os.setgroups([])
@@ -1244,7 +1365,7 @@ def main():
         return
     if args.node_origin:
         require(not any((args.image, args.tag, args.source_sha, args.version, args.archive,
-                         args.archive_sha256, args.rehearsed_from)), 'unexpected options for Node origin')
+                         args.archive_sha256, args.rehearsed_from, args.schema_plan)), 'unexpected options for Node origin')
         print(json.dumps(read_node_origin(config)))
         return
     require(all((args.image, args.tag, args.source_sha, args.version)), 'all activation pins are required')
@@ -1252,6 +1373,8 @@ def main():
             and re.fullmatch(VERSION, args.version), 'invalid activation pins')
     if args.rehearsed_from is not None:
         require(config['role'] == 'node' and isinstance(args.rehearsed_from, dict), 'invalid rehearsed predecessor')
+    if args.schema_plan is not None:
+        require(config['role'] == 'node' and args.rehearsed_from, 'schema plan requires a Node upgrade')
     expected_tag = {'node': 'core-v', 'app': 'app-v', 'www': 'www-v'}[config['role']] + args.version
     require(args.tag == expected_tag, 'tag and version differ')
     require(bool(args.archive) == bool(args.archive_sha256), 'archive and its digest must be supplied together')
@@ -1261,6 +1384,8 @@ def main():
         with activation_timing('host_import'):
             image = import_image(args.archive, args.archive_sha256, args.image)
     origin = {} if args.rehearsed_from is None else {'rehearsed_from': args.rehearsed_from}
+    if args.schema_plan is not None:
+        origin['schema_plan'] = args.schema_plan
     print(json.dumps(activate(config, image, args.tag, args.source_sha, args.version, **origin)))
 
 
