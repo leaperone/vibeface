@@ -712,7 +712,9 @@ test('an uncertain remote dispatch asks for a receipt, not a new invitation', as
     if (method === 'ticket_create') throw new Error('remote write outcome unknown; query ticket_get before retrying')
     return { tickets: [makeTicket()] }
   })
-  const result = await store.submit(scope, connection, makeTicket())
+  const result = await store.submit(scope, connection, {
+    title: 'Run tests', prompt: 'pnpm test', cwd: '/repo', target_node: 'node-b', agent: 'codex',
+  })
   assert.equal(result.outcome, 'uncertain')
   assert.match(result.message, /工单/)
   assert.doesNotMatch(result.message, /加入链接/)
