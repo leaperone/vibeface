@@ -15,3 +15,9 @@ test('invitation errors still explain how to rejoin', () => {
   }
   assert.equal(humanError('ticket has expired'), spentInviteText)
 })
+
+test('an uncertain cancellation does not imply another dispatch', () => {
+  const message = humanError('remote write outcome unknown; query ticket_get before retrying', 'outcome_unknown', '取消工单')
+  assert.match(message, /工单.*结果/)
+  assert.doesNotMatch(message, /派发|加入链接/)
+})
