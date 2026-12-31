@@ -202,12 +202,14 @@ impl Runtime {
             let reply = self
                 .peer_rpc_write_safe(network, &target, &mut payload)
                 .await?;
-            ticket_write_reply(
+            let receipt = ticket_write_reply(
                 reply,
                 &target,
                 &ticket_id_for(&target, &call_ref),
                 &call_ref,
-            )
+            )?;
+            self.sync_ticket_receipt(network, &target).await;
+            Ok(receipt)
         }
     }
 
@@ -460,9 +462,29 @@ impl Runtime {
             ))
     }
 
+    // Only the caller's wait is bounded. The signed pull owns any membership updates
+    // and must publish their effects even if the client disconnects after confirmation.
+    pub(super) async fn sync_ticket_receipt(self: &Arc<Self>, network: &str, target: &str) {
+        let (done, wait) = tokio::sync::oneshot::channel();
+        let node = self.clone();
+        let net = network.to_owned();
+        let peer = target.to_owned();
+        let started = self.spawn_background(async move {
+            if !matches!(node.sync_peer_events(&net, &peer).await, Ok(true)) {
+                node.wake_sync(&peer);
+            }
+            let _ = done.send(());
+        });
+        if started.is_err() {
+            self.wake_sync(target);
+            return;
+        }
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(2), wait).await;
+    }
+
     /// A bounded, possibly lagging list cannot prove that the target never accepted a write.
     pub(super) async fn ticket_receipt(
-        &self,
+        self: &Arc<Self>,
         network: &str,
         target: &str,
         reference: &str,
@@ -496,7 +518,7 @@ impl Runtime {
                     && ticket.call_ref == reference,
                 "unexpected ticket receipt"
             );
-            self.wake_sync(target);
+            self.sync_ticket_receipt(network, target).await;
         }
         Ok(receipt)
     }

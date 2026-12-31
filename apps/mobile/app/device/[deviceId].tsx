@@ -17,6 +17,17 @@ import { SafeAreaView } from 'react-native-safe-area-context'
 export default function DeviceDetailScreen() {
   const { deviceId } = useLocalSearchParams<{ deviceId: string }>()
   const { ready } = useDevice()
+  const canManage = ready?.principal.can_manage === true || ready?.principal.source === 'local_session'
+  if (!canManage) {
+    return <View className="flex-1 justify-center px-4">
+      <Text className="text-center text-secondary">{ready ? '请在管理设备上修改节点设置。' : '设备暂时离线。'}</Text>
+    </View>
+  }
+  return <NodeSettings key={JSON.stringify([ready.principal.network_id, deviceId])} deviceId={deviceId} />
+}
+
+function NodeSettings({ deviceId }: { deviceId: string }) {
+  const { ready } = useDevice()
   const [settings, setSettings] = useState<Record<string, unknown> | null>(null)
   const [probes, setProbes] = useState<Record<string, unknown> | null>(null)
   const [rootsInput, setRootsInput] = useState('')

@@ -98,3 +98,122 @@ async fn a_round_left_behind_pulls_again_without_waiting_for_hello() -> Result<(
     sender.shutdown().await;
     result
 }
+
+#[tokio::test]
+#[ignore = "requires real loopback QUIC"]
+async fn remote_receipt_makes_signed_ticket_readable_without_replaying_work() -> Result<()> {
+    let (target, _target_dir) = peer().await?;
+    let (reader, _reader_dir) = peer().await?;
+    let author = target.identity.device_id()?;
+    let dispatcher = reader.identity.device_id()?;
+    let state = target
+        .identity
+        .sign_network_fixture(1, vec![author.clone(), dispatcher.clone()])?;
+    let net = state.genesis.network_id.clone();
+    target.install_membership(state.clone()).await?;
+    reader.install_membership(state).await?;
+    reader.net()?.learn(&target.net()?.addr()).await;
+    let identity = target.identity.clone();
+    let network = net.clone();
+    let id = target
+        .store
+        .call("test.receipt", move |store| {
+            let target_node = identity.device_id()?;
+            let ticket_id = ticket_id_for(&target_node, "check-receipt");
+            store.append_entry(
+                &identity,
+                &network,
+                EntryBody::TicketCreated {
+                    ticket_id: ticket_id.clone(),
+                    call_ref: "check-receipt".into(),
+                    title: "Read only".into(),
+                    prompt: "Reply OK".into(),
+                    target_node,
+                    dispatcher,
+                    agent: "codex".into(),
+                    model: None,
+                    effort: None,
+                    cwd: "/tmp".into(),
+                    isolation: None,
+                },
+            )?;
+            store.append_entry(
+                &identity,
+                &network,
+                EntryBody::TicketFinished {
+                    ticket_id: ticket_id.clone(),
+                    outcome: TicketOutcome::Completed,
+                    result_text: "OK".into(),
+                    failure_reason: None,
+                    failure_kind: None,
+                    finished_at_ms: now_ms(),
+                },
+            )?;
+            Ok(ticket_id)
+        })
+        .await?;
+    let result = async {
+        assert!(reader.ticket_list(&net, None, None, 10).await?.is_empty());
+        let receipt = reader
+            .ticket_receipt(&net, &author, "check-receipt")
+            .await?
+            .context("missing receipt")?;
+        assert_eq!(receipt.ticket_id, id);
+        assert_eq!(reader.ticket_get(&net, &id).await?.result_text, "OK");
+        assert_eq!(reader.ticket_list(&net, None, None, 10).await?.len(), 1);
+        reader
+            .store
+            .read("test.no_replay", |s| {
+                assert!(s.running_ticket_ids()?.is_empty());
+                Ok(())
+            })
+            .await
+    }
+    .await;
+    reader.shutdown().await;
+    target.shutdown().await;
+    result
+}
+
+#[tokio::test]
+#[ignore = "requires real loopback QUIC"]
+async fn dropping_the_receipt_waiter_does_not_cancel_signed_sync() -> Result<()> {
+    let (target, _target_dir) = peer().await?;
+    let (reader, _reader_dir) = peer().await?;
+    let author = target.identity.device_id()?;
+    let state = target
+        .identity
+        .sign_network_fixture(1, vec![author.clone(), reader.identity.device_id()?])?;
+    let net = state.genesis.network_id.clone();
+    target.install_membership(state.clone()).await?;
+    reader.install_membership(state).await?;
+    reader.net()?.learn(&target.net()?.addr()).await;
+    let result = async {
+        target
+            .bot_rpc(
+                &net,
+                "bot_create",
+                json!({"call_ref":"receipt-sync", "name":"Example"}),
+            )
+            .await?;
+        tokio::select! {
+            biased;
+            () = reader.sync_ticket_receipt(&net, &author) => bail!("expected a pending read"),
+            () = std::future::ready(()) => {}
+        }
+        tokio::time::timeout(PROBE_TIMEOUT, async {
+            loop {
+                let response = reader.bot_rpc(&net, "bot_list", json!({})).await?;
+                if response["bots"][0]["name"] == "Example" {
+                    return Ok::<_, anyhow::Error>(());
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await?
+    }
+    .await;
+    reader.shutdown().await;
+    target.shutdown().await;
+    result
+}

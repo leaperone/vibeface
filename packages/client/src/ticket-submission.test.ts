@@ -702,3 +702,22 @@ test('explicit remote rejection releases the prior request for correction', asyn
   assert.equal(store.getEntry(scope).kind, 'idle')
   assert.equal((await store.submit(scope, connection, { ...input, cwd: '/repo' })).outcome, 'created')
 })
+
+test('an uncertain remote dispatch asks for a receipt, not a new invitation', async () => {
+  const store = createTicketSubmissionStore({ callRefFactory: () => 'ref-1' })
+  const scope = createTicketScope('net-1')
+  const calls: string[] = []
+  const { connection } = makeConnection('net-1', 1, async method => {
+    calls.push(method)
+    if (method === 'ticket_create') throw new Error('remote write outcome unknown; query ticket_get before retrying')
+    return { tickets: [makeTicket()] }
+  })
+  const result = await store.submit(scope, connection, {
+    title: 'Run tests', prompt: 'pnpm test', cwd: '/repo', target_node: 'node-b', agent: 'codex',
+  })
+  assert.equal(result.outcome, 'uncertain')
+  assert.match(result.message, /工单/)
+  assert.doesNotMatch(result.message, /加入链接/)
+  assert.equal((await store.reconcile(scope, connection)).outcome, 'found')
+  assert.deepEqual(calls, ['ticket_create', 'ticket_list'])
+})

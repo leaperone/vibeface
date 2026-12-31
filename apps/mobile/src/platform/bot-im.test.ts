@@ -578,3 +578,18 @@ test('a new page cannot clamp the target against the previous bottom even when i
     }
   }
 })
+
+test('a delayed animation end cannot detach a newly opened chat from its latest reply', () => {
+  const messages = [msg('one', 'user', 'hello', 1)]
+  let state = applyMessagesChanged(createBotScrollState('chat'), { messages, hasThread: true }).state
+  state = applyLayoutChange(state, 500).state
+  state = applyContentSizeChange(state, 1200).state
+  // iOS can end the old scroll before delivering the new bottom offset.
+  state = applyMomentumEnd(state)
+  assert.equal(state.mode, 'following')
+  const next = applyMessagesChanged(state, {
+    messages: [...messages, msg('two', 'assistant', 'ok', 2)], hasThread: true,
+  })
+  assert.equal(next.command?.type, 'scrollToEnd')
+  assert.equal(selectScrollControls(next.state).showJumpLatest, false)
+})

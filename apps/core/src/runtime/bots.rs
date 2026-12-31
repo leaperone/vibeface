@@ -273,17 +273,7 @@ impl Runtime {
                         )),
                         BotIntent::Chat => n.answer_bot(&net, &thread).await,
                     };
-                    let (text, drafts, failed) = match result {
-                        Ok((text, drafts)) if !text.trim().is_empty() => {
-                            (truncate(text, MAX_MESSAGE_BYTES), drafts, false)
-                        }
-                        _ => (
-                            "未能生成回复。请检查当前节点的 Agent 配置和登录状态，然后重新发送。"
-                                .into(),
-                            vec![],
-                            true,
-                        ),
-                    };
+                    let (text, drafts, failed) = bot_reply_outcome(result);
                     let record = BotRecord::Reply {
                         bot_id: thread.bot.bot_id,
                         turn_id: pending,
@@ -574,6 +564,41 @@ impl Runtime {
     }
 }
 
+fn bot_failure_message(error: &anyhow::Error) -> &'static str {
+    let kind = error
+        .downcast_ref::<vibeface_bridge::failure::ExecFailure>()
+        .map(|failure| failure.kind)
+        .unwrap_or(FailureKind::Unknown);
+    match kind {
+        FailureKind::MissingKey => "节点没有配置这个模型服务的密钥。",
+        FailureKind::AuthFailed => "模型服务拒绝了验证。请检查节点的登录状态或密钥。",
+        FailureKind::Quota => "模型服务的额度已用完或请求过于频繁。",
+        FailureKind::MissingBinary => "节点找不到所选的执行程序。请检查安装位置。",
+        FailureKind::ExecutionDisabled => "节点没有启用所选的执行程序。",
+        FailureKind::NoModel => "所选模型不可用。请检查模型设置。",
+        FailureKind::NoBot => "目标节点没有启用 Bot 服务。",
+        FailureKind::WriterBusy => "另一个进程正在使用这个会话。",
+        FailureKind::Rejected => "这次请求被拒绝了。",
+        FailureKind::TimedOut => "等待模型回复超时，暂时无法确认结果。请先查看对话状态。",
+        FailureKind::Transport | FailureKind::Restarted | FailureKind::Lost => {
+            "回复中断，暂时无法确认结果。请先查看对话状态。"
+        }
+        FailureKind::Unknown => "没有收到回复，原因尚未确认。请检查节点和模型服务的状态。",
+    }
+}
+
+fn bot_reply_outcome(
+    result: Result<(String, Vec<TicketDraft>)>,
+) -> (String, Vec<TicketDraft>, bool) {
+    match result {
+        Ok((text, drafts)) if !text.trim().is_empty() => {
+            (truncate(text, MAX_MESSAGE_BYTES), drafts, false)
+        }
+        Ok(_) => ("模型返回了空回复。".into(), Vec::new(), true),
+        Err(error) => (bot_failure_message(&error).into(), Vec::new(), true),
+    }
+}
+
 fn latest(bot_id: &str) -> BotGetRequest {
     BotGetRequest {
         bot_id: bot_id.into(),
@@ -629,5 +654,31 @@ mod routing_tests {
             Some(FailureKind::NoModel)
         );
         assert_eq!(route_failure(&anyhow::anyhow!("unknown model")), None);
+    }
+
+    #[test]
+    fn reply_failure_uses_only_the_typed_reason() {
+        for (kind, expected) in [
+            (FailureKind::MissingKey, "密钥"),
+            (FailureKind::AuthFailed, "登录"),
+            (FailureKind::NoModel, "模型不可用"),
+            (FailureKind::Quota, "额度"),
+            (FailureKind::TimedOut, "超时"),
+            (FailureKind::Transport, "中断"),
+            (FailureKind::Lost, "中断"),
+            (FailureKind::Unknown, "尚未确认"),
+        ] {
+            let error = anyhow::Error::new(ExecFailure::new(kind, "private diagnostic"))
+                .context("private context");
+            let (text, drafts, failed) = bot_reply_outcome(Err(error));
+            assert!(failed && drafts.is_empty());
+            assert!(text.contains(expected) && !text.contains("private"));
+            assert_eq!(text.contains("登录"), kind == FailureKind::AuthFailed);
+        }
+        let (text, _, failed) = bot_reply_outcome(Err(anyhow::anyhow!("not logged in")));
+        assert!(failed && text.contains("尚未确认"));
+        assert!(!text.contains("登录") && !text.contains("重新发送"));
+        let (text, _, failed) = bot_reply_outcome(Ok(("   ".into(), vec![])));
+        assert!(failed && text.contains("空回复"));
     }
 }
