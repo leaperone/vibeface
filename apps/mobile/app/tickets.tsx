@@ -25,6 +25,8 @@ import {
   createTicketScope,
   isTicketSubmissionBusy,
   isTicketSubmissionGuarded,
+  ticketCopy,
+  ticketFilterOptions,
   ticketSubmissionStore,
   toTicketSubmissionConnection,
 } from '@vibeface/client/ticket-submission.ts'
@@ -38,13 +40,6 @@ import { ListChecks } from 'lucide-react-native'
 import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
 import { Pressable, ScrollView, View } from 'react-native'
 import { SafeAreaView } from 'react-native-safe-area-context'
-
-const FILTERS = [
-  { value: 'all' as const, label: '全部' },
-  { value: 'open' as const, label: '进行中' },
-  { value: 'finished' as const, label: '已完成' },
-  { value: 'cancelled' as const, label: '已取消' },
-]
 
 const toneClass: Record<ReturnType<typeof ticketStatusBadge>['tone'], string> = {
   info: 'text-info',
@@ -226,13 +221,13 @@ export default function TicketsScreen() {
 
   async function onCreate() {
     if (!ready || !submissionScope || !submissionConnection) {
-      setCreateError('当前离线，连上设备后再派发。')
+      setCreateError(ticketCopy.offlineSubmit)
       return
     }
     if (submissionBusy) return
 
     if (submission.kind === 'uncertain' && !canResubmit) {
-      setCreateError('请先刷新状态，查看工单是否已创建。')
+      setCreateError(ticketCopy.needReconcile)
       return
     }
     if (submission.kind === 'idle' && createBlocker) {
@@ -256,7 +251,7 @@ export default function TicketsScreen() {
             ...(model.trim() ? { model: model.trim() } : {}),
           }
         : null,
-      { actionLabel: '创建工单' },
+      { actionLabel: ticketCopy.createTicket },
     )
     if (activeNetworkRef.current !== startNetwork || !ready.isCurrent()) return
     if (result.outcome === 'created') {
@@ -296,13 +291,13 @@ export default function TicketsScreen() {
               size="sm"
               onPress={() => setShowCreate((v) => (guarded ? true : !v))}
             >
-              <Text>{guarded ? '派发进度' : showCreate ? '收起' : '新建工单'}</Text>
+              <Text>{guarded ? '派发进度' : showCreate ? '收起' : ticketCopy.newTicket}</Text>
             </Button>
           </View>
         </View>
 
         <Segmented
-          options={FILTERS}
+          options={[...ticketFilterOptions]}
           value={filter}
           onChange={(v) => setFilter(v as 'all' | TicketState)}
         />
@@ -351,7 +346,7 @@ export default function TicketsScreen() {
                   onPress={() => void handleReconcileCreate()}
                   disabled={!canReconcile || submissionBusy}
                 >
-                  <Text>{reconciling ? '正在检查…' : '刷新状态'}</Text>
+                  <Text>{reconciling ? ticketCopy.checking : ticketCopy.refreshStatus}</Text>
                 </Button>
               </AlertPanel>
             ) : null}
@@ -453,11 +448,11 @@ export default function TicketsScreen() {
 
             <Text className="text-xs text-secondary">
               {creating
-                ? '正在向目标节点派发工单，内容和目标节点已锁定。'
+                ? ticketCopy.createLocked
                 : submission.kind === 'uncertain'
                   ? submission.phase === 'ready_to_resubmit'
-                    ? '暂时没看到这张工单，重试时会沿用原来的内容、目标节点和编号。'
-                    : '内容和目标节点已锁定，请先刷新状态。'
+                    ? ticketCopy.unseenWillReuse
+                    : ticketCopy.lockedNeedRefresh
                   : createBlocker ?? ''}
             </Text>
 
@@ -470,7 +465,7 @@ export default function TicketsScreen() {
               }
             >
               <Text>
-                {creating ? '派发中…' : submission.kind === 'uncertain' ? '重试派发' : '创建并派发'}
+                {creating ? ticketCopy.dispatching : submission.kind === 'uncertain' ? ticketCopy.retryDispatch : ticketCopy.createAndDispatch}
               </Text>
             </Button>
           </Card>
@@ -482,7 +477,7 @@ export default function TicketsScreen() {
             <Skeleton className="h-20 rounded-panel" />
           </View>
         ) : tickets.length === 0 ? (
-          <Empty title="暂无工单" glyph={<ListChecks size={22} />} />
+          <Empty title={ticketCopy.emptyTickets} glyph={<ListChecks size={22} />} />
         ) : (
           tickets.map((ticket) => {
             const status = ticketStatusBadge(ticket)

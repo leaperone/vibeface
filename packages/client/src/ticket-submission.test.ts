@@ -1,6 +1,9 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
+import { readFileSync } from 'node:fs'
 import {
+  UNSET_TICKET_AGENT,
+  UNSET_TICKET_NODE,
   canExplicitReconcile,
   canManualResubmit,
   createTicketScope,
@@ -9,6 +12,10 @@ import {
   isTicketSubmissionBusy,
   isTicketSubmissionGuarded,
   isUncertainTicketWriteError,
+  ticketAgentSelectOptions,
+  ticketCopy,
+  ticketFilterOptions,
+  ticketNodeSelectOptions,
   ticketRetryScope,
   type TicketSubmissionConnection,
 } from './ticket-submission.ts'
@@ -720,4 +727,62 @@ test('an uncertain remote dispatch asks for a receipt, not a new invitation', as
   assert.doesNotMatch(result.message, /加入链接/)
   assert.equal((await store.reconcile(scope, connection)).outcome, 'found')
   assert.deepEqual(calls, ['ticket_create', 'ticket_list'])
+})
+
+test('ticket leftover copy stays on ticketCopy', () => {
+  assert.equal(ticketCopy.offlineSubmit, '当前离线，连上设备后再派发。')
+  assert.equal(ticketCopy.needReconcile, '请先刷新状态，查看工单是否已创建。')
+  assert.equal(ticketCopy.notFoundResubmit, '暂时没看到这张工单。重试会沿用原来的内容、目标节点和编号。')
+  assert.equal(ticketCopy.unseenWillReuse, '暂时没看到这张工单，重试时会沿用原来的内容、目标节点和编号。')
+  assert.notEqual(ticketCopy.unseenWillReuse, ticketCopy.notFoundResubmit)
+  assert.notEqual(ticketCopy.createLocked, ticketCopy.retryLocked)
+  assert.notEqual(ticketCopy.pickAgent, '请选择执行代理。')
+  assert.deepEqual(ticketFilterOptions.map((item) => item.value), ['all', 'open', 'finished', 'cancelled'])
+})
+
+test('ticket select options share one placeholder and keep unknown nodes selectable', () => {
+  assert.deepEqual(ticketAgentSelectOptions('codex').map((item) => item.value), ['codex', 'claude', 'antigravity'])
+  assert.equal(ticketAgentSelectOptions('').some((item) => item.value === UNSET_TICKET_AGENT), true)
+  assert.equal(ticketAgentSelectOptions('other')[0]?.label, '无效代理（other），请重新选择')
+  const nodes = [
+    { device_id: 'node-a', name: '工作室', online: true, local: false, revoked: false, max_seq: 0, head_hash: '' },
+    { device_id: 'gone', name: '旧设备', online: false, local: false, revoked: true, max_seq: 0, head_hash: '' },
+  ]
+  assert.equal(ticketNodeSelectOptions(nodes, '')[0]?.value, UNSET_TICKET_NODE)
+  assert.equal(ticketNodeSelectOptions(nodes, 'node-a').some((item) => item.label === '工作室（在线）'), true)
+  assert.equal(ticketNodeSelectOptions(nodes, 'gone').at(-1)?.label, '旧设备（已移除，请改选）')
+  assert.equal(ticketNodeSelectOptions(nodes, 'missing-node-id').at(-1)?.label, 'missing-node…（未在当前节点列表）')
+})
+
+test('web and mobile ticket screens do not rewrite leftover submission copy', () => {
+  const files = [
+    '../../../apps/app/src/routes/_app/tickets.index.tsx',
+    '../../../apps/app/src/routes/_app/tickets.$ticketId.tsx',
+    '../../../apps/app/src/features/bots/proposal-card.tsx',
+    '../../../apps/app/src/features/bots/bot-form.tsx',
+    '../../../apps/mobile/app/tickets.tsx',
+    '../../../apps/mobile/app/ticket/[ticketId].tsx',
+    '../../../apps/mobile/src/features/bots/proposal-card.tsx',
+    '../../../apps/mobile/src/features/bots/bot-form.tsx',
+  ]
+  const banned = [
+    ticketCopy.offlineSubmit,
+    ticketCopy.needReconcile,
+    ticketCopy.unseenWillReuse,
+    ticketCopy.createLocked,
+    ticketCopy.retryLocked,
+    ticketCopy.lockedNeedRefresh,
+    ticketCopy.dispatching,
+    ticketCopy.retryDispatch,
+    ticketCopy.confirmRetry,
+    ticketCopy.createAndDispatch,
+    ticketCopy.checking,
+    ticketCopy.refreshStatus,
+  ]
+  for (const relative of files) {
+    const source = readFileSync(new URL(relative, import.meta.url), 'utf8')
+    for (const text of banned) {
+      assert.equal(source.includes(`'${text}'`) || source.includes(`"${text}"`), false, `${relative} still hardcodes ${text}`)
+    }
+  }
 })

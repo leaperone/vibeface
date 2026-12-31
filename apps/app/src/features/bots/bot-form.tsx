@@ -11,6 +11,7 @@ import {
   type BotUpdateInput,
 } from '@vibeface/client/bots.ts'
 import type { NodeInfo } from '@vibeface/client/nodes.ts'
+import { ticketCopy } from '@vibeface/client/ticket-submission.ts'
 import { Alert } from '@vibeface/uiarc/alert/alert.tsx'
 import { Button } from '@vibeface/uiarc/button/button.tsx'
 import { Input } from '@vibeface/uiarc/input/input.tsx'
@@ -345,7 +346,7 @@ export function BotForm({
                   disabled={reconciling || busy}
                 >
                   <RefreshCw className={`h-3.5 w-3.5 ${reconciling ? 'animate-spin' : ''}`} />
-                  {reconciling ? '正在检查…' : '刷新状态'}
+                  {reconciling ? ticketCopy.checking : ticketCopy.refreshStatus}
                 </Button>
               </div>
             ) : null}

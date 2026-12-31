@@ -1,24 +1,27 @@
 import { Link, createFileRoute } from '@tanstack/react-router'
 import {
-  BOT_AGENTS,
-  BOT_AGENT_LABELS,
   botErrorMessage,
   isBotAgent,
   resolveTargetNode,
   ticketStatusBadge,
   validateDispatchDraft,
   validateTargetNode,
-  type BotAgent,
 } from '@vibeface/client/bots.ts'
 import { useDevice } from '@vibeface/client/identity/context.tsx'
 import { listNodes, type NodeInfo } from '@vibeface/client/nodes.ts'
 import {
   IDLE_TICKET_SUBMISSION,
+  UNSET_TICKET_AGENT,
+  UNSET_TICKET_NODE,
   canExplicitReconcile,
   canManualResubmit,
   createTicketScope,
   isTicketSubmissionBusy,
   isTicketSubmissionGuarded,
+  ticketAgentSelectOptions,
+  ticketCopy,
+  ticketFilterOptions,
+  ticketNodeSelectOptions,
   ticketSubmissionStore,
   toTicketSubmissionConnection,
 } from '@vibeface/client/ticket-submission.ts'
@@ -41,16 +44,6 @@ import { ArrowUpRight, ListChecks, Plus, RefreshCw } from 'lucide-react'
 import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
 
 export const Route = createFileRoute('/_app/tickets/')({ component: TicketsPage })
-
-const UNSET_NODE = '__unset__'
-const UNSET_AGENT = '__invalid_agent__'
-
-const FILTER_OPTIONS = [
-  { value: 'all', label: '全部' },
-  { value: 'open', label: '进行中' },
-  { value: 'finished', label: '已完成' },
-  { value: 'cancelled', label: '已取消' },
-]
 
 function TicketsPage() {
   const { ready, displayScope } = useDevice()
@@ -176,40 +169,8 @@ function TicketsPage() {
   const canReconcile = canExplicitReconcile(submission, submissionConnection)
   const canResubmit = canManualResubmit(submission, submissionConnection)
 
-  const agentOptions = useMemo(() => {
-    const base = BOT_AGENTS.map((id: BotAgent) => ({ value: id, label: BOT_AGENT_LABELS[id] }))
-    if (!isBotAgent(displayAgent.trim())) {
-      return [
-        {
-          value: UNSET_AGENT,
-          label: displayAgent.trim() ? `无效代理（${displayAgent.trim()}），请重新选择` : '请选择执行代理',
-        },
-        ...base,
-      ]
-    }
-    return base
-  }, [displayAgent])
-
-  const nodeOptions = useMemo(() => {
-    const activeNodes = nodes.filter((n) => !n.revoked)
-    const items = [
-      { value: UNSET_NODE, label: '请选择目标节点' },
-      ...activeNodes.map((n) => ({
-        value: n.device_id,
-        label: `${n.name || n.device_id.slice(0, 10)}（${n.online ? '在线' : '离线'}）`,
-      })),
-    ]
-    if (displayTargetNode && !activeNodes.some((n) => n.device_id === displayTargetNode)) {
-      const revokedMatch = nodes.find((n) => n.device_id === displayTargetNode && n.revoked)
-      items.push({
-        value: displayTargetNode,
-        label: revokedMatch
-          ? `${revokedMatch.name || displayTargetNode.slice(0, 12)}（已移除，请改选）`
-          : `${displayTargetNode.slice(0, 12)}…（未在当前节点列表）`,
-      })
-    }
-    return items
-  }, [nodes, displayTargetNode])
+  const agentOptions = useMemo(() => ticketAgentSelectOptions(displayAgent), [displayAgent])
+  const nodeOptions = useMemo(() => ticketNodeSelectOptions(nodes, displayTargetNode), [nodes, displayTargetNode])
 
   const resolvedTarget = useMemo(() => resolveTargetNode(displayTargetNode, nodes), [displayTargetNode, nodes])
   const targetCheck = useMemo(() => validateTargetNode(displayTargetNode, nodes), [displayTargetNode, nodes])
@@ -247,13 +208,13 @@ function TicketsPage() {
   async function onCreate(event: React.FormEvent) {
     event.preventDefault()
     if (!ready || !submissionScope || !submissionConnection) {
-      setCreateError('当前离线，连上设备后再派发。')
+      setCreateError(ticketCopy.offlineSubmit)
       return
     }
     if (submissionBusy) return
 
     if (submission.kind === 'uncertain' && !canResubmit) {
-      setCreateError('请先刷新状态，查看工单是否已创建。')
+      setCreateError(ticketCopy.needReconcile)
       return
     }
     if (submission.kind === 'idle' && createBlocker) {
@@ -277,7 +238,7 @@ function TicketsPage() {
             ...(model.trim() ? { model: model.trim() } : {}),
           }
         : null,
-      { actionLabel: '创建工单' },
+      { actionLabel: ticketCopy.createTicket },
     )
     if (activeNetworkRef.current !== startNetwork || !ready.isCurrent()) return
     if (result.outcome === 'created') {
@@ -316,7 +277,7 @@ function TicketsPage() {
             onClick={() => setShowCreate((v) => (guarded ? true : !v))}
           >
             <Plus className="h-4 w-4" />
-            {guarded ? '查看派发进度' : showCreate ? '收起新建' : '新建工单'}
+            {guarded ? '查看派发进度' : showCreate ? '收起新建' : ticketCopy.newTicket}
           </Button>
         </div>
       </header>
@@ -353,7 +314,7 @@ function TicketsPage() {
 
       <SegmentedControl
         label="工单筛选"
-        options={FILTER_OPTIONS}
+        options={[...ticketFilterOptions]}
         value={filter}
         onValueChange={(v) => setFilter(v as 'all' | TicketState)}
       />
@@ -374,7 +335,7 @@ function TicketsPage() {
                       disabled={!canReconcile || submissionBusy}
                     >
                       <RefreshCw className={`h-3.5 w-3.5 ${reconciling ? 'animate-spin' : ''}`} />
-                      {reconciling ? '正在检查…' : '刷新状态'}
+                      {reconciling ? ticketCopy.checking : ticketCopy.refreshStatus}
                     </Button>
                   </div>
                 </div>
@@ -404,11 +365,11 @@ function TicketsPage() {
                 <Select
                   label="目标节点"
                   options={nodeOptions}
-                  value={displayTargetNode || UNSET_NODE}
+                  value={displayTargetNode || UNSET_TICKET_NODE}
                   onValueChange={(next) => {
                     if (guarded) return
                     setCreateError(null)
-                    setTargetNode(next === UNSET_NODE ? '' : next)
+                    setTargetNode(next === UNSET_TICKET_NODE ? '' : next)
                   }}
                   disabled={guarded}
                 />
@@ -431,9 +392,9 @@ function TicketsPage() {
               <Select
                 label="执行代理"
                 options={agentOptions}
-                value={isBotAgent(displayAgent.trim()) ? displayAgent.trim() : UNSET_AGENT}
+                value={isBotAgent(displayAgent.trim()) ? displayAgent.trim() : UNSET_TICKET_AGENT}
                 onValueChange={(next) => {
-                  if (guarded || next === UNSET_AGENT) return
+                  if (guarded || next === UNSET_TICKET_AGENT) return
                   setCreateError(null)
                   setAgent(next)
                 }}
@@ -495,11 +456,11 @@ function TicketsPage() {
             <div className="flex flex-wrap items-center justify-between gap-2">
               <span className="text-xs text-secondary">
                 {creating
-                  ? '正在向目标节点派发工单，内容和目标节点已锁定。'
+                  ? ticketCopy.createLocked
                   : submission.kind === 'uncertain'
                     ? submission.phase === 'ready_to_resubmit'
-                      ? '暂时没看到这张工单，重试时会沿用原来的内容、目标节点和编号。'
-                      : '内容和目标节点已锁定，请先刷新状态。'
+                      ? ticketCopy.unseenWillReuse
+                      : ticketCopy.lockedNeedRefresh
                     : createBlocker ?? ''}
               </span>
               <div className="flex justify-end gap-2">
@@ -521,7 +482,7 @@ function TicketsPage() {
                     (submission.kind === 'uncertain' ? !canResubmit : Boolean(createBlocker))
                   }
                 >
-                  {creating ? '派发中…' : submission.kind === 'uncertain' ? '重试派发' : '创建并派发'}
+                  {creating ? ticketCopy.dispatching : submission.kind === 'uncertain' ? ticketCopy.retryDispatch : ticketCopy.createAndDispatch}
                 </Button>
               </div>
             </div>
@@ -536,7 +497,7 @@ function TicketsPage() {
         </div>
       ) : tickets.length === 0 ? (
         <EmptyState
-          title="暂无工单"
+          title={ticketCopy.emptyTickets}
           description="点击右上角新建独立工单，或在 Bot 对话中确认派发任务。"
           icon={<ListChecks className="h-5 w-5" />}
         />

@@ -1,7 +1,5 @@
 import { Link } from '@tanstack/react-router'
 import {
-  BOT_AGENTS,
-  BOT_AGENT_LABELS,
   botErrorMessage,
   isBotAgent,
   isTicketTerminal,
@@ -10,7 +8,6 @@ import {
   ticketStatusBadge,
   validateDispatchDraft,
   validateTargetNode,
-  type BotAgent,
   type BotProposal,
   type TicketDraft,
 } from '@vibeface/client/bots.ts'
@@ -19,11 +16,16 @@ import { useDevice } from '@vibeface/client/identity/context.tsx'
 import type { NodeInfo } from '@vibeface/client/nodes.ts'
 import {
   IDLE_TICKET_SUBMISSION,
+  UNSET_TICKET_AGENT,
+  UNSET_TICKET_NODE,
   canExplicitReconcile,
   canManualResubmit,
   isTicketSubmissionBusy,
   isTicketSubmissionGuarded,
   prepareTicketRetry,
+  ticketAgentSelectOptions,
+  ticketCopy,
+  ticketNodeSelectOptions,
   ticketRetryScope,
   ticketSubmissionStore,
   toTicketSubmissionConnection,
@@ -41,9 +43,6 @@ import { Select } from '@vibeface/uiarc/select/select.tsx'
 import { Textarea } from '@vibeface/uiarc/textarea/textarea.tsx'
 import { ArrowUpRight, Check, RefreshCw, RotateCcw, Square, X } from 'lucide-react'
 import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
-
-const UNSET_NODE = '__unset__'
-const UNSET_AGENT = '__invalid_agent__'
 
 interface ProposalCardProps {
   proposal: BotProposal
@@ -145,40 +144,8 @@ export function ProposalCard({
   )
   const targetCheck = useMemo(() => validateTargetNode(draft.target_node, nodes), [draft.target_node, nodes])
 
-  const agentOptions = useMemo(() => {
-    const base = BOT_AGENTS.map((id: BotAgent) => ({ value: id, label: BOT_AGENT_LABELS[id] }))
-    if (!isBotAgent(draft.agent.trim())) {
-      return [
-        {
-          value: UNSET_AGENT,
-          label: draft.agent.trim() ? `无效代理（${draft.agent.trim()}），请重新选择` : '请选择执行代理',
-        },
-        ...base,
-      ]
-    }
-    return base
-  }, [draft.agent])
-
-  const nodeOptions = useMemo(() => {
-    const activeNodes = nodes.filter((n) => !n.revoked)
-    const items = [
-      { value: UNSET_NODE, label: '请选择目标节点' },
-      ...activeNodes.map((n) => ({
-        value: n.device_id,
-        label: `${n.name || n.device_id.slice(0, 10)}（${n.online ? '在线' : '离线'}）`,
-      })),
-    ]
-    if (draft.target_node && !activeNodes.some((n) => n.device_id === draft.target_node)) {
-      const revokedMatch = nodes.find((n) => n.device_id === draft.target_node && n.revoked)
-      items.push({
-        value: draft.target_node,
-        label: revokedMatch
-          ? `${revokedMatch.name || draft.target_node.slice(0, 12)}（已移除，请改选）`
-          : `${draft.target_node.slice(0, 12)}…（未在当前节点列表）`,
-      })
-    }
-    return items
-  }, [nodes, draft.target_node])
+  const agentOptions = useMemo(() => ticketAgentSelectOptions(draft.agent), [draft.agent])
+  const nodeOptions = useMemo(() => ticketNodeSelectOptions(nodes, draft.target_node), [nodes, draft.target_node])
 
   if (proposal.state === 'dismissed') {
     return (
@@ -210,13 +177,13 @@ export function ProposalCard({
         <div className="flex flex-wrap items-center gap-2">
           <Button type="button" variant="secondary" size="sm" onClick={onRefresh}>
             <RefreshCw className="h-3.5 w-3.5" />
-            刷新状态
+            {ticketCopy.refreshStatus}
           </Button>
           {proposal.decision_ref ? (
             <Button type="button" variant="ghost" size="sm"
               disabled={!rpc || decisionState.busy}
               onClick={() => void onDispatch(proposal.draft)}>
-              {decisionState.busy ? '正在检查…' : '检查并继续派发'}
+              {decisionState.busy ? ticketCopy.checking : '检查并继续派发'}
             </Button>
           ) : null}
           {decisionState.error ? <Alert tone="danger" title={decisionState.error} /> : null}
@@ -306,7 +273,7 @@ export function ProposalCard({
 
     async function handleConfirmRetry() {
       if (!ready || !rpc || !submissionScope || !submissionConnection) {
-        setRetryError('当前离线，连上设备后再派发。')
+        setRetryError(ticketCopy.offlineSubmit)
         return
       }
       if (retryBusy || ticketActionBusy) return
@@ -315,7 +282,7 @@ export function ProposalCard({
       const startTicket = ticket.ticket_id
 
       if (submission.kind === 'uncertain' && !canResubmit) {
-        setRetryError('请先刷新状态，查看工单是否已创建。')
+        setRetryError(ticketCopy.needReconcile)
         return
       }
       if (!terminal && !canResubmit) return
@@ -432,7 +399,7 @@ export function ProposalCard({
               disabled={ticketActionBusy || retryBusy || !rpc}
             >
               <RotateCcw className="h-3.5 w-3.5" />
-              {guarded ? '查看重试进度' : '重新派发'}
+              {guarded ? ticketCopy.viewRetryProgress : ticketCopy.retryAgain}
             </Button>
           ) : null}
         </div>
@@ -479,7 +446,7 @@ export function ProposalCard({
                       disabled={!canReconcile || retryBusy || ticketActionBusy}
                     >
                       <RefreshCw className={`h-3.5 w-3.5 ${reconciling ? 'animate-spin' : ''}`} />
-                      {reconciling ? '正在检查…' : '刷新状态'}
+                      {reconciling ? ticketCopy.checking : ticketCopy.refreshStatus}
                     </Button>
                   </div>
                 </div>
@@ -491,11 +458,11 @@ export function ProposalCard({
             <div className="flex flex-wrap items-center justify-between gap-2">
               <span className="text-xs text-secondary">
                 {retrying || preparingRetry
-                  ? '正在向目标节点派发新工单，内容和目标节点已锁定。'
+                  ? ticketCopy.retryLocked
                   : submission.kind === 'uncertain'
                     ? submission.phase === 'ready_to_resubmit'
-                      ? '暂时没看到这张工单，重试时会沿用原来的内容、目标节点和编号。'
-                      : '内容和目标节点已锁定，请先刷新状态。'
+                      ? ticketCopy.unseenWillReuse
+                      : ticketCopy.lockedNeedRefresh
                     : ''}
               </span>
               <div className="flex flex-wrap justify-end gap-2">
@@ -526,10 +493,10 @@ export function ProposalCard({
                   }
                 >
                   {retrying || preparingRetry
-                    ? '派发中…'
+                    ? ticketCopy.dispatching
                     : submission.kind === 'uncertain'
-                      ? '重试派发'
-                      : '确认派发新工单'}
+                      ? ticketCopy.retryDispatch
+                      : ticketCopy.confirmRetry}
                 </Button>
               </div>
             </div>
@@ -631,11 +598,11 @@ export function ProposalCard({
             <Select
               label="目标节点"
               options={nodeOptions}
-              value={draft.target_node || UNSET_NODE}
+              value={draft.target_node || UNSET_TICKET_NODE}
               onValueChange={(next) => {
                 if (fieldsLocked) return
                 setValidationError(null)
-                setDraft((prev) => ({ ...prev, target_node: next === UNSET_NODE ? null : next }))
+                setDraft((prev) => ({ ...prev, target_node: next === UNSET_TICKET_NODE ? null : next }))
               }}
               disabled={fieldsLocked}
             />
@@ -658,9 +625,9 @@ export function ProposalCard({
           <Select
             label="执行代理"
             options={agentOptions}
-            value={isBotAgent(draft.agent.trim()) ? draft.agent.trim() : UNSET_AGENT}
+            value={isBotAgent(draft.agent.trim()) ? draft.agent.trim() : UNSET_TICKET_AGENT}
             onValueChange={(next) => {
-              if (fieldsLocked || next === UNSET_AGENT) return
+              if (fieldsLocked || next === UNSET_TICKET_AGENT) return
               setValidationError(null)
               setDraft((prev) => ({ ...prev, agent: next }))
             }}
@@ -754,7 +721,7 @@ export function ProposalCard({
                   disabled={decisionState.reconciling || decisionState.busy}
                 >
                   <RefreshCw className={`h-3.5 w-3.5 ${decisionState.reconciling ? 'animate-spin' : ''}`} />
-                  {decisionState.reconciling ? '正在检查…' : '刷新状态'}
+                  {decisionState.reconciling ? ticketCopy.checking : ticketCopy.refreshStatus}
                 </Button>
               </div>
             ) : null}
@@ -793,7 +760,7 @@ export function ProposalCard({
             {decisionState.busy
               ? '提交中…'
               : decisionState.uncertain && uncertainDecision === 'dispatch'
-                ? '重试派发'
+                ? ticketCopy.retryDispatch
                 : '确认并派发'}
           </Button>
         </div>

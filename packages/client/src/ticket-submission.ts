@@ -1,7 +1,17 @@
 // Preserve each original request across navigation. After a connection change, only
 // a read from the original target can enable a manual resubmission of that request.
 
-import { botErrorMessage, buildRetryTicketInput, createCallRef, isUncertainWriteError, validateCallRef, validateDispatchDraft } from './bots.ts'
+import {
+  BOT_AGENT_LABELS,
+  BOT_AGENTS,
+  botErrorMessage,
+  buildRetryTicketInput,
+  createCallRef,
+  isBotAgent,
+  isUncertainWriteError,
+  validateCallRef,
+  validateDispatchDraft,
+} from './bots.ts'
 import {
   createTicket,
   getTicket,
@@ -161,12 +171,88 @@ export interface TicketSubmissionStore {
   ): Promise<TicketReconcileResult>
 }
 
-const MSG_OFFLINE_SUBMIT = '当前离线，连上设备后再派发。'
-const MSG_OFFLINE_RECONCILE = '当前离线，连上设备后再刷新状态。'
-const MSG_INTERRUPTED_SUBMIT = '连接已切换，派发结果尚未确认。请先刷新状态，查看工单是否已创建。'
-const MSG_INTERRUPTED_RECONCILE = '连接已切换，暂时无法确认派发结果。请先刷新状态。'
-const MSG_NEED_RECONCILE = '请先刷新状态，查看工单是否已创建。'
-const MSG_NOT_FOUND_RESUBMIT = '暂时没看到这张工单。重试会沿用原来的内容、目标节点和编号。'
+export const UNSET_TICKET_NODE = '__unset__'
+export const UNSET_TICKET_AGENT = '__invalid_agent__'
+
+/**
+ * Shared ticket-submission copy. Do not merge `unseenWillReuse` into `notFoundResubmit`
+ * (comma vs period, `重试时会` vs `重试会`). Do not merge `createLocked` into `retryLocked`.
+ * Do not merge `pickAgent` into the thrown `请选择执行代理。`.
+ */
+export const ticketCopy = {
+  offlineSubmit: '当前离线，连上设备后再派发。',
+  offlineReconcile: '当前离线，连上设备后再刷新状态。',
+  interruptedSubmit: '连接已切换，派发结果尚未确认。请先刷新状态，查看工单是否已创建。',
+  interruptedReconcile: '连接已切换，暂时无法确认派发结果。请先刷新状态。',
+  needReconcile: '请先刷新状态，查看工单是否已创建。',
+  notFoundResubmit: '暂时没看到这张工单。重试会沿用原来的内容、目标节点和编号。',
+  unseenWillReuse: '暂时没看到这张工单，重试时会沿用原来的内容、目标节点和编号。',
+  checking: '正在检查…',
+  refreshStatus: '刷新状态',
+  lockedNeedRefresh: '内容和目标节点已锁定，请先刷新状态。',
+  dispatching: '派发中…',
+  retryDispatch: '重试派发',
+  createLocked: '正在向目标节点派发工单，内容和目标节点已锁定。',
+  retryLocked: '正在向目标节点派发新工单，内容和目标节点已锁定。',
+  createAndDispatch: '创建并派发',
+  confirmRetry: '确认派发新工单',
+  createTicket: '创建工单',
+  newTicket: '新建工单',
+  emptyTickets: '暂无工单',
+  viewRetryProgress: '查看重试进度',
+  retryAgain: '重新派发',
+  pickAgent: '请选择执行代理',
+  pickNode: '请选择目标节点',
+  invalidAgent: (agent: string) => `无效代理（${agent}），请重新选择`,
+  nodeOnline: (name: string) => `${name}（在线）`,
+  nodeOffline: (name: string) => `${name}（离线）`,
+  nodeRevoked: (name: string) => `${name}（已移除，请改选）`,
+  nodeMissing: (id: string) => `${id.slice(0, 12)}…（未在当前节点列表）`,
+} as const
+
+export const ticketFilterOptions = [
+  { value: 'all', label: '全部' },
+  { value: 'open', label: '进行中' },
+  { value: 'finished', label: '已完成' },
+  { value: 'cancelled', label: '已取消' },
+] as const
+
+export function ticketAgentSelectOptions(agent: string): { value: string; label: string }[] {
+  const base = BOT_AGENTS.map((id) => ({ value: id, label: BOT_AGENT_LABELS[id] }))
+  const trimmed = agent.trim()
+  if (isBotAgent(trimmed)) return base
+  return [
+    { value: UNSET_TICKET_AGENT, label: trimmed ? ticketCopy.invalidAgent(trimmed) : ticketCopy.pickAgent },
+    ...base,
+  ]
+}
+
+export function ticketNodeSelectOptions(
+  nodes: readonly NodeInfo[],
+  selected?: string | null,
+): { value: string; label: string }[] {
+  const activeNodes = nodes.filter((node) => !node.revoked)
+  const items = [
+    { value: UNSET_TICKET_NODE, label: ticketCopy.pickNode },
+    ...activeNodes.map((node) => {
+      const name = node.name || node.device_id.slice(0, 10)
+      return {
+        value: node.device_id,
+        label: node.online ? ticketCopy.nodeOnline(name) : ticketCopy.nodeOffline(name),
+      }
+    }),
+  ]
+  if (selected && !activeNodes.some((node) => node.device_id === selected)) {
+    const revokedMatch = nodes.find((node) => node.device_id === selected && node.revoked)
+    items.push({
+      value: selected,
+      label: revokedMatch
+        ? ticketCopy.nodeRevoked(revokedMatch.name || selected.slice(0, 12))
+        : ticketCopy.nodeMissing(selected),
+    })
+  }
+  return items
+}
 
 export function isTicketSubmissionGuarded(entry: TicketSubmissionEntry): boolean {
   return entry.kind !== 'idle'
@@ -284,8 +370,8 @@ export function createTicketSubmissionStore(
       request: entry.request,
       reason: 'interrupted',
       message: entry.kind === 'uncertain' && entry.phase === 'reconciling'
-        ? MSG_INTERRUPTED_RECONCILE
-        : MSG_INTERRUPTED_SUBMIT,
+        ? ticketCopy.interruptedReconcile
+        : ticketCopy.interruptedSubmit,
     }
   }
 
@@ -326,12 +412,12 @@ export function createTicketSubmissionStore(
     input: TicketInput,
     opts: { actionLabel?: string } = {},
   ): Promise<TicketSubmitResult> {
-    const actionLabel = opts.actionLabel ?? '创建工单'
+    const actionLabel = opts.actionLabel ?? ticketCopy.createTicket
     if (!connection || !connection.isCurrent()) {
-      return { outcome: 'blocked', error: MSG_OFFLINE_SUBMIT }
+      return { outcome: 'blocked', error: ticketCopy.offlineSubmit }
     }
     if (connection.networkId !== scope.networkId) {
-      return { outcome: 'blocked', error: MSG_INTERRUPTED_SUBMIT }
+      return { outcome: 'blocked', error: ticketCopy.interruptedSubmit }
     }
 
     syncConnection(connection)
@@ -352,7 +438,7 @@ export function createTicketSubmissionStore(
         current.networkId !== connection.networkId ||
         current.reconciledGeneration !== connection.generation
       ) {
-        return { outcome: 'blocked', error: MSG_NEED_RECONCILE }
+        return { outcome: 'blocked', error: ticketCopy.needReconcile }
       }
       // Replay the exact frozen payload including target_node and call_ref.
       request = current.request
@@ -402,9 +488,9 @@ export function createTicketSubmissionStore(
       const error = botErrorMessage(err, actionLabel)
       if (!isUncertainTicketWriteError(err)) {
         setEntry(key, null)
-        return { outcome: 'rejected', error: actionLabel === '创建工单' ? '工单创建失败。' : '工单派发失败。' }
+        return { outcome: 'rejected', error: actionLabel === ticketCopy.createTicket ? '工单创建失败。' : '工单派发失败。' }
       }
-      const message = error + MSG_NEED_RECONCILE
+      const message = error + ticketCopy.needReconcile
       setEntry(key, { ...interrupted(attempt), reason: 'error', message })
       return { outcome: 'uncertain', message }
     }
@@ -415,7 +501,7 @@ export function createTicketSubmissionStore(
     connection: TicketSubmissionConnection | null,
   ): Promise<TicketReconcileResult> {
     if (!connection?.isCurrent() || connection.networkId !== scope.networkId) {
-      return { outcome: 'failed', error: MSG_OFFLINE_RECONCILE }
+      return { outcome: 'failed', error: ticketCopy.offlineReconcile }
     }
     syncConnection(connection)
     const key = ticketSubmissionScopeKey(scope)
@@ -442,13 +528,13 @@ export function createTicketSubmissionStore(
       }
       setEntry(key, {
         kind: 'uncertain', phase: 'ready_to_resubmit', networkId, request,
-        reason: 'not_found', message: MSG_NOT_FOUND_RESUBMIT,
+        reason: 'not_found', message: ticketCopy.notFoundResubmit,
         reconciledGeneration: connection.generation,
       }, connection)
       return { outcome: 'not_found' }
     } catch (err) {
       if (!active(key, attempt)) return { outcome: 'interrupted' }
-      const message = botErrorMessage(err, '刷新状态') + '暂时查不到结果，请稍后刷新。'
+      const message = botErrorMessage(err, ticketCopy.refreshStatus) + '暂时查不到结果，请稍后刷新。'
       setEntry(key, {
         kind: 'uncertain', phase: 'needs_reconcile', networkId, request,
         reason: 'reconcile_failed', message,

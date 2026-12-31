@@ -17,6 +17,7 @@ import {
 } from '@vibeface/client/bots.ts'
 import { useBots } from '@vibeface/client/bots-context.tsx'
 import type { NodeInfo } from '@vibeface/client/nodes.ts'
+import { ticketCopy } from '@vibeface/client/ticket-submission.ts'
 import { useEffect, useImperativeHandle, useMemo, useRef, useState, type Ref } from 'react'
 import { View } from 'react-native'
 import { shouldAutoExpandAdvanced } from './bot-settings-state'
@@ -337,7 +338,7 @@ export function MobileBotForm({
               onPress={handleReconcile}
               disabled={resolvedReconciling || busy}
             >
-              <Text>{resolvedReconciling ? '正在检查…' : '刷新状态'}</Text>
+              <Text>{resolvedReconciling ? ticketCopy.checking : ticketCopy.refreshStatus}</Text>
             </Button>
           ) : null}
         </AlertPanel>
