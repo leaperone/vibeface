@@ -29,6 +29,7 @@ import {
   isTicketSubmissionBusy,
   isTicketSubmissionGuarded,
   prepareTicketRetry,
+  ticketCopy,
   ticketRetryScope,
   ticketSubmissionStore,
   toTicketSubmissionConnection,
@@ -190,12 +191,12 @@ export function MobileProposalCard({
         </Text>
         <View className="flex-row flex-wrap gap-2">
           <Button variant="secondary" size="sm" onPress={onRefresh}>
-            <Text>刷新状态</Text>
+            <Text>{ticketCopy.refreshStatus}</Text>
           </Button>
           {proposal.decision_ref ? (
             <Button variant="ghost" size="sm" disabled={!rpc || decisionState.busy}
               onPress={() => void onDispatch(proposal.draft)}>
-              <Text>{decisionState.busy ? '正在检查…' : '检查并继续派发'}</Text>
+              <Text>{decisionState.busy ? ticketCopy.checking : '检查并继续派发'}</Text>
             </Button>
           ) : null}
           {decisionState.error ? <Text className="text-xs text-danger">{decisionState.error}</Text> : null}
@@ -285,7 +286,7 @@ export function MobileProposalCard({
 
     async function handleRetry() {
       if (!ready || !rpc || !submissionScope || !submissionConnection) {
-        setRetryError('当前离线，连上设备后再派发。')
+        setRetryError(ticketCopy.offlineSubmit)
         return
       }
       if (retryBusy || ticketBusy) return
@@ -294,7 +295,7 @@ export function MobileProposalCard({
       const startTicket = ticket.ticket_id
 
       if (submission.kind === 'uncertain' && !canResubmit) {
-        setRetryError('请先刷新状态，查看工单是否已创建。')
+        setRetryError(ticketCopy.needReconcile)
         return
       }
       if (!terminal && !canResubmit) return
@@ -407,7 +408,7 @@ export function MobileProposalCard({
               }}
               disabled={ticketBusy || retryBusy || !rpc}
             >
-              <Text>{guarded ? '查看重试进度' : '重新派发'}</Text>
+              <Text>{guarded ? ticketCopy.viewRetryProgress : ticketCopy.retryAgain}</Text>
             </Button>
           ) : null}
         </View>
@@ -441,7 +442,7 @@ export function MobileProposalCard({
                   onPress={() => void handleReconcileRetry()}
                   disabled={!canReconcile || retryBusy || ticketBusy}
                 >
-                  <Text>{reconciling ? '正在检查…' : '刷新状态'}</Text>
+                  <Text>{reconciling ? ticketCopy.checking : ticketCopy.refreshStatus}</Text>
                 </Button>
               </AlertPanel>
             ) : null}
@@ -449,10 +450,10 @@ export function MobileProposalCard({
             {retrying || preparingRetry || submission.kind === 'uncertain' ? (
               <Text className="text-xs text-secondary">
                 {retrying || preparingRetry
-                  ? '正在向目标节点派发新工单，内容和目标节点已锁定。'
+                  ? ticketCopy.retryLocked
                   : submission.kind === 'uncertain' && submission.phase === 'ready_to_resubmit'
-                    ? '暂时没看到这张工单，重试时会沿用原来的内容、目标节点和编号。'
-                    : '内容和目标节点已锁定，请先刷新状态。'}
+                    ? ticketCopy.unseenWillReuse
+                    : ticketCopy.lockedNeedRefresh}
               </Text>
             ) : null}
             <View className="flex-row flex-wrap justify-end gap-2">
@@ -474,10 +475,10 @@ export function MobileProposalCard({
               >
                 <Text>
                   {retrying || preparingRetry
-                    ? '派发中…'
+                    ? ticketCopy.dispatching
                     : submission.kind === 'uncertain'
-                      ? '重试派发'
-                      : '确认派发新工单'}
+                      ? ticketCopy.retryDispatch
+                      : ticketCopy.confirmRetry}
                 </Text>
               </Button>
             </View>
@@ -674,7 +675,7 @@ export function MobileProposalCard({
               onPress={onReconcile ?? onRefresh}
               disabled={decisionState.reconciling || decisionState.busy}
             >
-              <Text>{decisionState.reconciling ? '正在检查…' : '刷新状态'}</Text>
+              <Text>{decisionState.reconciling ? ticketCopy.checking : ticketCopy.refreshStatus}</Text>
             </Button>
           ) : null}
         </AlertPanel>
@@ -697,7 +698,7 @@ export function MobileProposalCard({
             {decisionState.busy
               ? '提交中…'
               : decisionState.uncertain && uncertainDecision === 'dispatch'
-                ? '重试派发'
+                ? ticketCopy.retryDispatch
                 : '确认并派发'}
           </Text>
         </Button>

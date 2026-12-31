@@ -26,6 +26,7 @@ import {
   canManualResubmit,
   isTicketSubmissionBusy,
   isTicketSubmissionGuarded,
+  ticketCopy,
   ticketRetryScope,
   ticketSubmissionStore,
   toTicketSubmissionConnection,
@@ -273,14 +274,14 @@ export default function TicketDetailScreen() {
 
   async function onConfirmRetry() {
     if (!ready || !ticketId || !submissionScope || !submissionConnection) {
-      setRetryError('当前离线，连上设备后再派发。')
+      setRetryError(ticketCopy.offlineSubmit)
       return
     }
     if (busy || submissionBusy) return
 
     if (submission.kind === 'uncertain') {
       if (!canResubmit) {
-        setRetryError('请先刷新状态，查看工单是否已创建。')
+        setRetryError(ticketCopy.needReconcile)
         return
       }
     } else {
@@ -428,7 +429,7 @@ export default function TicketDetailScreen() {
                   onPress={() => (retryOpen && !guarded ? setRetryOpen(false) : openRetry())}
                   disabled={busy || submissionBusy}
                 >
-                  <Text>{guarded ? '查看重试进度' : '重新派发'}</Text>
+                  <Text>{guarded ? ticketCopy.viewRetryProgress : ticketCopy.retryAgain}</Text>
                 </Button>
               ) : null}
             </View>
@@ -450,7 +451,7 @@ export default function TicketDetailScreen() {
                   onPress={() => void handleReconcileRetry()}
                   disabled={!canReconcile || busy || submissionBusy}
                 >
-                  <Text>{reconciling ? '正在检查…' : '刷新状态'}</Text>
+                  <Text>{reconciling ? ticketCopy.checking : ticketCopy.refreshStatus}</Text>
                 </Button>
               </AlertPanel>
             ) : null}
@@ -532,11 +533,11 @@ export default function TicketDetailScreen() {
             />
             <Text className="text-xs text-secondary">
               {retrying
-                ? '正在向目标节点派发新工单，内容和目标节点已锁定。'
+                ? ticketCopy.retryLocked
                 : submission.kind === 'uncertain'
                   ? submission.phase === 'ready_to_resubmit'
-                    ? '暂时没看到这张工单，重试时会沿用原来的内容、目标节点和编号。'
-                    : '内容和目标节点已锁定，请先刷新状态。'
+                    ? ticketCopy.unseenWillReuse
+                    : ticketCopy.lockedNeedRefresh
                   : retryBlocker ?? ''}
             </Text>
             <View className="flex-row flex-wrap justify-end gap-2">
@@ -557,10 +558,10 @@ export default function TicketDetailScreen() {
               >
                 <Text>
                   {retrying
-                    ? '派发中…'
+                    ? ticketCopy.dispatching
                     : submission.kind === 'uncertain'
-                      ? '重试派发'
-                      : '确认派发新工单'}
+                      ? ticketCopy.retryDispatch
+                      : ticketCopy.confirmRetry}
                 </Text>
               </Button>
             </View>

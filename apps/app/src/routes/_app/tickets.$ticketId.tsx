@@ -1,7 +1,5 @@
 import { Link, createFileRoute } from '@tanstack/react-router'
 import {
-  BOT_AGENTS,
-  BOT_AGENT_LABELS,
   botErrorMessage,
   buildRetryTicketInput,
   isBotAgent,
@@ -10,16 +8,20 @@ import {
   ticketStatusBadge,
   validateDispatchDraft,
   validateTargetNode,
-  type BotAgent,
 } from '@vibeface/client/bots.ts'
 import { useDevice } from '@vibeface/client/identity/context.tsx'
 import { listNodes, type NodeInfo } from '@vibeface/client/nodes.ts'
 import {
   IDLE_TICKET_SUBMISSION,
+  UNSET_TICKET_AGENT,
+  UNSET_TICKET_NODE,
   canExplicitReconcile,
   canManualResubmit,
   isTicketSubmissionBusy,
   isTicketSubmissionGuarded,
+  ticketAgentSelectOptions,
+  ticketCopy,
+  ticketNodeSelectOptions,
   ticketRetryScope,
   ticketSubmissionStore,
   toTicketSubmissionConnection,
@@ -44,9 +46,6 @@ import { ArrowLeft, ArrowUpRight, RefreshCw, RotateCcw, ScrollText, Square } fro
 import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
 
 export const Route = createFileRoute('/_app/tickets/$ticketId')({ component: TicketDetailPage })
-
-const UNSET_NODE = '__unset__'
-const UNSET_AGENT = '__invalid_agent__'
 
 function TicketDetailPage() {
   const { ticketId } = Route.useParams()
@@ -227,40 +226,11 @@ function TicketDetailPage() {
     }
   }
 
-  const agentOptions = useMemo(() => {
-    const base = BOT_AGENTS.map((id: BotAgent) => ({ value: id, label: BOT_AGENT_LABELS[id] }))
-    if (!isBotAgent(displayRetryAgent.trim())) {
-      return [
-        {
-          value: UNSET_AGENT,
-          label: displayRetryAgent.trim() ? `无效代理（${displayRetryAgent.trim()}），请重新选择` : '请选择执行代理',
-        },
-        ...base,
-      ]
-    }
-    return base
-  }, [displayRetryAgent])
-
-  const nodeOptions = useMemo(() => {
-    const activeNodes = nodes.filter((n) => !n.revoked)
-    const items = [
-      { value: UNSET_NODE, label: '请选择目标节点' },
-      ...activeNodes.map((n) => ({
-        value: n.device_id,
-        label: `${n.name || n.device_id.slice(0, 10)}（${n.online ? '在线' : '离线'}）`,
-      })),
-    ]
-    if (displayRetryTargetNode && !activeNodes.some((n) => n.device_id === displayRetryTargetNode)) {
-      const revokedMatch = nodes.find((n) => n.device_id === displayRetryTargetNode && n.revoked)
-      items.push({
-        value: displayRetryTargetNode,
-        label: revokedMatch
-          ? `${revokedMatch.name || displayRetryTargetNode.slice(0, 12)}（已移除，请改选）`
-          : `${displayRetryTargetNode.slice(0, 12)}…（未在当前节点列表）`,
-      })
-    }
-    return items
-  }, [nodes, displayRetryTargetNode])
+  const agentOptions = useMemo(() => ticketAgentSelectOptions(displayRetryAgent), [displayRetryAgent])
+  const nodeOptions = useMemo(
+    () => ticketNodeSelectOptions(nodes, displayRetryTargetNode),
+    [nodes, displayRetryTargetNode],
+  )
 
   const retryTargetCheck = useMemo(() => validateTargetNode(displayRetryTargetNode, nodes), [displayRetryTargetNode, nodes])
   const retryBlocker = validateDispatchDraft(
@@ -296,14 +266,14 @@ function TicketDetailPage() {
   async function onConfirmRetry(event: React.FormEvent) {
     event.preventDefault()
     if (!ready || !submissionScope || !submissionConnection) {
-      setRetryError('当前离线，连上设备后再派发。')
+      setRetryError(ticketCopy.offlineSubmit)
       return
     }
     if (busy || submissionBusy) return
 
     if (submission.kind === 'uncertain') {
       if (!canResubmit) {
-        setRetryError('请先刷新状态，查看工单是否已创建。')
+        setRetryError(ticketCopy.needReconcile)
         return
       }
     } else {
@@ -387,7 +357,7 @@ function TicketDetailPage() {
               disabled={busy || submissionBusy}
             >
               <RotateCcw className="h-4 w-4" />
-              {guarded ? '查看重试进度' : '重新派发'}
+              {guarded ? ticketCopy.viewRetryProgress : ticketCopy.retryAgain}
             </Button>
           ) : null}
         </div>
@@ -481,7 +451,7 @@ function TicketDetailPage() {
                           disabled={!canReconcile || busy || submissionBusy}
                         >
                           <RefreshCw className={`h-3.5 w-3.5 ${reconciling ? 'animate-spin' : ''}`} />
-                          {reconciling ? '正在检查…' : '刷新状态'}
+                          {reconciling ? ticketCopy.checking : ticketCopy.refreshStatus}
                         </Button>
                       </div>
                     </div>
@@ -510,11 +480,11 @@ function TicketDetailPage() {
                     <Select
                       label="目标节点"
                       options={nodeOptions}
-                      value={displayRetryTargetNode || UNSET_NODE}
+                      value={displayRetryTargetNode || UNSET_TICKET_NODE}
                       onValueChange={(next) => {
                         if (retryFormLocked) return
                         setRetryError(null)
-                        setRetryTargetNode(next === UNSET_NODE ? '' : next)
+                        setRetryTargetNode(next === UNSET_TICKET_NODE ? '' : next)
                       }}
                       disabled={retryFormLocked}
                     />
@@ -537,9 +507,9 @@ function TicketDetailPage() {
                   <Select
                     label="执行代理"
                     options={agentOptions}
-                    value={isBotAgent(displayRetryAgent.trim()) ? displayRetryAgent.trim() : UNSET_AGENT}
+                    value={isBotAgent(displayRetryAgent.trim()) ? displayRetryAgent.trim() : UNSET_TICKET_AGENT}
                     onValueChange={(next) => {
-                      if (retryFormLocked || next === UNSET_AGENT) return
+                      if (retryFormLocked || next === UNSET_TICKET_AGENT) return
                       setRetryError(null)
                       setRetryAgent(next)
                     }}
@@ -585,11 +555,11 @@ function TicketDetailPage() {
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <span className="text-xs text-secondary">
                     {retrying
-                      ? '正在向目标节点派发新工单，内容和目标节点已锁定。'
+                      ? ticketCopy.retryLocked
                       : submission.kind === 'uncertain'
                         ? submission.phase === 'ready_to_resubmit'
-                          ? '暂时没看到这张工单，重试时会沿用原来的内容、目标节点和编号。'
-                          : '内容和目标节点已锁定，请先刷新状态。'
+                          ? ticketCopy.unseenWillReuse
+                          : ticketCopy.lockedNeedRefresh
                         : retryBlocker ?? ''}
                   </span>
                   <div className="flex justify-end gap-2">
@@ -607,7 +577,7 @@ function TicketDetailPage() {
                         (submission.kind === 'uncertain' ? !canResubmit : Boolean(retryBlocker))
                       }
                     >
-                      {retrying ? '派发中…' : submission.kind === 'uncertain' ? '重试派发' : '确认派发新工单'}
+                      {retrying ? ticketCopy.dispatching : submission.kind === 'uncertain' ? ticketCopy.retryDispatch : ticketCopy.confirmRetry}
                     </Button>
                   </div>
                 </div>
