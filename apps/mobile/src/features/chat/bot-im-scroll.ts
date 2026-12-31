@@ -158,7 +158,7 @@ export function applyScrollToTop(s: BotScrollState): BotScrollState {
 }
 
 export function applyMomentumEnd(s: BotScrollState): BotScrollState {
-  if (s.pendingJump) return s
+  if (s.pendingJump || (!s.userScrolling && !s.target)) return s
   const bottom = s.target?.kind === 'latest' || near(s)
   return { ...s, mode: bottom ? 'following' : 'reading', target: null,
     userScrolling: false, userDragging: false, unreadCount: bottom ? 0 : s.unreadCount }

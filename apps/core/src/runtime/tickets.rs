@@ -202,12 +202,14 @@ impl Runtime {
             let reply = self
                 .peer_rpc_write_safe(network, &target, &mut payload)
                 .await?;
-            ticket_write_reply(
+            let receipt = ticket_write_reply(
                 reply,
                 &target,
                 &ticket_id_for(&target, &call_ref),
                 &call_ref,
-            )
+            )?;
+            self.sync_ticket_receipt(network, &target).await;
+            Ok(receipt)
         }
     }
 
@@ -460,9 +462,21 @@ impl Runtime {
             ))
     }
 
+    // A receipt confirms the write. Only verified journal entries can populate the local
+    // list and detail, and a slow pull must never turn that confirmation into a refusal.
+    async fn sync_ticket_receipt(self: &Arc<Self>, network: &str, target: &str) {
+        let pull = self.sync_peer_events(network, target);
+        if !matches!(
+            tokio::time::timeout(std::time::Duration::from_secs(2), pull).await,
+            Ok(Ok(true))
+        ) {
+            self.wake_sync(target);
+        }
+    }
+
     /// A bounded, possibly lagging list cannot prove that the target never accepted a write.
     pub(super) async fn ticket_receipt(
-        &self,
+        self: &Arc<Self>,
         network: &str,
         target: &str,
         reference: &str,
@@ -496,7 +510,7 @@ impl Runtime {
                     && ticket.call_ref == reference,
                 "unexpected ticket receipt"
             );
-            self.wake_sync(target);
+            self.sync_ticket_receipt(network, target).await;
         }
         Ok(receipt)
     }

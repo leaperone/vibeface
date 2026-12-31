@@ -13,6 +13,7 @@ import { SafeAreaView } from 'react-native-safe-area-context'
 
 export default function DevicesScreen() {
   const { ready } = useDevice()
+  const canManage = ready?.principal.can_manage === true || ready?.principal.source === 'local_session'
   const [nodes, setNodes] = useState<NodeInfo[]>([])
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState<string | null>(null)
@@ -51,7 +52,7 @@ export default function DevicesScreen() {
       <ScrollView contentInsetAdjustmentBehavior="automatic" className="flex-1 px-4" contentContainerClassName="gap-4 pb-10 pt-3">
         <View className="flex-row items-center justify-between gap-2">
           <Text className="min-w-0 flex-1 text-xs text-secondary">
-            查看当前设备组中的节点，管理允许的目录与执行代理
+            {canManage ? '查看当前设备组中的节点，管理允许的目录与执行代理' : '可以查看节点状态。请在管理设备上修改设置。'}
           </Text>
           <Button variant="ghost" size="sm" onPress={() => void refresh()} disabled={loading}>
             <Text>刷新</Text>
@@ -77,6 +78,7 @@ export default function DevicesScreen() {
           nodes.map((node) => (
             <Pressable
               key={node.device_id}
+              disabled={!canManage}
               onPress={() => router.push(`/device/${node.device_id}` as never)}
             >
               <Card>
