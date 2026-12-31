@@ -8,6 +8,10 @@ on:
         description: Exact published Core tag (core-v...)
         type: string
         required: true
+      schema_approval:
+        description: Optional SHA-256 of the reviewed Node upgrade and table additions
+        type: string
+        default: ''
       apply:
         description: Activate the verified containers on the configured hosts
         type: boolean
@@ -28,4 +32,5 @@ jobs:
       service: node
       tag: ${{ inputs.tag }}
       apply: ${{ inputs.apply }}
+      schema_approval: ${{ inputs.schema_approval }}
     secrets: inherit

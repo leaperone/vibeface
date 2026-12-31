@@ -334,16 +334,29 @@ def production_schema_preflight(origin, info, config, ssh, user):
     if candidate is None:
         print('Node schema preflight skipped: DATA_EPOCH changed', file=sys.stderr, flush=True)
         return
+    live = live_node_schema(config, ssh, user)
+    return reviewed_tables(origin, info, live, candidate, os.environ.get('NODE_SCHEMA_APPROVAL', ''))
+
+
+def reviewed_tables(origin, info, live, candidate, approval):
     try:
-        statements, summary = schema_additive.repair(live_node_schema(config, ssh, user), *candidate)
+        statements, summary = schema_additive.repair(live, *candidate)
     except schema_additive.NotAdditive as error:
         raise ValueError('Node schema preflight refused: the candidate Core schema is not an additive upgrade '
                          f'of the live Node database and needs a DATA_EPOCH bump: {error}') from None
     if statements:
-        raise ValueError(
-            f'Node schema preflight refused ({schema_additive.describe(summary)}): the live Node database lacks '
-            'the candidate schema and nothing on the host was changed. Stop the Node, apply this DDL in one transaction to '
-            'node.sqlite3 in the Node data directory as the Node account (never root), then redeploy:\n' + '\n'.join(statements))
+        activation = runpy.run_path(str(ROOT / 'scripts/deploy-activate.py'))
+        digest = activation['schema_digest']([origin['source_sha'], info['source_sha'], statements])
+        if not approval:
+            raise ValueError(
+                f'Node schema preflight refused ({schema_additive.describe(summary)}): nothing on the host was changed. '
+                'Only new tables and their indexes can be approved for offline activation. '
+                f'Review the release pair and DDL before using --schema-approval {digest}:\n' + '\n'.join(statements))
+        release_format.require(approval == digest, 'schema approval does not match the release pair and DDL')
+        with closing(schema_additive.load(live)) as db:
+            plan = activation['table_plan'](schema_additive.master_sql(db), statements)
+        return dict(plan, approval=digest)
+    release_format.require(not approval, 'schema approval supplied but no tables need repair')
     print('Node schema preflight up_to_date', file=sys.stderr, flush=True)
 
 
@@ -351,6 +364,8 @@ def confirmed_rehearsal(output, info):
     receipt = json.loads((output / 'rehearsal-target.json').read_text())
     release_format.require(receipt['tag'] == info['tag'] and receipt['source_sha'] == info['source_sha'],
                            'Node rehearsal does not match the prepared candidate')
+    release_format.require(receipt.get('schema_approval', '') == os.environ.get('NODE_SCHEMA_APPROVAL', ''),
+                           'Node schema approval differs from the rehearsal')
     return validate_origin(receipt['origin'])
 
 
@@ -368,10 +383,13 @@ def activate(service, output):
         accepted_images = activation['archive_images'](archive, identity)
     origin = confirmed_rehearsal(output, info) if service == 'node' else None
     with deployment_connection(service, output) as (config, settings, ssh, scp, remote, user):
+        schema_plan = None
         if origin is not None and origin['mode'] == 'upgrade' and origin['tag'] != info['tag']:
             # Read-only, before staging, the maintenance lease or any stop on the host.
             with timing('runner_schema_preflight'):
-                production_schema_preflight(origin, info, config, ssh, user)
+                schema_plan = production_schema_preflight(origin, info, config, ssh, user)
+        release_format.require(not os.environ.get('NODE_SCHEMA_APPROVAL') or schema_plan,
+                               'schema approval requires a matching Node upgrade')
         with timing('runner_stage'):
             stage = subprocess.check_output(
                 [*ssh, 'umask 077; mktemp -d /tmp/vibeface-deploy.XXXXXXXX'], text=True).strip()
@@ -397,6 +415,8 @@ def activate(service, output):
                        '--archive-sha256', archive_digest]
             if origin is not None:
                 command += ['--rehearsed-from', json.dumps(origin)]
+            if schema_plan:
+                command += ['--schema-plan', json.dumps(schema_plan)]
             # A dropped SSH connection leaves activation state for reconciliation, never an automatic retry.
             shell = deployment_shell(user, command)
             with timing('runner_activation'):
@@ -418,7 +438,7 @@ def activate(service, output):
             'image': receipt['image'], 'prepared_image': identity}
 
 
-def rehearsal_schema_mismatch(image, data, candidate_config, host, project):
+def rehearsal_schema_mismatch(image, data, candidate_config, host, project, schema_plan=None):
     name = project + '-schema-precheck'
     try:
         with tempfile.TemporaryDirectory(dir=host, prefix='schema-precheck-') as directory:
@@ -436,6 +456,8 @@ def rehearsal_schema_mismatch(image, data, candidate_config, host, project):
             with closing(sqlite3.connect(src, uri=True, timeout=3)) as source, \
                     closing(sqlite3.connect(snapshot / 'node.sqlite3', timeout=3)) as target:
                 source.backup(target, pages=32, progress=check_deadline, sleep=0.1)
+            if schema_plan:
+                schema_additive.apply(snapshot / 'node.sqlite3', schema_plan['statements'])
             try:
                 result = subprocess.run(
                     ['docker', 'run', '--rm', '-i', '--network', 'none', '--read-only', '--name', name,
@@ -502,6 +524,9 @@ def rehearse(output, *, origin_path=None):
     else:
         previous = origin if origin['mode'] == 'upgrade' else None
     already_current = bool(origin and previous and previous['tag'] == info['tag'])
+    if os.environ.get('NODE_SCHEMA_APPROVAL'):
+        release_format.require(origin and previous and not already_current, 'schema approval requires an upgrade')
+        release_format.parse_tag(previous['tag'])
     if previous and not already_current:
         try:
             release_format.parse_tag(previous['tag'])
@@ -546,7 +571,7 @@ def rehearse(output, *, origin_path=None):
             connection.close()
         return ([release_archive.digest(data / name) for name in ('identity.json', 'bootstrap.json', 'data-epoch.json')], bootstrap)
 
-    def activate_fixture(released, expected, phase):
+    def activate_fixture(released, expected, phase, schema_plan=None):
         start = time.monotonic()
         identity = released['images']['core']
         if identity not in fixtures:
@@ -557,9 +582,10 @@ def rehearse(output, *, origin_path=None):
             finally:
                 checked(['docker', 'rm', container], stdout=subprocess.DEVNULL)
         fixture = fixtures[identity]
+        extra = ['--rehearsed-from', json.dumps(origin), '--schema-plan', json.dumps(schema_plan)] if schema_plan else []
         result = subprocess.run([sys.executable, '-B', str(ROOT / 'scripts/deploy-activate.py'), '--config', '-',
                                  '--image', fixture, '--tag', released['tag'], '--source-sha', released['source_sha'],
-                                 '--version', released['version']],
+                                 '--version', released['version'], *extra],
                                 input=json.dumps(config), capture_output=True, text=True)
         release_format.require(result.returncode == 0, f'rehearsal {phase} failed: ' + (result.stderr.strip() or 'activation failed'))
         receipt = json.loads(result.stdout)
@@ -576,6 +602,10 @@ def rehearse(output, *, origin_path=None):
         preserved = state()
         (data / 'node.lock').touch()
         checked(['chown', '-R', '1001:1001', str(data)])
+        if os.environ.get('NODE_SCHEMA_APPROVAL'):
+            # The fixture Node account must traverse the root-owned rehearsal directory.
+            os.chown(host, 0, 1001)
+            os.chmod(host, 0o710)
         os.chmod(data, 0o700)
         checked(['install', '-d', '-o', 'root', '-g', '1001', '-m', '0750', str(tls)])
         checked(['install', '-o', 'root', '-g', 'root', '-m', '0644', str(data / 'tls-cert.pem'), str(tls / 'tls-cert.pem')])
@@ -588,18 +618,26 @@ def rehearse(output, *, origin_path=None):
                   'uid': 1001, 'gid': 1001, 'public_url': public_url}
         activate_fixture(seed, 'activated', 'predecessor_boot' if previous else 'candidate_first_boot')
         if previous and not already_current:
-            if additive_schema_repair(previous['source_sha'], info['source_sha'], data / 'node.sqlite3'):
+            schema_plan = None
+            approval = os.environ.get('NODE_SCHEMA_APPROVAL')
+            if approval:
+                target_schema = candidate_schema(previous['source_sha'], info['source_sha'])
+                release_format.require(origin and target_schema, 'schema approval requires a same-epoch upgrade')
+                with closing(sqlite3.connect((data / 'node.sqlite3').as_uri() + '?mode=ro', uri=True)) as db:
+                    live = schema_additive.from_master(schema_additive.master_sql(db))
+                schema_plan = reviewed_tables(origin, info, live, target_schema, approval)
+            elif additive_schema_repair(previous['source_sha'], info['source_sha'], data / 'node.sqlite3'):
                 checked(['chown', '-R', '1001:1001', str(data)])
             # Reproduce a host whose running old Core now sees the candidate's complete config format.
             candidate = host / 'candidate-state'
             initialize(info['images']['core'], candidate)
-            if rehearsal_schema_mismatch(info['images']['core'], data, candidate / 'config.json', host, project):
+            if rehearsal_schema_mismatch(info['images']['core'], data, candidate / 'config.json', host, project, schema_plan):
                 raise ValueError('rehearsal candidate_upgrade refused: data_schema_mismatch')
             replacement = data / '.config.rehearsal.json'
             shutil.copy2(candidate / 'config.json', replacement)
             os.chown(replacement, 1001, 1001)
             os.replace(replacement, data / 'config.json')
-            activate_fixture(info, 'activated', 'candidate_upgrade')
+            activate_fixture(info, 'activated', 'candidate_upgrade', schema_plan)
         activate_fixture(info, 'already_active', 'idempotent_verify')
     finally:
         checked(['docker', 'compose', '--project-name', project, '-f', str(ROOT / 'deploy/compose.yaml'), 'down'],
@@ -610,7 +648,8 @@ def rehearse(output, *, origin_path=None):
                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     if origin is not None:
         with (output / 'rehearsal-target.json').open('x') as receipt:
-            json.dump({'tag': info['tag'], 'source_sha': info['source_sha'], 'origin': origin}, receipt)
+            json.dump({'tag': info['tag'], 'source_sha': info['source_sha'], 'origin': origin,
+                       'schema_approval': os.environ.get('NODE_SCHEMA_APPROVAL', '')}, receipt)
     return {'service': 'node', 'tag': info['tag'], 'previous_tag': previous['tag'] if previous else None,
             'mode': 'already_current' if already_current else 'upgrade' if previous else 'first_release', 'rehearsal': receipts,
             'identity_and_data_preserved': True}
@@ -995,6 +1034,19 @@ def self_test():
         with patch('subprocess.check_output', side_effect=subprocess.CalledProcessError(255, ['ssh'])), \
                 TestCase().assertRaisesRegex(ValueError, 'could not read the live Node database schema'):
             production_schema_preflight(upgrade, {'source_sha': 'b' * 40}, node, ['ssh', 'host'], 'deploy')
+    additions = old_schema + 'CREATE TABLE extra (id TEXT); CREATE INDEX by_id ON extra (id);'
+    candidate = (additions, schema_additive.derived_objects(guard))
+    info = {'source_sha': 'b' * 40}
+    with TestCase().assertRaisesRegex(ValueError, 'preflight refused') as caught:
+        reviewed_tables(upgrade, info, old_schema, candidate, '')
+    approval = re.search(r'--schema-approval ([a-f0-9]{64})', str(caught.exception))[1]
+    plan = reviewed_tables(upgrade, info, old_schema, candidate, approval)
+    assert plan['tables'] == ['extra'] and len(plan['statements']) == 2
+    for revision, new_schema in (('c', additions), ('b', additions.replace('extra', 'other'))):
+        with TestCase().assertRaisesRegex(ValueError, 'does not match'):
+            reviewed_tables(upgrade, {"source_sha": revision * 40}, old_schema, (new_schema, candidate[1]), approval)
+    with TestCase().assertRaisesRegex(ValueError, 'no tables'):
+        reviewed_tables(upgrade, info, additions, candidate, approval)
     # The production preflight runs before staging; an already current Node skips it.
     for origin_tag, preflight_called in ((upgrade['tag'], False), ('core-v0.0.1-hourly.20261201140000', True)):
         with tempfile.TemporaryDirectory() as directory:

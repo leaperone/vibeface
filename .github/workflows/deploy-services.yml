@@ -11,6 +11,10 @@ on:
         description: Exact published Core, App, or WWW tag
         type: string
         required: true
+      schema_approval:
+        description: Optional SHA-256 of the reviewed Node upgrade and table additions
+        type: string
+        default: ''
       apply:
         description: Activate containers on the selected deployment environments
         type: boolean
@@ -82,12 +86,13 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           APPLY: ${{ inputs.apply }}
+          NODE_SCHEMA_APPROVAL: ${{ inputs.schema_approval }}
         run: |
           args=(--output .artifacts/deploy)
           if [[ "$APPLY" == "true" ]]; then
             args+=(--origin .artifacts/node-rehearsal-origin.json)
           fi
-          sudo --preserve-env=GH_TOKEN python3 -B scripts/deploy-run.py rehearse "${args[@]}"
+          sudo --preserve-env=GH_TOKEN,NODE_SCHEMA_APPROVAL python3 -B scripts/deploy-run.py rehearse "${args[@]}"
       - name: Activate the pinned container on the configured host
         if: inputs.apply
         env:
@@ -99,4 +104,14 @@ jobs:
           DEPLOY_SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
           DEPLOY_KNOWN_HOSTS: ${{ secrets.DEPLOY_KNOWN_HOSTS }}
           DEPLOY_CONFIG: ${{ secrets.DEPLOY_CONFIG }}
+          NODE_SCHEMA_APPROVAL: ${{ inputs.schema_approval }}
         run: python3 -B scripts/deploy-run.py activate --service "$SERVICE" --output .artifacts/deploy
+      - name: Check public relay after an approved Node upgrade
+        if: inputs.apply && matrix.service == 'node' && inputs.schema_approval != ''
+        run: |
+          relay=$(jq -er .relay_url config/public-bootstrap.json)
+          status=$(curl --silent --max-time 12 --output /dev/null --write-out '%{http_code}' "${relay%/}/generate_204") || status=unreachable
+          echo "Public relay probe HTTP $status"
+          if [[ "$status" != 204 ]]; then
+            echo "::warning::Activation confirmed, verify public relay reachability before any retry"
+          fi

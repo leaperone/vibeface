@@ -91,15 +91,22 @@ def selection(service, tag):
     return [service]
 
 
-def execute(action, service, tag):
+def execute(action, service, tag, schema_approval=None):
     release_format.require(action in ('plan', 'release'), 'invalid deployment action')
     targets = selection(service, tag)
+    if schema_approval is not None:
+        release_format.require(action == 'release' and service == 'node'
+                               and re.fullmatch(release_format.SHA256, schema_approval),
+                               'schema approval requires a Node release and a lowercase SHA-256 digest')
     info = plan(tag)
     release_format.require(info['service'] == service and info['targets'] == targets,
                     'deployment plan service mismatch')
     if action == 'release':
-        gh('workflow', 'run', DEPLOY_WORKFLOWS[service], '--repo', REPOSITORY, '--ref', 'main',
-           '-f', f'tag={tag}', '-f', 'apply=true')
+        args = ['workflow', 'run', DEPLOY_WORKFLOWS[service], '--repo', REPOSITORY, '--ref', 'main',
+                '-f', f'tag={tag}', '-f', 'apply=true']
+        if schema_approval is not None:
+            args.extend(['-f', f'schema_approval={schema_approval}'])
+        gh(*args)
     return info
 
 
@@ -235,6 +242,19 @@ def self_test():
     with contextlib.redirect_stderr(io.StringIO()), TestCase().assertRaises(SystemExit) as missing:
         main(['plan', '--tag', 'core-v0.0.1'])
     assert missing.exception.code == 2
+    approval = '0123456789abcdef' * 4
+    for extra in ([], ['--schema-approval', approval]):
+        with patch(__name__ + '.gh') as dispatch, patch(__name__ + '.plan', return_value={
+                'service': 'node', 'targets': ['node']}), contextlib.redirect_stdout(io.StringIO()):
+            main(['release', '--service', 'node', '--tag', 'core-v0.0.1', *extra])
+        fields = ['-f', f'schema_approval={approval}'] if extra else []
+        dispatch.assert_called_once_with('workflow', 'run', 'deploy-node.yml', '--repo', REPOSITORY,
+                                         '--ref', 'main', '-f', 'tag=core-v0.0.1', '-f', 'apply=true', *fields)
+    for service, tag, value in (('app', 'app-v0.0.1', approval), ('www', 'www-v0.0.1', approval),
+                                ('node', 'core-v0.0.1', 'A' * 64), ('node', 'core-v0.0.1', '')):
+        with patch(__name__ + '.gh') as dispatch, TestCase().assertRaisesRegex(ValueError, 'schema approval'):
+            main(['release', '--service', service, '--tag', tag, '--schema-approval', value])
+        dispatch.assert_not_called()
     print('deployment plan and CLI service-boundary self-test passed')
 
 
@@ -248,6 +268,7 @@ def main(argv=None):
     command = sub.add_parser('release')
     command.add_argument('--service', choices=SERVICES, required=True)
     command.add_argument('--tag', required=True)
+    command.add_argument('--schema-approval')
     command = sub.add_parser('prepare')
     command.add_argument('--service', choices=SERVICES, required=True)
     command.add_argument('--tag', required=True)
@@ -258,7 +279,7 @@ def main(argv=None):
     elif args.action == 'plan':
         print(json.dumps(execute('plan', args.service, args.tag)))
     elif args.action == 'release':
-        print(json.dumps(execute('release', args.service, args.tag)))
+        print(json.dumps(execute('release', args.service, args.tag, schema_approval=args.schema_approval)))
     else:
         print(json.dumps(prepare(args.service, args.tag, args.output)))
 
