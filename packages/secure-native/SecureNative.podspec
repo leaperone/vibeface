@@ -17,6 +17,7 @@ Pod::Spec.new do |s|
   s.vendored_frameworks = "build/VibefaceSecureFramework.xcframework"
   # iroh, for the LAN dial, reads network interfaces and routes through SystemConfiguration.
   s.frameworks = "SystemConfiguration"
+  s.libraries = "resolv"
   s.dependency    "uniffi-bindgen-react-native", "0.31.0-6"
 
   install_modules_dependencies(s)
