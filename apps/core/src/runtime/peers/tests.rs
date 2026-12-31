@@ -174,3 +174,46 @@ async fn remote_receipt_makes_signed_ticket_readable_without_replaying_work() ->
     target.shutdown().await;
     result
 }
+
+#[tokio::test]
+#[ignore = "requires real loopback QUIC"]
+async fn dropping_the_receipt_waiter_does_not_cancel_signed_sync() -> Result<()> {
+    let (target, _target_dir) = peer().await?;
+    let (reader, _reader_dir) = peer().await?;
+    let author = target.identity.device_id()?;
+    let state = target
+        .identity
+        .sign_network_fixture(1, vec![author.clone(), reader.identity.device_id()?])?;
+    let net = state.genesis.network_id.clone();
+    target.install_membership(state.clone()).await?;
+    reader.install_membership(state).await?;
+    reader.net()?.learn(&target.net()?.addr()).await;
+    let result = async {
+        target
+            .bot_rpc(
+                &net,
+                "bot_create",
+                json!({"call_ref":"receipt-sync", "name":"Example"}),
+            )
+            .await?;
+        tokio::select! {
+            biased;
+            () = reader.sync_ticket_receipt(&net, &author) => bail!("expected a pending read"),
+            () = std::future::ready(()) => {}
+        }
+        tokio::time::timeout(PROBE_TIMEOUT, async {
+            loop {
+                let response = reader.bot_rpc(&net, "bot_list", json!({})).await?;
+                if response["bots"][0]["name"] == "Example" {
+                    return Ok::<_, anyhow::Error>(());
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await?
+    }
+    .await;
+    reader.shutdown().await;
+    target.shutdown().await;
+    result
+}
