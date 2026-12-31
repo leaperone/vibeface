@@ -11,6 +11,10 @@ on:
         description: Exact published Core, App, or WWW tag
         type: string
         required: true
+      schema_approval:
+        description: Optional SHA-256 of the reviewed Node upgrade and table additions
+        type: string
+        default: ''
       apply:
         description: Activate containers on the selected deployment environments
         type: boolean
@@ -99,4 +103,5 @@ jobs:
           DEPLOY_SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
           DEPLOY_KNOWN_HOSTS: ${{ secrets.DEPLOY_KNOWN_HOSTS }}
           DEPLOY_CONFIG: ${{ secrets.DEPLOY_CONFIG }}
+          NODE_SCHEMA_APPROVAL: ${{ inputs.schema_approval }}
         run: python3 -B scripts/deploy-run.py activate --service "$SERVICE" --output .artifacts/deploy
