@@ -80,6 +80,21 @@ class MobileTest(unittest.TestCase):
                 tf.deliver('app', 'group', '0.0.1', '27', None, observe=True, attempts=1)
             asc.assert_not_called()
 
+    def test_resume_only_assigns_an_existing_valid_build(self):
+        valid = dict(id='exact', attributes=dict(processingState='VALID', version='27'))
+        with patch.object(tf, 'asc') as asc, patch.object(tf, 'find_build', return_value=valid), \
+                patch.object(tf.time, 'sleep'), patch.object(tf, 'member', side_effect=[False, True]), \
+                patch.object(tf, 'internal_state', side_effect=['READY_FOR_BETA_TESTING', 'IN_BETA_TESTING']):
+            tf.deliver('app', 'internal', '0.0.1', '27', None, attempts=2)
+            asc.assert_called_once_with('builds', 'add-groups', '--build-id', 'exact', '--group', 'internal')
+        with patch.object(tf, 'asc') as asc, patch.object(tf, 'find_build', return_value=valid), \
+                patch.object(tf, 'internal_state', return_value='MISSING_EXPORT_COMPLIANCE'), \
+                self.assertRaisesRegex(ValueError, 'MISSING_EXPORT_COMPLIANCE'):
+            tf.deliver('app', 'internal', '0.0.1', '27', None, attempts=1)
+        asc.assert_not_called()
+        with patch.object(tf, 'find_build', return_value=None), self.assertRaisesRegex(ValueError, 'unknown'):
+            tf.deliver('app', 'internal', '0.0.1', '27', None, attempts=1)
+
     def test_apple_failure(self):
         with patch.object(tf, 'find_build', return_value=dict(attributes={'processingState': 'INVALID'})), \
                 self.assertRaisesRegex(ValueError, 'rejected'):

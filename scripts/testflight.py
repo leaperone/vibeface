@@ -75,7 +75,8 @@ def internal_state(build):
 
 
 def deliver(app, group, version, number, ipa, *, observe=False, attempts=90):
-    if not observe:
+    if ipa is not None:
+        require(not observe, 'Observation cannot upload an IPA')
         require(find_build(app, version, number) is None and next_build(app, version) == number,
                 'Build number already used, reserved or stale. Reconcile before another upload.')
         try:
@@ -84,6 +85,8 @@ def deliver(app, group, version, number, ipa, *, observe=False, attempts=90):
         except RuntimeError:
             # A concurrent uploader may own that number. Never assign an unconfirmed upload.
             raise ValueError('Upload outcome unknown. Use observe on this build. Do not repeat the upload.') from None
+    elif not observe:
+        require(find_build(app, version, number) is not None, 'Cannot assign an unknown Apple build')
     assigned = observe
     for attempt in range(attempts):
         if attempt:
@@ -125,7 +128,7 @@ def verify_receipt(ipa, receipt, version, number, source):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('action', choices=('plan', 'deliver', 'observe'))
+    parser.add_argument('action', choices=('plan', 'deliver', 'observe', 'assign'))
     parser.add_argument('--version', required=True)
     parser.add_argument('--build')
     parser.add_argument('--ipa', type=Path)
@@ -141,6 +144,8 @@ def main():
         require(args.ipa and args.ipa.is_file() and args.receipt, 'Expected a verified IPA and receipt')
         verify_receipt(args.ipa, json.loads(args.receipt.read_text()), args.version, args.build,
                        subprocess.check_output(['git', 'rev-parse', 'HEAD'], text=True).strip())
+    else:
+        require(args.ipa is None and args.receipt is None, 'Existing builds never accept an upload')
     deliver(app, group, args.version, args.build, args.ipa, observe=args.action == 'observe')
 
 

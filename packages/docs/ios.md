@@ -27,6 +27,14 @@ iOS 使用 `mobile-internal` 环境。将该环境的部署分支限制为 main�
 python3 scripts/testflight.py observe --version 0.0.1 --build "$IOS_BUILD"
 ```
 
+如果 Apple 已确认收到本次构建，且负责人已处理合规问题，核对版本、构建号、原上传记录和内部组。确认尚未分配且有授权时，执行以下命令。它只会为已存在的有效构建补分组，不会再上传 IPA。
+
+```sh
+python3 scripts/testflight.py assign --version 0.0.1 --build "$IOS_BUILD"
+```
+
+Android 和 TestFlight 各有独立结果。即使 Apple 处理失败，已验签的 APK 仍可从同一次运行下载。
+
 ## 归档及分发签名
 
 `release-ios.yml` 是可复用工作流，由 `release-mobile.yml` 和

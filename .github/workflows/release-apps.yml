@@ -117,3 +117,9 @@ jobs:
           name: android-release-${{ inputs.source_sha }}-${{ github.run_attempt }}
           path: .artifacts/android/*
           if-no-files-found: error
+      - name: Report the signed internal APK independently
+        if: inputs.internal_version_code != ''
+        env:
+          ARTIFACT_URL: ${{ steps.upload.outputs.artifact-url }}
+          VERSION_CODE: ${{ inputs.internal_version_code }}
+        run: echo "Verified Android APK ($VERSION_CODE) for $GITHUB_SHA - $ARTIFACT_URL" >> "$GITHUB_STEP_SUMMARY"
