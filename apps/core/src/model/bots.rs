@@ -183,8 +183,18 @@ impl BotRecord {
                     drafts.len() <= MAX_PROPOSALS && (!failed || drafts.is_empty()),
                     "invalid Bot proposals"
                 );
-                for draft in drafts {
+                for (index, draft) in drafts.iter().enumerate() {
                     validate_draft(draft)?;
+                    ensure!(
+                        draft
+                            .depends_on
+                            .iter()
+                            .enumerate()
+                            .all(|(i, &step)| step > 0
+                                && step <= index
+                                && !draft.depends_on[..i].contains(&step)),
+                        "invalid ticket prerequisites"
+                    );
                 }
             }
             Self::Decision { request } => {

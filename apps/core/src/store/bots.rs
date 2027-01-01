@@ -237,6 +237,112 @@ impl Store {
         )
     }
 
+    // Check the full projection, not the current page. A chat action can only
+    // target the same immutable proposal the user saw on their device.
+    pub(crate) fn bot_action_target(
+        &self,
+        network: &str,
+        bot: &str,
+        work: &BotWork,
+    ) -> Result<Vec<BotProposal>> {
+        let (profile, _) = self.bot_profile(network, bot)?;
+        ensure!(profile.revision == work.revision(), "Bot settings changed");
+        if matches!(work, BotWork::Automate { .. }) {
+            ensure!(
+                profile.target_node.is_some() && !profile.cwd.trim().is_empty(),
+                "bind a project first"
+            );
+            return Ok(vec![]);
+        }
+        let (key, open) = match work {
+            BotWork::Cancel { ticket_id, .. } => (ticket_id, true),
+            BotWork::Confirm { proposal_id, .. }
+            | BotWork::Dismiss { proposal_id, .. }
+            | BotWork::Revise { proposal_id, .. }
+            | BotWork::RunPlan { proposal_id, .. } => (proposal_id, false),
+            BotWork::Automate { .. } => unreachable!(),
+        };
+        let mut stmt = self.connection.prepare(
+            "SELECT p.turn_id,p.proposal_id,p.ticket_id FROM bot_proposals p
+             LEFT JOIN tickets t USING (network_id,ticket_id)
+             WHERE p.network_id=? AND p.bot_id=? AND
+             (CASE WHEN ? THEN p.decision='dispatch' AND t.state='open' ELSE p.decision IS NULL END)
+             LIMIT 5",
+        )?;
+        let rows = stmt
+            .query_map(params![network, bot, open], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, Option<String>>(2)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let turn = &rows
+            .iter()
+            .find(|(_, id, ticket)| {
+                if open {
+                    ticket.as_ref() == Some(key)
+                } else {
+                    id == key
+                }
+            })
+            .context("the selected work is no longer pending")?
+            .0;
+        if matches!(work, BotWork::RunPlan { .. }) {
+            ensure!(
+                rows.iter().all(|r| &r.0 == turn),
+                "more than one pending plan"
+            );
+        } else {
+            ensure!(rows.len() == 1, "ambiguous work");
+        }
+        let cards = self.bot_cards(network, bot, turn)?.0;
+        if matches!(work, BotWork::Revise { .. }) {
+            ensure!(cards.len() == 1, "cannot replace a step of a plan");
+        }
+        Ok(cards)
+    }
+
+    pub(crate) fn bot_plan(
+        &self,
+        network: &str,
+        bot: &str,
+        turn: &str,
+    ) -> Result<Vec<BotProposal>> {
+        Ok(self.bot_cards(network, bot, turn)?.0)
+    }
+
+    fn check_dependencies(&self, network: &str, request: &mut BotDecideRequest) -> Result<()> {
+        let Some(draft) = request.draft.as_mut() else {
+            return Ok(());
+        };
+        let (turn, saved): (String,String) = self.connection.query_row(
+            "SELECT turn_id,draft FROM bot_proposals WHERE network_id=? AND bot_id=? AND proposal_id=?",
+            params![network,request.bot_id,request.proposal_id],|r| Ok((r.get(0)?,r.get(1)?))
+        )?;
+        let original: TicketDraft = serde_json::from_str(&saved)?;
+        ensure!(
+            draft.depends_on == original.depends_on,
+            "ticket dependencies changed"
+        );
+        if !original.depends_on.is_empty() {
+            let cards = self.bot_plan(network, &request.bot_id, &turn)?;
+            for step in original.depends_on {
+                let ticket = step
+                    .checked_sub(1)
+                    .and_then(|i| cards.get(i))
+                    .and_then(|card| card.ticket.as_ref());
+                ensure!(
+                    ticket.is_some_and(|t| t.state == TicketState::Finished
+                        && t.outcome == Some(TicketOutcome::Completed)),
+                    "wait for prior tickets to complete successfully"
+                );
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) fn bot_seen(&self, network: &str, record: &BotRecord) -> Result<bool> {
         let Some((reference, fingerprint)) = record.receipt()? else {
             return Ok(false);
@@ -334,7 +440,8 @@ impl Store {
                 )?;
                 *position = last.checked_add(1).context("Bot turn limit reached")?;
             }
-            BotRecord::Decision { .. } | BotRecord::Reply { .. } => {}
+            BotRecord::Decision { request } => self.check_dependencies(network, request)?,
+            BotRecord::Reply { .. } => {}
         }
         Ok(Some(self.append_entry(
             identity,

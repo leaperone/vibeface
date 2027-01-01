@@ -468,6 +468,7 @@ pub fn validate_bot_tool_call(name: &str, args: Value) -> Result<(&'static str, 
             let req: BotSendRequest =
                 serde_json::from_value(args).context("invalid vibeface_bot_send arguments")?;
             req.validate().map_err(anyhow::Error::msg)?;
+            anyhow::ensure!(req.work.is_none(), "use bot_decide for a reviewed proposal");
             Ok(("bot_send", serde_json::to_value(req)?))
         }
         "vibeface_bot_decide" => {

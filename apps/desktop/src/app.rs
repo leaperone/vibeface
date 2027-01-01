@@ -989,6 +989,7 @@ impl Desktop {
             || uuid::Uuid::new_v4().to_string(),
         );
         self.queue_write(FrozenWritePayload::BotSend(BotSendRequest {
+            work: None,
             bot_id,
             content,
             call_ref,

@@ -99,6 +99,7 @@ fn resolve_node(input: &str, nodes: &[Value]) -> Option<String> {
 
 pub(super) fn direct_draft(bot: &BotProfile, local: &str, content: &str) -> TicketDraft {
     TicketDraft {
+        depends_on: Vec::new(),
         title: title(content.trim().lines().next().unwrap_or_default()),
         prompt: content.trim().to_owned(),
         agent: bot.agent.clone(),

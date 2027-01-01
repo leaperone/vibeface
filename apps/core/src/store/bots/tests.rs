@@ -58,6 +58,7 @@ fn question(bot: &str, key: &str) -> BotRecord {
     BotRecord::Question {
         position: 0,
         request: BotSendRequest {
+            work: None,
             bot_id: bot.into(),
             content: format!("ask {key}"),
             call_ref: key.into(),
@@ -178,6 +179,7 @@ fn only_adapter_that_accepted_turn_can_reply_or_decide_and_replays_are_pure() ->
     let thread = first.bot_thread(&network, &get(&bot))?;
     let turn_id = thread.pending.unwrap();
     let draft = TicketDraft {
+        depends_on: Vec::new(),
         title: "Compile".into(),
         prompt: "build".into(),
         cwd: "/project".into(),
@@ -398,6 +400,7 @@ fn model_credentials_are_rejected_before_signing_and_workspace_paths_survive() -
         text: "Review".into(),
         failed: false,
         drafts: vec![TicketDraft {
+            depends_on: Vec::new(),
             title: "Build".into(),
             prompt: "Test".into(),
             cwd: cwd.into(),

@@ -143,6 +143,7 @@ pub fn build_ticket_draft(
     }
     let agent = normalize_agent(agent)?;
     Ok(TicketDraft {
+        depends_on: Vec::new(),
         title,
         prompt,
         cwd,
@@ -1691,6 +1692,7 @@ mod tests {
 
     fn sample_draft() -> TicketDraft {
         TicketDraft {
+            depends_on: Vec::new(),
             title: "Run tests".into(),
             prompt: "Run unit tests".into(),
             cwd: "/repo".into(),
@@ -1816,6 +1818,7 @@ mod tests {
     fn write_guard_freezes_full_payload_requires_same_node_reconcile_and_blocks_blind_retry() {
         let mut writes = BTreeMap::new();
         let send_payload = FrozenWritePayload::BotSend(BotSendRequest {
+            work: None,
             bot_id: "bot-1".into(),
             content: "create deployment ticket".into(),
             call_ref: "ref-ticket-intent".into(),
@@ -1829,6 +1832,7 @@ mod tests {
             begin_new_write(
                 &mut writes,
                 FrozenWritePayload::BotSend(BotSendRequest {
+                    work: None,
                     bot_id: "bot-1".into(),
                     content: "different".into(),
                     call_ref: "ref-other".into(),
@@ -1867,6 +1871,7 @@ mod tests {
         let frozen2 = begin_new_write(
             &mut writes,
             FrozenWritePayload::BotSend(BotSendRequest {
+                work: None,
                 bot_id: "bot-1".into(),
                 content: "draft release".into(),
                 call_ref: "ref-ticket-2".into(),
@@ -2073,6 +2078,7 @@ mod tests {
             pending: None,
         };
         let send_req = BotSendRequest {
+            work: None,
             bot_id: "bot-1".into(),
             content: "check".into(),
             call_ref: "ref-send-1".into(),
