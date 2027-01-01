@@ -14,6 +14,17 @@ from ios_device import APP_GROUP, SHARE_BUNDLE_ID
 APP_BUNDLE_ID = 'one.leaper.vibeface'
 
 
+DISTRIBUTION_AUTHORITY = r'(?:Apple Distribution|iPhone Distribution):[^"\n]+'
+
+
+def distribution_identity(identities, pair):
+    pattern = rf'^\s*\d+\) ([A-Fa-f0-9]{{40}}) "{DISTRIBUTION_AUTHORITY} \(([A-Z0-9]{{10}})\)"$'
+    for fingerprint, team in re.findall(pattern, identities, re.M):
+        if team == pair['team'] and fingerprint.upper() in pair['certificates']:
+            return fingerprint.upper()
+    raise ValueError('No valid distribution identity allowed by both target profiles')
+
+
 def validate_profile(profile, bundle_id, method):
     if not isinstance(profile, dict):
         raise ValueError('Provisioning profile must be a plist dictionary')
@@ -73,8 +84,9 @@ def verify_signature(bundle, profile, bundle_id):
     team = profile['TeamIdentifier'][0]
     subprocess.run(['codesign', '--verify', '--deep', '--strict', str(bundle)], check=True, capture_output=True)
     details = subprocess.run(['codesign', '-dv', '--verbose=4', str(bundle)], text=True, capture_output=True, check=True).stderr
-    if not re.search(rf'^TeamIdentifier={team}$', details, re.M) or 'Authority=Apple Distribution:' not in details:
-        raise ValueError('iOS bundle does not have an Apple Distribution signature for its profile team')
+    if not re.search(rf'^TeamIdentifier={team}$', details, re.M) or not re.search(
+            rf'^Authority={DISTRIBUTION_AUTHORITY}$', details, re.M):
+        raise ValueError('iOS bundle does not have an iOS distribution signature for its profile team')
     entitlements = plistlib.loads(subprocess.check_output(['codesign', '-d', '--entitlements', ':-', str(bundle)], stderr=subprocess.PIPE))
     groups = entitlements.get('com.apple.security.application-groups', [])
     if (entitlements.get('application-identifier') != f'{team}.{bundle_id}'
@@ -140,6 +152,18 @@ def self_test():
         except ValueError:
             continue
         raise AssertionError('accepted invalid or crossed iOS distribution profiles')
+    pair = validate_pair(app, share, 'app-store-connect')
+    fingerprint = pair['certificates'][0]
+    for issuer in ('iPhone Distribution', 'Apple Distribution'):
+        identity = f'  1) {fingerprint} "{issuer}: Example ({pair["team"]})"'
+        assert distribution_identity(identity, pair) == fingerprint
+        for invalid_identity in (identity.replace(issuer, 'Apple Development'),
+                                 identity.replace(pair['team'], 'OTHER12345'), identity.replace(fingerprint, '0' * 40)):
+            try:
+                distribution_identity(invalid_identity, pair)
+            except ValueError:
+                continue
+            raise AssertionError('accepted an unrelated signing identity')
     print('Synthetic dual-target iOS signing checks passed')
 
 
@@ -147,6 +171,8 @@ if __name__ == '__main__':
     import sys
     if sys.argv[1:] == ['--self-test']:
         self_test()
+    elif len(sys.argv) == 4 and sys.argv[1] == '--identity':
+        print(distribution_identity(Path(sys.argv[2]).read_text(), json.loads(sys.argv[3])))
     elif len(sys.argv) == 4:
         profiles = [plistlib.loads(Path(path).read_bytes()) for path in sys.argv[1:3]]
         print(json.dumps(validate_pair(*profiles, sys.argv[3])))
