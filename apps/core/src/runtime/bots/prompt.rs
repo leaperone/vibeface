@@ -16,7 +16,7 @@ fn label(path: &str) -> &str {
 }
 
 fn brief(d: &TicketDraft) -> Value {
-    json!({"title":d.title,"prompt":d.prompt.chars().take(4096).collect::<String>(), "target_node":d.target_node,"project":label(&d.cwd),"agent":d.agent,"model":d.model})
+    json!({"title":d.title,"prompt":d.prompt, "target_node":d.target_node,"project":label(&d.cwd),"agent":d.agent,"model":d.model})
 }
 
 pub(super) fn planning_instruction(revise: Option<&TicketDraft>) -> String {
@@ -30,6 +30,7 @@ pub(super) fn context(
     thread: &BotThread,
     nodes: &[Value],
     results: &[Value],
+    instruction: &str,
 ) -> (String, Vec<ChatMessage>) {
     let bot = &thread.bot;
     let profile = json!({
@@ -37,7 +38,7 @@ pub(super) fn context(
         "memory": bot.memory, "default_project": label(&bot.cwd),
         "default_node": bot.target_node, "default_agent": bot.agent,
     });
-    let mut system = format!("{SYSTEM}\nProfile: {profile}\n");
+    let mut system = format!("{SYSTEM}\nProfile: {profile}\n{instruction}\n");
     let devices: Vec<_> = nodes.iter().map(|n| {
         let projects: Vec<_> = n["projects"].as_array().into_iter().flatten()
             .filter_map(Value::as_str).map(label).filter(|v| !v.is_empty()).collect();
@@ -51,7 +52,7 @@ pub(super) fn context(
         .flat_map(|m| &m.proposals)
         .filter(|p| p.state == vibeface_protocol::bots::ProposalState::Pending)
         .take(4)
-        .map(|p| brief(&p.draft))
+        .map(|p| json!({"title":p.draft.title, "project":label(&p.draft.cwd), "agent":p.draft.agent}))
         .collect();
     for (label, items) in [
         ("Devices", devices.as_slice()),
@@ -269,6 +270,16 @@ fn resolve_draft(
     Ok(draft)
 }
 
+pub(super) fn revision_defaults(bot: &BotProfile, draft: &TicketDraft) -> BotProfile {
+    BotProfile {
+        target_node: draft.target_node.clone(),
+        cwd: draft.cwd.clone(),
+        agent: draft.agent.clone(),
+        model: draft.model.clone(),
+        ..bot.clone()
+    }
+}
+
 pub(super) fn parse_reply(
     bot: &BotProfile,
     local: &str,
@@ -368,6 +379,35 @@ mod tests {
         for name in ["beta", "unknown", "/tmp/guess"] {
             assert!(parse_reply(&bot, "linux", &plan(name), &nodes).1.is_empty());
         }
+    }
+
+    #[test]
+    fn editing_keeps_the_original_environment_and_final_acceptance_criteria() {
+        let mut original = direct_draft(
+            &profile(),
+            "source",
+            &format!("{} check the archive", "x".repeat(5000)),
+        );
+        original.target_node = Some("other".into());
+        original.agent = "claude".into();
+        original.model = Some("selected".into());
+        original.cwd = "/work/other".into();
+        assert!(planning_instruction(Some(&original)).contains("check the archive"));
+        let defaults = revision_defaults(&profile(), &original);
+        let reply =
+            json!({"reply":"updated","tickets":[{"title":"Updated","prompt":original.prompt}]});
+        let mut expected = original;
+        expected.title = "Updated".into();
+        assert_eq!(
+            parse_reply(
+                &defaults,
+                "source",
+                &reply.to_string(),
+                &[json!({"device_id":"other","agents":["claude"]})]
+            )
+            .1,
+            vec![expected]
+        );
     }
 
     #[test]

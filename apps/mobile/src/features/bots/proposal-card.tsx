@@ -98,11 +98,7 @@ export function MobileProposalCard({
   // Do not silently fall back an empty/unauthorized agent to codex.
   const initialDraft = useRef<TicketDraft>({
     ...proposal.draft,
-    title: proposal.draft.title,
-    prompt: proposal.draft.prompt,
-    cwd: proposal.draft.cwd,
     target_node: proposal.draft.target_node ?? botDefaultNode ?? null,
-    agent: proposal.draft.agent,
     model: proposal.draft.model ?? null,
   })
   const [localDraft, setDraft] = useState<TicketDraft>(() => edits?.get(editKey) ?? initialDraft.current)

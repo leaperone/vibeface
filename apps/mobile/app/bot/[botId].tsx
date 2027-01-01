@@ -106,6 +106,7 @@ function BotConversation({ botId, scopeKey, pinScope }: { botId: string; scopeKe
   const phone = usePhoneBots()
   const [editing, setEditing] = useState(false)
   const [plusOpen, setPlusOpen] = useState(false)
+  const focusGeneration = useRef(0)
   const [autoRevision, setAutoRevision] = useState<string | null>(null)
   const [formStatus, setFormStatus] = useState<MobileBotFormStatus>({
     dirty: false,
@@ -150,6 +151,10 @@ function BotConversation({ botId, scopeKey, pinScope }: { botId: string; scopeKe
       if (botId && state.connected) {
         void store.refreshThread(botId, { background: Boolean(store.getState().threads[botId]?.thread) })
         void store.refreshNodes()
+      }
+      return () => {
+        focusGeneration.current++
+        setAutoRevision(null)
       }
     }, [botId, state.connected, store]),
   )
@@ -320,10 +325,11 @@ function BotConversation({ botId, scopeKey, pinScope }: { botId: string; scopeKe
         if ('problem' in resolved) return Alert.alert('工单操作', resolved.problem)
         if (local?.pending) return Alert.alert('工单操作', '请先将手机对话同步到节点。')
         if (direct || local?.draftTarget?.kind === 'phone') {
+          const generation = focusGeneration.current
           Alert.alert('交给节点处理工单？', '只将这条指令交给节点，不切换聊天服务。', [
             { text: '取消', style: 'cancel' },
             { text: '继续', onPress: () => {
-              if (phone?.history.view(botId).draft === composer.text && store.getState().connected) {
+              if (generation === focusGeneration.current && ready?.isCurrent() && phone?.history.view(botId).draft === composer.text && store.getState().connected) {
                 void executeSend(undefined, resolved.action)
               }
             } },
@@ -380,10 +386,15 @@ function BotConversation({ botId, scopeKey, pinScope }: { botId: string; scopeKe
       Alert.alert('请先绑定项目', '在 Bot 设置里选择在线节点、项目和可用代理，保存后再开启。')
       return
     }
+    const generation = focusGeneration.current
     Alert.alert('允许自动派发工单？',
       [bound.node?.name, activeBot.cwd, activeBot.agent, activeBot.model || '节点默认模型',
        '本次对话中，从工单模式发送的任务将直接运行，可能修改文件。普通聊天仍需确认。离开对话或断线后，新的任务需要重新授权。已提交的计划会继续。'].join('\n'),
-      [{ text: '取消', style: 'cancel' }, { text: '允许自动派发', onPress: () => setAutoRevision(activeBot.revision) }])
+      [{ text: '取消', style: 'cancel' }, { text: '允许自动派发', onPress: () => {
+        if (generation === focusGeneration.current && ready?.isCurrent() && store.getState().connected) {
+          setAutoRevision(activeBot.revision)
+        }
+      } }])
   }
 
   function enterTicketMode() {

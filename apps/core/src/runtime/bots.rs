@@ -370,10 +370,16 @@ impl Runtime {
             .into_iter()
             .map(|m| json!({"ticket":m.message_id,"result":m.content}))
             .collect();
-        let (mut system, messages) = prompt::context(thread, &nodes, &results);
-        if planning {
-            system.push_str(&prompt::planning_instruction(revise));
-        }
+        let instruction = if planning {
+            prompt::planning_instruction(revise)
+        } else {
+            String::new()
+        };
+        let (system, messages) = prompt::context(thread, &nodes, &results, &instruction);
+        ensure!(
+            !messages.is_empty(),
+            "planning context exceeds the message budget"
+        );
         let reply = self
             .answer_with_fallback(
                 network,
@@ -390,8 +396,9 @@ impl Runtime {
                 },
             )
             .await?;
+        let defaults = revise.map(|draft| prompt::revision_defaults(&thread.bot, draft));
         Ok(prompt::parse_reply(
-            &thread.bot,
+            defaults.as_ref().unwrap_or(&thread.bot),
             &local,
             &reply.text,
             &nodes,
@@ -509,6 +516,13 @@ impl Runtime {
         req: BotDecideRequest,
         guard: Option<work::Claim>,
     ) -> Result<Value> {
+        let net = network.to_owned();
+        let req = self
+            .store
+            .read("bot.review_dependencies", move |s| {
+                s.complete_bot_decision(&net, req)
+            })
+            .await?;
         let record = BotRecord::Decision {
             request: req.clone(),
         };
@@ -531,7 +545,7 @@ impl Runtime {
             if guard.is_some() && seen {
                 bail!("already claimed");
             }
-            let bound = guard.as_ref().and_then(work::Claim::bound_cwd);
+            let bound = Some(draft.cwd.as_str());
             if seen {
                 // Only an explicit replay of the same confirmed request can complete an
                 // interrupted handoff. A lagging local projection is not proof of absence.

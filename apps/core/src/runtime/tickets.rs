@@ -293,6 +293,12 @@ impl Runtime {
             "ticket isolation is unavailable; no execution was started"
         );
         let cwd = validate_root_cwd(self, &params.cwd)?;
+        if call_ref.starts_with("dispatch-proposal-") {
+            ensure!(
+                cwd == std::path::Path::new(&params.cwd),
+                "reviewed project directory changed"
+            );
+        }
         let (provider, bin, default_model, env) =
             resolve_execution_provider(self, params.agent.as_deref())?;
         let model = params

@@ -23,6 +23,12 @@ pub(super) fn authorize(
         ensure!(!exists, "duplicate Bot request");
     }
     match record {
+        BotRecord::PlanPaused { turn_id, .. } => {
+            let answered:bool=db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM bot_turns WHERE network_id=? AND bot_id=? AND turn_id=? AND author=? AND reply IS NOT NULL)",
+                params![network,bot,turn_id,author],|r|r.get(0))?;
+            ensure!(answered, "only the accepting Node can report a paused plan");
+        }
         BotRecord::Reply {
             turn_id, replaces, ..
         } => {
@@ -78,6 +84,13 @@ pub(super) fn project(db: &Connection, entry: &JournalEntry, record: &BotRecord)
         )?;
     }
     match record {
+        BotRecord::PlanPaused {
+            turn_id, reason, ..
+        } => {
+            db.execute(
+                "UPDATE bot_turns SET reply=?,replied_at_ms=? WHERE network_id=? AND bot_id=? AND turn_id=? AND author=?",
+                params![reason.message(),now,net,bot,turn_id,author])?;
+        }
         BotRecord::Profile {
             version, config, ..
         } => {
@@ -348,6 +361,23 @@ impl Store {
         Ok(self.bot_cards(network, bot, turn)?.0)
     }
 
+    // Decisions from all clients use the original plan, including on receipt lookup.
+    pub(crate) fn complete_bot_decision(
+        &self,
+        network: &str,
+        mut request: BotDecideRequest,
+    ) -> Result<BotDecideRequest> {
+        if let Some(draft) = &mut request.draft {
+            let saved: String = self.connection.query_row(
+                "SELECT draft FROM bot_proposals WHERE network_id=? AND bot_id=? AND proposal_id=?",
+                params![network, request.bot_id, request.proposal_id],
+                |r| r.get(0),
+            )?;
+            draft.depends_on = serde_json::from_str::<TicketDraft>(&saved)?.depends_on;
+        }
+        Ok(request)
+    }
+
     fn check_dependencies(&self, network: &str, request: &BotDecideRequest) -> Result<()> {
         let Some(draft) = request.draft.as_ref() else {
             return Ok(());
@@ -480,7 +510,7 @@ impl Store {
                 *position = last.checked_add(1).context("Bot turn limit reached")?;
             }
             BotRecord::Decision { request } => self.check_dependencies(network, request)?,
-            BotRecord::Reply { .. } => {}
+            BotRecord::Reply { .. } | BotRecord::PlanPaused { .. } => {}
         }
         Ok(Some(self.append_entry(
             identity,
@@ -512,7 +542,7 @@ impl Store {
                     replaces: None,
                     bot_id,
                     turn_id,
-                    text: "节点重启中断了这次回复。请重新发送消息。".into(),
+                    text: "节点重启中断了回复。请先核对原工单和草稿状态，不要重复派发。".into(),
                     failed: true,
                     drafts: Vec::new(),
                 },

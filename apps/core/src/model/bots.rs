@@ -36,6 +36,28 @@ pub fn dispatch_ref(proposal_id: &str) -> String {
     format!("dispatch-{proposal_id}")
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PlanPause {
+    Blocked,
+    Changed,
+    Unknown,
+    TimedOut,
+}
+
+impl PlanPause {
+    pub fn message(self) -> &'static str {
+        match self {
+            Self::Blocked => "前置步骤未成功，计划已停止。请检查前置工单。",
+            Self::Changed => {
+                "计划已暂停。请检查目标、执行设置和待确认的草稿，再发送“继续执行计划”。"
+            }
+            Self::Unknown => "派发结果尚未确认。请先在原卡片核对工单，再继续计划。",
+            Self::TimedOut => "等待工单结果超时。请先核对已有工单，再发送“继续执行计划”。",
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "change", rename_all = "snake_case", deny_unknown_fields)]
 pub enum BotRecord {
@@ -58,6 +80,11 @@ pub enum BotRecord {
         failed: bool,
         drafts: Vec<TicketDraft>,
     },
+    PlanPaused {
+        bot_id: String,
+        turn_id: String,
+        reason: PlanPause,
+    },
     Decision {
         request: BotDecideRequest,
     },
@@ -70,7 +97,9 @@ pub enum BotRecord {
 impl BotRecord {
     pub fn bot_id(&self) -> &str {
         match self {
-            Self::Profile { bot_id, .. } | Self::Reply { bot_id, .. } => bot_id,
+            Self::Profile { bot_id, .. }
+            | Self::Reply { bot_id, .. }
+            | Self::PlanPaused { bot_id, .. } => bot_id,
             Self::Question { request, .. } => &request.bot_id,
             Self::Decision { request } => &request.bot_id,
             Self::ImportedTurn { request, .. } => &request.bot_id,
@@ -82,6 +111,7 @@ impl BotRecord {
             Self::Profile { .. } => "bot_profile",
             Self::Question { .. } => "bot_question",
             Self::Reply { .. } => "bot_reply",
+            Self::PlanPaused { .. } => "bot_plan_paused",
             Self::Decision { .. } => "bot_decision",
             Self::ImportedTurn { .. } => "bot_imported_turn",
         }
@@ -108,7 +138,7 @@ impl BotRecord {
                 &request.call_ref,
                 serde_json::to_vec(&(self.kind(), request))?,
             ),
-            Self::Reply { .. } => return Ok(None),
+            Self::Reply { .. } | Self::PlanPaused { .. } => return Ok(None),
         };
         Ok(Some((call_ref, digest(&input))))
     }
@@ -164,6 +194,12 @@ impl BotRecord {
                 ensure!(
                     request.content.len() <= MAX_MESSAGE_BYTES,
                     "Bot message is too long"
+                );
+            }
+            Self::PlanPaused { turn_id, .. } => {
+                ensure!(
+                    turn_id.strip_prefix("turn-").is_some_and(is_hex64),
+                    "invalid plan turn"
                 );
             }
             Self::Reply {

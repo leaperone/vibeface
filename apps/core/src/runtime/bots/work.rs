@@ -5,17 +5,10 @@ use tokio::sync::broadcast::error::RecvError;
 
 pub(super) enum Claim {
     Chat(BotWork),
-    Plan { revision: String, cwd: String },
+    Plan { revision: String },
 }
 
 impl Claim {
-    pub(super) fn bound_cwd(&self) -> Option<&str> {
-        match self {
-            Self::Plan { cwd, .. } => Some(cwd),
-            Self::Chat(_) => None,
-        }
-    }
-
     pub(super) fn check(&self, store: &Store, network: &str, bot: &str) -> Result<()> {
         match self {
             Self::Chat(work) => {
@@ -100,7 +93,7 @@ impl Runtime {
                 let result = self.answer_bot(network, &thread, planning, None).await;
                 match result {
                     Ok((_, drafts))
-                        if matches!(work,Some(BotWork::Automate{ref revision}) if revision==&bot.revision)
+                        if matches!(work, Some(BotWork::Automate { ref revision }) if revision == &bot.revision)
                             && !drafts.is_empty() =>
                     {
                         if drafts.iter().all(|d| in_scope(bot, d)) {
@@ -161,11 +154,32 @@ impl Runtime {
             return;
         }
         if let Some(plan) = authorized {
-            let _ = tokio::time::timeout(
+            let reason = match tokio::time::timeout(
                 Duration::from_secs(3600),
                 self.advance_plan(network, bot, &plan),
             )
-            .await;
+            .await
+            {
+                Ok(Ok(None)) => return,
+                Ok(Ok(Some(reason))) => reason,
+                Ok(Err(error))
+                    if error
+                        .downcast_ref::<vibeface_protocol::OutcomeUnknown>()
+                        .is_some() =>
+                {
+                    PlanPause::Unknown
+                }
+                Ok(Err(_)) => PlanPause::Changed,
+                Err(_) => PlanPause::TimedOut,
+            };
+            let notice = BotRecord::PlanPaused {
+                bot_id: bot.bot_id.clone(),
+                turn_id: turn,
+                reason,
+            };
+            if self.finish_bot_turn(network, notice).await.is_err() {
+                tracing::warn!(event = "bot.plan_pause_not_recorded");
+            }
         }
     }
 
@@ -240,6 +254,16 @@ impl Runtime {
             .find(|c| &c.proposal_id == proposal_id)
             .context("missing selected draft")?;
         if matches!(action, BotWork::Revise { .. }) {
+            let check = BotDecideRequest {
+                bot_id: bot.bot_id.clone(),
+                proposal_id: proposal_id.clone(),
+                call_ref: turn.to_owned(),
+                decision: BotDecision::Dismiss,
+                draft: None,
+            };
+            if self.proposal_issuer(network, &check).await? != self.identity.device_id()? {
+                return say("请连接提出这张草稿的节点后再修改，原草稿已保留。");
+            }
             let (text, drafts) = self
                 .answer_bot(network, thread, true, Some(&card.draft))
                 .await?;
@@ -284,7 +308,7 @@ impl Runtime {
         network: &str,
         bot: &BotProfile,
         turn: &str,
-    ) -> Result<()> {
+    ) -> Result<Option<PlanPause>> {
         let mut events = self.events.subscribe();
         loop {
             let (net, id, key) = (network.to_owned(), bot.bot_id.clone(), turn.to_owned());
@@ -297,11 +321,12 @@ impl Runtime {
                 "plan scope changed"
             );
             match next_step(&cards) {
-                Next::Done | Next::Blocked => return Ok(()),
+                Next::Done => return Ok(None),
+                Next::Blocked => return Ok(Some(PlanPause::Blocked)),
                 Next::Wait => loop {
                     match events.recv().await {
                         Ok(update) if update.network_id != network => continue,
-                        Err(RecvError::Closed) => return Ok(()),
+                        Err(RecvError::Closed) => return Ok(None),
                         _ => break,
                     }
                 },
@@ -320,7 +345,6 @@ impl Runtime {
                         req,
                         Some(Claim::Plan {
                             revision: bot.revision.clone(),
-                            cwd: bot.cwd.clone(),
                         }),
                     )
                     .await?;

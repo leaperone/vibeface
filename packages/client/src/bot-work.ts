@@ -22,7 +22,7 @@ export function resolveWork(text: string, live?: BotThread | null, locked: (id: 
     return { problem: '当前只有待确认草稿。发送“取消草稿”即可忽略。' }
   }
   if (!pending.length) return { problem: '没有待确认的工单。请先描述任务，或刷新对话。' }
-  if (pending.some(card => locked(card.proposal_id))) return { problem: '有未提交的修改或待核对的操作，请在卡片上处理。' }
+  if (pending.some(card => locked(card.proposal_id))) return { problem: '请先在工单卡片上提交修改或检查上次操作的结果。' }
   const group = live.messages.find(m => m.proposals.includes(pending[0]))!.proposals
   if (kind === 'run_plan' ? !pending.every(p => group.includes(p)) : pending.length !== 1) {
     return { problem: '有多个待办，请在对应卡片上操作。执行同一组所有步骤可发送“确认执行计划”。' }
