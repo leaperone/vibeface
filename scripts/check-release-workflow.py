@@ -51,15 +51,16 @@ def scalar(block, name, indent=6):
     return match[1].strip("'\"")
 
 
-def guard(block):
-    match = re.search(r'^    if: (.*)$', block, re.M)
+def guard(block, indent=4):
+    match = re.search(r'^' + ' ' * indent + r'if: (.*)$', block, re.M)
     if not match:
         return ''
     if match[1] not in ('>-', '|'):
         return match[1].strip()
     lines = []
+    prefix = ' ' * (indent + 2)
     for line in block[match.end() + 1:].splitlines():
-        if line and not line.startswith('      '):
+        if line and not line.startswith(prefix):
             break
         lines.append(line.strip())
     return ' '.join(lines)
@@ -270,14 +271,67 @@ def check_helpers(helpers):
     require("if: inputs.app == 'cli'" in collect and 'npm-package-${{ inputs.source_sha }}-${{ github.run_attempt }}' in collect,
             'npm artifacts must belong to the original CLI collector attempt')
     android = helpers['release-apps.yml']
+    android_header = android.split('\njobs:\n', 1)[0]
+    require("internal_version_code: {type: string, default: ''}" in android_header,
+            'Android helper must expose optional string internal_version_code defaulting to empty')
+    internal_ref = 'leaperone/vibeface/.github/workflows/release-mobile-test.yml@refs/heads/main'
+    require('scripts/mobile_test.py android' in android and android.index('Reject untrusted internal builds') < android.index('uses: actions/checkout@')
+            and android.index('scripts/run-delivery-live.py --verify-source-commit')
+            < android.index('scripts/mobile_test.py android') < android.index('npx expo prebuild'),
+            'verify the source before stamping an internal build')
     sign_step = android.split('      - name: Sign and verify the release APK\n', 1)
     require(len(sign_step) == 2, 'missing Android release signing step')
     sign_body = sign_step[1].split('      - name:', 1)[0]
-    require('        if: inputs.publish && inputs.android_signed\n' in sign_body
-            and 'scripts/android_signing.py' in sign_body
+    sign_guard = guard(sign_body, indent=8)
+    require('        id: sign\n' in sign_body and bool(sign_guard), 'Android signing step must have id and guard')
+    base_internal = {
+        'inputs.publish': False,
+        'inputs.android_signed': True,
+        'inputs.internal_version_code': '61622400',
+        'github.event_name': 'workflow_dispatch',
+        'github.workflow_ref': internal_ref,
+        'github.ref': 'refs/heads/main',
+        'inputs.source_sha': 'a' * 40,
+        'github.sha': 'a' * 40,
+    }
+    require(evaluate(sign_guard, context=base_internal),
+            'internal controlled Android signing must run for verified official main test dispatch')
+    for mutation in (
+        {'inputs.publish': True},
+        {'inputs.android_signed': False},
+        {'github.event_name': 'push'},
+        {'github.workflow_ref': 'leaperone/vibeface/.github/workflows/release-mobile.yml@refs/heads/main'},
+        {'github.workflow_ref': 'fork/vibeface/.github/workflows/release-mobile-test.yml@refs/heads/main'},
+        {'github.workflow_ref': 'leaperone/vibeface/.github/workflows/release-mobile-test.yml@refs/heads/feature'},
+        {'github.ref': 'refs/heads/feature'},
+        {'inputs.source_sha': 'b' * 40},
+    ):
+        require(not evaluate(sign_guard, context=base_internal | mutation),
+                'unauthorized internal Android signing context was accepted')
+    for publish_flag in (True, False):
+        for signed_flag in (True, False):
+            normal_ctx = base_internal | {
+                'inputs.publish': publish_flag,
+                'inputs.android_signed': signed_flag,
+                'inputs.internal_version_code': '',
+                'github.workflow_ref': 'leaperone/vibeface/.github/workflows/release-mobile.yml@refs/tags/mobile-v0.0.1',
+                'github.ref': 'refs/tags/mobile-v0.0.1',
+            }
+            require(evaluate(sign_guard, context=normal_ctx) == (publish_flag and signed_flag),
+                    'normal Android signing behavior must sign only when publish and android_signed are both true')
+    require(not evaluate(sign_guard, context=base_internal | {'inputs.internal_version_code': ''}),
+            'normal build-only must never sign even on main')
+    require('scripts/android_signing.py' in sign_body
             and 'vars.ANDROID_CERTIFICATE_SHA256' in sign_body
             and android.index('scripts/android_signing.py') < android.index('scripts/release.py mobile-provenance'),
             'sign final Android bytes before checksums and provenance')
+    package_step = android.split('      - name: Package APK and checksum\n', 1)
+    require(len(package_step) == 2, 'missing Android packaging step')
+    package_body = package_step[1].split('      - ', 1)[0]
+    require('SIGNED_STEP_OUTCOME: ${{ steps.sign.outcome }}' in package_body
+            and 'if [[ "$SIGNED_STEP_OUTCOME" != "success" ]]; then' in package_body
+            and 'test -z "$INTERNAL_VERSION_CODE"' in package_body,
+            'Android packaging must not overwrite signed APK bytes when publish=false internal signing ran')
     publish = helpers['release-publish.yml']
     require('artifact-ids: ${{ inputs.artifact_id }}' in publish and 'fetch-depth: 0' in publish
             and "ref: '${{ inputs.tag }}'" in publish and permission(publish, 'actions', 'read')
@@ -358,6 +412,28 @@ def coordinator_job(source, name, group, command):
     require('RELEASE_TAG_TOKEN: ${{ steps.release-app.outputs.token }}' in block,
             'coordinator must pass the release App token to the tagger')
     return block
+
+
+def check_mobile_test(source):
+    flow = jobs(source)
+    require(events(source) == {'workflow_dispatch'} and set(flow) == {'source', 'android', 'testflight'}
+            and 'contents: write' not in source and 'cancel-in-progress: false' in source
+            and 'secrets: inherit' not in source and 'continue-on-error' not in source,
+            'Mobile tests must be manually dispatched, serialized and independent of publication')
+    require(guard(flow['source']) == "github.repository == 'leaperone/vibeface' && github.ref == 'refs/heads/main'"
+            and 'scripts/mobile_test.py plan' in flow['source'] and needs(flow['android']) == {'source'}
+            and scalar(flow['android'], 'android_signed') == 'true'
+            and scalar(flow['android'], 'publish') == 'false'
+            and scalar(flow['android'], 'internal_version_code') == '${{ needs.source.outputs.code }}'
+            and scalar(flow['android'], 'source_sha') == '${{ github.sha }}',
+            'Mobile tests require the trusted source and signed Android output')
+    ios = flow['testflight']
+    require(needs(ios) == {'source', 'android'} and not guard(ios)
+            and scalar(ios, 'environment', indent=4) == 'mobile-internal'
+            and 'upload-artifact' not in ios and 'scripts/testflight.py deliver' in ios
+            and ios.index('scripts/testflight.py plan') < ios.index('scripts/build-ios.sh')
+            < ios.index('scripts/verify-ios-ipa.py') < ios.index('scripts/testflight.py deliver'),
+            'TestFlight must follow the verified export and never publish the IPA')
 
 
 def check_hourly(source):
@@ -564,10 +640,18 @@ def self_test(entries, helpers, hourly, daily, deployment, deployment_entries):
         ('release-collect.yml', 'steps.npm.outputs.artifact-id', 'steps.upload.outputs.artifact-id'),
         ('release-publish.yml', 'artifact-ids: ${{ inputs.artifact_id }}', 'name: mutable-name'),
         ('release-publish.yml', '--require-main --publish', '--publish'),
-        ('release-apps.yml', 'if: inputs.publish && inputs.android_signed', 'if: inputs.publish'),
-        ('release-apps.yml', 'if: inputs.publish && inputs.android_signed', 'if: inputs.android_signed'),
+        ('release-apps.yml', "internal_version_code: {type: string, default: ''}", "internal_version_code: {type: string, default: '30000000'}"),
+        ('release-apps.yml', 'scripts/mobile_test.py android', 'skip'),
+        ('release-apps.yml', 'inputs.android_signed && (', 'true && ('),
+        ('release-apps.yml', "(inputs.publish && inputs.internal_version_code == '')", "(inputs.internal_version_code == '')"),
+        ('release-apps.yml', "(!inputs.publish && inputs.internal_version_code != ''", "(inputs.internal_version_code != ''"),
+        ('release-apps.yml', "github.event_name == 'workflow_dispatch'", 'true'),
+        ('release-apps.yml', "github.workflow_ref == 'leaperone/vibeface/.github/workflows/release-mobile-test.yml@refs/heads/main'", 'true'),
+        ('release-apps.yml', "&& github.ref == 'refs/heads/main'", '&& true'),
+        ('release-apps.yml', 'inputs.source_sha == github.sha', 'true'),
         ('release-apps.yml', 'vars.ANDROID_CERTIFICATE_SHA256', 'vars.OTHER'),
         ('release-apps.yml', 'scripts/android_signing.py', 'skip'),
+        ('release-apps.yml', 'if [[ "$SIGNED_STEP_OUTCOME" != "success" ]]; then', 'if [[ "$PUBLISH" == false ]]; then'),
         ('release-publish.yml', "if: inputs.app == 'mobile' && vars.ANDROID_CERTIFICATE_SHA256 != ''", "if: inputs.app == 'mobile'"),
         ('release-publish.yml', "if: inputs.app == 'mobile' && vars.ANDROID_CERTIFICATE_SHA256 != ''", "if: false"),
         ('release-publish.yml', 'scripts/android_signing.py', 'skip'),
@@ -675,6 +759,8 @@ def main():
     parser.add_argument('--self-test', action='store_true')
     args = parser.parse_args()
     directory = ROOT / '.github/workflows'
+    internal = (directory / 'release-mobile-test.yml').read_text()
+    check_mobile_test(internal)
     entries = {app: (directory / filename).read_text() for app, filename in ENTRIES.items()}
     helpers = {filename: (directory / filename).read_text() for filename in HELPERS}
     hourly = (directory / 'hourly.yml').read_text()
@@ -684,6 +770,14 @@ def main():
     check_all(entries, helpers, hourly, daily, deployment, deployment_entries)
     if args.self_test:
         self_test(entries, helpers, hourly, daily, deployment, deployment_entries)
+        for before, after in [('workflow_dispatch:', 'push:'), ('refs/heads/main', 'refs/heads/test'),
+                              ('publish: false', 'publish: true'), ('android_signed: true', 'android_signed: false'),
+                              ('needs: [source, android]', 'needs: source'), ('environment: mobile-internal', 'environment: other')]:
+            try:
+                check_mobile_test(internal.replace(before, after))
+            except ValueError:
+                continue
+            raise AssertionError('unsafe internal workflow accepted: ' + before)
         import runpy
         runpy.run_path(str(ROOT / 'scripts/release-entry.py'))['self_test']()
     print('Independent release DAG passed: six scopes, complete application manifests, exact artifact IDs, pinned dependencies and complete-only consumers')

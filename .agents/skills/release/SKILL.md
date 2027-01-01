@@ -53,6 +53,10 @@ git ls-remote --tags origin "refs/tags/$TAG" "refs/tags/$TAG^{}"
 
 npm 通过 OIDC 发布原不可变 tgz，Stable/RC/Hourly 分别使用 latest/rc/hourly。自动调用方仍为 `release.yml`，手动入口 `npm-publish.yml`；两者使用 npm-release environment。先核对真实 trust、provenance、integrity 与 dist-tag，不把代码配置视为权限已生效，不索取或记录长期 token。
 
+## Mobile 内测
+
+`release mobile test` 只走 [移动端内测入口](../../../packages/docs/ios.md)。确认官方 main 的精确提交、绿色 push CI、现有签名和内部组，检查同一提交的运行和 Apple 上传记录后再执行 `gh workflow run release-mobile-test.yml --ref main`。不触发 Daily，不发布公开版本，不提审。缺少分发材料时先报告缺项，不自行创建或导出凭据。用 gh-run-watch 跟踪返回的运行号，核验 Android 签名、iOS 上传、Apple 处理和目标内部组，分别报告。结果未知时按本次构建号只读对账，禁止直接重发。
+
 ## 本机 iOS 与平台分发
 
 `release ios <SOURCE_SHA>` 只构建指定源码的本机开发签名 App。执行前读 [iOS 命令行构建](references/ios-local-build.md)，核对该源码自己的 Mobile 版本，复用现有开发签名。默认使用现有 Aqua LaunchAgent 执行 Expo、CocoaPods 和 xcodebuild，不操作 Xcode 窗口或后台 daemon。

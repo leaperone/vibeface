@@ -12,8 +12,6 @@ from ios_device import APP_GROUP, SHARE_BUNDLE_ID
 
 
 APP_BUNDLE_ID = 'one.leaper.vibeface'
-
-
 DISTRIBUTION_AUTHORITY = r'(?:Apple Distribution|iPhone Distribution):[^"\n]+'
 
 
@@ -97,7 +95,7 @@ def verify_signature(bundle, profile, bundle_id):
         raise ValueError('iOS bundle signature does not match its profile or sharing App Group')
     with tempfile.TemporaryDirectory(prefix='.signature-', dir=bundle.parent) as directory:
         prefix = str(Path(directory) / 'certificate')
-        subprocess.run(['codesign', '-d', '--extract-certificates', prefix, str(bundle)], check=True, capture_output=True)
+        subprocess.run(['codesign', '-d', '--extract-certificates=' + prefix, str(bundle)], check=True, capture_output=True)
         certificate = Path(prefix + '0').read_bytes()
     fingerprint = hashlib.sha1(certificate).hexdigest().upper()
     allowed = {hashlib.sha1(cert).hexdigest().upper() for cert in profile['DeveloperCertificates']}

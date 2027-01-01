@@ -53,6 +53,10 @@ def main():
             if len(candidates) != 1:
                 raise SystemExit('IPA must contain exactly one app bundle')
             ipa.extractall(directory)
+            # ZipFile extracts regular files without their Unix execute bits.
+            for member in members:
+                if not member.is_dir() and member.external_attr >> 16 & 0o111:
+                    (Path(directory) / member.filename).chmod(0o700)
         app = Path(directory) / candidates[0].rsplit('/', 1)[0]
         info = plistlib.loads((app / 'Info.plist').read_bytes())
         verify_bundle_info(info, mobile['ios']['bundleIdentifier'], mobile['version'], mobile['ios']['buildNumber'])
