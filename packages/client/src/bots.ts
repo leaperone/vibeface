@@ -2,7 +2,7 @@
 // All wire payloads use snake_case JSON over the existing rpc(method, params) transport
 // and never carry model API keys or external credentials.
 
-import { targetProblem } from './execution-target.ts'
+import { BOT_AGENTS, targetProblem } from './execution-target.ts'
 import { humanError } from './lib/errors.ts'
 import { isRecord, messageOf } from './lib/node.ts'
 import type { NodeInfo } from './nodes.ts'
@@ -15,7 +15,7 @@ import {
   type TicketSummary,
 } from './tickets.ts'
 
-export const BOT_AGENTS = ['codex', 'claude', 'antigravity'] as const
+export { BOT_AGENTS }
 export type BotAgent = (typeof BOT_AGENTS)[number]
 
 export const BOT_AGENT_LABELS: Record<BotAgent, string> = {

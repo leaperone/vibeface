@@ -117,6 +117,31 @@ fn resolve_execution_provider(node: &Runtime, requested: Option<&str>) -> Result
     Ok((provider, bin, model, env))
 }
 
+// Compare the spelling reviewed by the user, without resolving it again through a
+// symlink that may have changed between approval and execution.
+fn reviewed_directory(canonical: &std::path::Path, reviewed: &str) -> bool {
+    let path = std::path::Path::new(reviewed);
+    if canonical == path {
+        return true;
+    }
+    #[cfg(windows)]
+    if let Some(full) = canonical.to_str() {
+        if let Some(share) = full.strip_prefix(r"\\?\UNC\") {
+            return path == std::path::Path::new(&format!(r"\\{share}"));
+        }
+        if let Some(drive) = full.strip_prefix(r"\\?\") {
+            return path == std::path::Path::new(drive);
+        }
+    }
+    #[cfg(target_os = "macos")]
+    if path.starts_with("/tmp") || path.starts_with("/var") || path.starts_with("/etc") {
+        return path
+            .strip_prefix("/")
+            .is_ok_and(|rest| canonical == std::path::Path::new("/private").join(rest));
+    }
+    false
+}
+
 fn validate_root_cwd(node: &Runtime, raw_cwd: &str) -> Result<PathBuf> {
     let path = PathBuf::from(raw_cwd);
     ensure!(path.is_absolute(), "cwd must be an absolute path");
@@ -162,7 +187,7 @@ impl Runtime {
         let canonical = validate_root_cwd(self, cwd)?;
         if let Some(path) = bound {
             ensure!(
-                canonical == std::path::Path::new(path),
+                reviewed_directory(&canonical, path),
                 "bound project directory changed"
             );
         }
@@ -295,7 +320,7 @@ impl Runtime {
         let cwd = validate_root_cwd(self, &params.cwd)?;
         if call_ref.starts_with("dispatch-proposal-") {
             ensure!(
-                cwd == std::path::Path::new(&params.cwd),
+                reviewed_directory(&cwd, &params.cwd),
                 "reviewed project directory changed"
             );
         }
@@ -1015,6 +1040,25 @@ mod tests {
         node.shutdown().await;
         let _ = std::fs::remove_dir_all(dir);
         Ok(())
+    }
+
+    #[test]
+    fn project_aliases_do_not_authorize_a_different_directory() {
+        use std::path::Path;
+        assert!(!reviewed_directory(
+            Path::new("/root/project-b"),
+            "/root/project-a"
+        ));
+        #[cfg(windows)]
+        assert!(reviewed_directory(
+            Path::new(r"\\?\C:\work\repo"),
+            r"C:\work\repo"
+        ));
+        #[cfg(target_os = "macos")]
+        assert!(reviewed_directory(
+            Path::new("/private/tmp/repo"),
+            "/tmp/repo"
+        ));
     }
 
     #[cfg(unix)]

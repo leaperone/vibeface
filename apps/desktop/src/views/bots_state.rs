@@ -226,7 +226,7 @@ pub struct ExecutionTargetCapabilities {
 }
 
 fn capability_strings(caps: Option<&serde_json::Value>, key: &str) -> Vec<String> {
-    let mut out = Vec::new();
+    let mut out: Vec<String> = Vec::new();
     let Some(items) = caps.and_then(|c| c.get(key)).and_then(|v| v.as_array()) else {
         return out;
     };
@@ -261,7 +261,7 @@ pub fn execution_target_capabilities(
         .is_some_and(|v| v.is_array());
     let agents = capability_strings(caps, "execution")
         .into_iter()
-        .filter(|a| !unavailable_agents.contains(a))
+        .filter(|a| ALLOWED_AGENTS.contains(&a.as_str()) && !unavailable_agents.contains(a))
         .collect();
     let projects = capability_strings(caps, "projects");
     ExecutionTargetCapabilities {
@@ -487,10 +487,13 @@ pub fn collect_bot_work_candidates(
     }
 
     if pending.len() == 1 {
-        let (_, proposal, card_count) = pending[0];
+        let (msg_idx, proposal, _) = pending[0];
         out.single_pending = Some(SinglePendingCandidate {
             proposal_id: proposal.proposal_id.clone(),
-            can_revise: card_count == 1,
+            can_revise: thread.messages[msg_idx]
+                .proposals
+                .iter()
+                .all(|p| p.draft.depends_on.is_empty()),
         });
     }
 
@@ -589,15 +592,17 @@ pub fn resolve_chat_work_action(
             "Bot 正在处理上一条消息，请等待回复后再执行工单操作。".into(),
         );
     }
+    let ambiguous =
+        || ChatWorkResolution::Blocked("无法确定唯一的工单操作，请在对应卡片上处理。".into());
     let candidates = collect_bot_work_candidates(thread, latest_profile);
     if candidates.revision.trim().is_empty() {
-        return ChatWorkResolution::OrdinaryChat;
+        return ambiguous();
     }
 
     match cmd {
         ChatWorkCommand::Confirm => {
             let Some(single) = candidates.single_pending else {
-                return ChatWorkResolution::OrdinaryChat;
+                return ambiguous();
             };
             if bot_settings_dirty {
                 return ChatWorkResolution::Blocked(
@@ -621,7 +626,7 @@ pub fn resolve_chat_work_action(
         }
         ChatWorkCommand::Dismiss => {
             let Some(single) = candidates.single_pending else {
-                return ChatWorkResolution::OrdinaryChat;
+                return ambiguous();
             };
             if bot_settings_dirty {
                 return ChatWorkResolution::Blocked(
@@ -645,7 +650,7 @@ pub fn resolve_chat_work_action(
         }
         ChatWorkCommand::Revise => {
             let Some(single) = candidates.single_pending.filter(|s| s.can_revise) else {
-                return ChatWorkResolution::OrdinaryChat;
+                return ambiguous();
             };
             if bot_settings_dirty {
                 return ChatWorkResolution::Blocked(
@@ -670,7 +675,7 @@ pub fn resolve_chat_work_action(
         }
         ChatWorkCommand::Cancel => {
             let Some(open) = candidates.single_open_ticket else {
-                return ChatWorkResolution::OrdinaryChat;
+                return ambiguous();
             };
             if bot_settings_dirty {
                 return ChatWorkResolution::Blocked(
@@ -689,7 +694,7 @@ pub fn resolve_chat_work_action(
         }
         ChatWorkCommand::RunPlan => {
             let Some(plan) = candidates.pending_plan_group else {
-                return ChatWorkResolution::OrdinaryChat;
+                return ambiguous();
             };
             if bot_settings_dirty {
                 return ChatWorkResolution::Blocked(
@@ -3751,7 +3756,7 @@ mod tests {
             })
         );
         // Single-card proposal is NOT a plan group.
-        assert_eq!(
+        assert!(matches!(
             resolve_chat_work_action(
                 "确认执行计划",
                 &thread_single,
@@ -3761,8 +3766,8 @@ mod tests {
                 &empty,
                 false,
             ),
-            ChatWorkResolution::OrdinaryChat
-        );
+            ChatWorkResolution::Blocked(_)
+        ));
 
         // Unsubmitted edits guard pending proposal against chat dispatch/dismiss/revise.
         let edited = HashSet::from(["prop-single".to_owned()]);
@@ -3858,7 +3863,7 @@ mod tests {
                 revision: "rev-2".into(),
             })
         );
-        assert_eq!(
+        assert!(matches!(
             resolve_chat_work_action(
                 "确认派发",
                 &plan_thread,
@@ -3868,9 +3873,9 @@ mod tests {
                 &empty,
                 false,
             ),
-            ChatWorkResolution::OrdinaryChat
-        );
-        assert_eq!(
+            ChatWorkResolution::Blocked(_)
+        ));
+        assert!(matches!(
             resolve_chat_work_action(
                 "修改工单：改第一步",
                 &plan_thread,
@@ -3880,8 +3885,8 @@ mod tests {
                 &empty,
                 false,
             ),
-            ChatWorkResolution::OrdinaryChat
-        );
+            ChatWorkResolution::Blocked(_)
+        ));
         // Editing step 2 guards RunPlan.
         let edited_step2 = HashSet::from(["plan-p2".to_owned()]);
         assert!(matches!(
@@ -3914,7 +3919,7 @@ mod tests {
                 ticket: None,
             }],
         });
-        assert_eq!(
+        assert!(matches!(
             resolve_chat_work_action(
                 "确认执行计划",
                 &two_plans,
@@ -3924,8 +3929,8 @@ mod tests {
                 &empty,
                 false,
             ),
-            ChatWorkResolution::OrdinaryChat
-        );
+            ChatWorkResolution::Blocked(_)
+        ));
 
         // Single linked Open ticket supports Cancel; unreconciled or multiple open tickets do not.
         let open_thread = BotThread {
@@ -3972,7 +3977,7 @@ mod tests {
             ticket_id: Some("tkt-unknown".into()),
             ticket: None,
         });
-        assert_eq!(
+        assert!(matches!(
             resolve_chat_work_action(
                 "取消工单",
                 &unreconciled_open,
@@ -3982,8 +3987,8 @@ mod tests {
                 &empty,
                 false,
             ),
-            ChatWorkResolution::OrdinaryChat
-        );
+            ChatWorkResolution::Blocked(_)
+        ));
     }
 
     #[test]

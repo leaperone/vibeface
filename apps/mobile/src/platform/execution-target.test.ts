@@ -11,6 +11,7 @@ const win: NodeInfo = {
 }
 
 test('changing computers replaces only unambiguous settings, and never carries over another provider model', () => {
+  assert.deepEqual(executionTarget([{ ...win, capabilities: { execution: ['pi', 'cursor'] } }], 'win').agents, [])
   assert.deepEqual(changeTarget(prev, 'win', [win]), { ...prev, target_node: 'win', cwd: 'C:\\work\\app', agent: 'claude', model: '' })
   assert.equal(changeTarget(prev, 'mac', [win]), prev)
   assert.equal(changeAgent(prev, 'claude').model, '')

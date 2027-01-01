@@ -1,5 +1,7 @@
 import type { NodeInfo } from './nodes.ts'
 
+export const BOT_AGENTS = ['codex', 'claude', 'antigravity'] as const
+
 function strings(value: unknown): string[] {
   return Array.isArray(value) ? [...new Set(value.filter((s): s is string => typeof s === 'string' && !!s.trim()))] : []
 }
@@ -8,7 +10,7 @@ export function executionTarget(nodes: readonly NodeInfo[], target?: string | nu
   const node = nodes.find(n => n.device_id === target && !n.revoked)
   const caps = node?.capabilities
   const unavailable = strings(caps?.unavailable_agents)
-  const agents = strings(caps?.execution).filter(agent => !unavailable.includes(agent))
+  const agents = strings(caps?.execution).filter(agent => BOT_AGENTS.some(id => id === agent) && !unavailable.includes(agent))
   const projects = strings(caps?.projects)
   return { node, agents, projects, unavailable, known: Array.isArray(caps?.execution) }
 }
