@@ -8,9 +8,13 @@ use crate::{
     views::{
         backend::{Command, Event, WriteQueue},
         bots_state::{
-            DEFAULT_AGENT, DraftStore, build_bot_create_request, build_bot_decide_request,
-            build_bot_update_request, build_ticket_create_request, build_ticket_draft,
-            can_retry_ticket, resolve_ticket_target, submit_key, validate_https_endpoint,
+            ChatWorkResolution, DEFAULT_AGENT, DraftStore, apply_agent_change, apply_node_change,
+            bot_profile_has_unsubmitted_edits, build_authorized_automate_send,
+            build_bot_create_request, build_bot_decide_request, build_bot_update_request,
+            build_proposal_ticket_draft, build_ticket_create_request, build_ticket_draft,
+            can_retry_ticket, latest_bot_profile, normalize_optional,
+            proposal_has_unsubmitted_edits, resolve_chat_work_action, resolve_ticket_target,
+            submit_key, validate_https_endpoint,
         },
     },
     widgets::markdown::Markdown,
@@ -32,8 +36,8 @@ use std::{
 };
 use tokio::sync::{mpsc, watch};
 use vibeface_client::{
-    BotDecideRequest, BotDecision, BotIntent, BotProfile, BotSendRequest, ProposalState,
-    TicketDetail,
+    BotDecideRequest, BotDecision, BotIntent, BotProfile, BotSendRequest, BotWork, ProposalState,
+    TicketDetail, TicketDraft,
 };
 
 pub(crate) struct ProposalInputs {
@@ -41,9 +45,11 @@ pub(crate) struct ProposalInputs {
     pub agent: String,
     pub model: Entity<InputState>,
     pub target_node: Entity<InputState>,
+    pub last_target_node: Option<String>,
     pub cwd: Entity<InputState>,
     pub prompt: Entity<TextareaState>,
-    _target_events: Subscription,
+    pub depends_on: Vec<usize>,
+    _subscriptions: Vec<Subscription>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -94,7 +100,13 @@ pub struct Desktop {
     pub(crate) bot_model_input: Entity<InputState>,
     pub(crate) bot_cwd_input: Entity<InputState>,
     pub(crate) bot_target_node_input: Entity<InputState>,
+    pub(crate) bot_last_target_node: Option<String>,
+    _bot_form_events: Vec<Subscription>,
     pub(crate) bot_form_error: Option<String>,
+
+    // Explicit opt-in authorization for `BotWork::Automate { revision }` on `BotIntent::Ticket`.
+    // Never enabled automatically; bound to `(bot_id, profile_revision)` and cleared on submit/switch.
+    pub(crate) automate_authorized: Option<(String, String)>,
 
     // Per-Bot opt-in local HTTPS direct fallback panel (API key memory-only, never persisted)
     pub(crate) local_config_open: bool,
@@ -116,6 +128,7 @@ pub struct Desktop {
     pub(crate) ticket_agent_choice: String,
     pub(crate) ticket_model_input: Entity<InputState>,
     pub(crate) ticket_target_node_input: Entity<InputState>,
+    pub(crate) ticket_last_target_node: Option<String>,
     _ticket_target_events: Subscription,
     pub(crate) ticket_cwd_input: Entity<InputState>,
     pub(crate) ticket_prompt_input: Entity<TextareaState>,
@@ -128,6 +141,7 @@ pub struct Desktop {
     pub(crate) retry_title_input: Entity<InputState>,
     pub(crate) retry_model_input: Entity<InputState>,
     pub(crate) retry_target_node_input: Entity<InputState>,
+    pub(crate) retry_last_target_node: Option<String>,
     _retry_target_events: Subscription,
     pub(crate) retry_cwd_input: Entity<InputState>,
     pub(crate) retry_prompt_input: Entity<TextareaState>,
@@ -215,6 +229,43 @@ impl Desktop {
         let bot_memory_input = cx.new(|cx| {
             TextareaState::new(window, cx).placeholder("跨对话保留的长期记忆（不含密钥，可选）")
         });
+        let bot_form_events = vec![
+            cx.subscribe(&bot_name_input, |_, _, event, cx| {
+                if matches!(event, InputEvent::Change) {
+                    cx.notify();
+                }
+            }),
+            cx.subscribe(&bot_project_input, |_, _, event, cx| {
+                if matches!(event, InputEvent::Change) {
+                    cx.notify();
+                }
+            }),
+            cx.subscribe(&bot_instructions_input, |_, _, event, cx| {
+                if matches!(event, InputEvent::Change) {
+                    cx.notify();
+                }
+            }),
+            cx.subscribe(&bot_memory_input, |_, _, event, cx| {
+                if matches!(event, InputEvent::Change) {
+                    cx.notify();
+                }
+            }),
+            cx.subscribe(&bot_model_input, |_, _, event, cx| {
+                if matches!(event, InputEvent::Change) {
+                    cx.notify();
+                }
+            }),
+            cx.subscribe(&bot_cwd_input, |_, _, event, cx| {
+                if matches!(event, InputEvent::Change) {
+                    cx.notify();
+                }
+            }),
+            cx.subscribe(&bot_target_node_input, |_, _, event, cx| {
+                if matches!(event, InputEvent::Change) {
+                    cx.notify();
+                }
+            }),
+        ];
 
         let local_api_key_input = cx.new(|cx| {
             InputState::new(window, cx)
@@ -282,7 +333,10 @@ impl Desktop {
             bot_model_input,
             bot_cwd_input,
             bot_target_node_input,
+            bot_last_target_node: None,
+            _bot_form_events: bot_form_events,
             bot_form_error: None,
+            automate_authorized: None,
             local_config_open: false,
             local_config_bot_id: None,
             local_base_url_input,
@@ -298,6 +352,7 @@ impl Desktop {
             ticket_agent_choice: DEFAULT_AGENT.into(),
             ticket_model_input,
             ticket_target_node_input,
+            ticket_last_target_node: None,
             _ticket_target_events: ticket_target_events,
             ticket_cwd_input,
             ticket_prompt_input,
@@ -308,6 +363,7 @@ impl Desktop {
             retry_title_input,
             retry_model_input,
             retry_target_node_input,
+            retry_last_target_node: None,
             _retry_target_events: retry_target_events,
             retry_cwd_input,
             retry_prompt_input,
@@ -356,13 +412,17 @@ impl Desktop {
             self.proposal_inputs.clear();
             self.proposal_errors.clear();
             self.bot_editor_mode = BotEditorMode::Closed;
+            self.bot_last_target_node = None;
             self.bot_form_error = None;
+            self.automate_authorized = None;
             self.local_config_open = false;
             self.local_config_bot_id = None;
             self.local_config_error = None;
             self.pending_local_key_clear = true;
+            self.ticket_last_target_node = None;
             self.ticket_form_error = None;
             self.retry_confirmation = None;
+            self.retry_last_target_node = None;
             self.retry_form_error = None;
             self.pending_retry_fetch_ticket_id = None;
             self.pending_retry_seed = None;
@@ -492,6 +552,12 @@ impl Desktop {
         }
 
         if snapshot_changed {
+            if let Some((auth_bot_id, auth_rev)) = &self.automate_authorized
+                && latest_bot_profile(&self.state, auth_bot_id).map(|b| b.revision.as_str())
+                    != Some(auth_rev.as_str())
+            {
+                self.automate_authorized = None;
+            }
             self.sync_markdown_cache(cx);
         }
 
@@ -576,6 +642,126 @@ impl Desktop {
         }
 
         self.sync_pending_proposal_inputs(window, cx);
+        self.sync_stale_fields_on_target_node_edit(window, cx);
+    }
+
+    fn sync_stale_fields_on_target_node_edit(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !matches!(self.bot_editor_mode, BotEditorMode::Closed) {
+            let current_target = self.bot_target_node_input.read(cx).value().to_string();
+            if normalize_optional(&current_target) != self.bot_last_target_node {
+                let current_cwd = self.bot_cwd_input.read(cx).value().to_string();
+                let current_model = self.bot_model_input.read(cx).value().to_string();
+                let transition = apply_node_change(
+                    self.bot_last_target_node.as_deref(),
+                    Some(&current_target),
+                    &self.bot_agent_choice,
+                    &current_cwd,
+                    &current_model,
+                    &self.state.nodes,
+                );
+                self.bot_last_target_node = normalize_optional(&current_target);
+                if transition.changed {
+                    self.bot_agent_choice = transition.agent;
+                    self.bot_cwd_input
+                        .update(cx, |s, cx| s.set_value(transition.cwd, window, cx));
+                    self.bot_model_input
+                        .update(cx, |s, cx| s.set_value(transition.model, window, cx));
+                }
+            }
+        }
+
+        if self.ticket_create_open {
+            let current_target = self.ticket_target_node_input.read(cx).value().to_string();
+            if normalize_optional(&current_target) != self.ticket_last_target_node {
+                let current_cwd = self.ticket_cwd_input.read(cx).value().to_string();
+                let current_model = self.ticket_model_input.read(cx).value().to_string();
+                let transition = apply_node_change(
+                    self.ticket_last_target_node.as_deref(),
+                    Some(&current_target),
+                    &self.ticket_agent_choice,
+                    &current_cwd,
+                    &current_model,
+                    &self.state.nodes,
+                );
+                self.ticket_last_target_node = normalize_optional(&current_target);
+                if transition.changed {
+                    self.ticket_agent_choice = transition.agent;
+                    self.ticket_cwd_input
+                        .update(cx, |s, cx| s.set_value(transition.cwd, window, cx));
+                    self.ticket_model_input
+                        .update(cx, |s, cx| s.set_value(transition.model, window, cx));
+                }
+            }
+        }
+
+        if self.retry_confirmation.is_some() {
+            let current_target = self.retry_target_node_input.read(cx).value().to_string();
+            if normalize_optional(&current_target) != self.retry_last_target_node {
+                let current_agent = self
+                    .retry_confirmation
+                    .as_ref()
+                    .map(|c| c.agent.clone())
+                    .unwrap_or_else(|| DEFAULT_AGENT.to_owned());
+                let current_cwd = self.retry_cwd_input.read(cx).value().to_string();
+                let current_model = self.retry_model_input.read(cx).value().to_string();
+                let transition = apply_node_change(
+                    self.retry_last_target_node.as_deref(),
+                    Some(&current_target),
+                    &current_agent,
+                    &current_cwd,
+                    &current_model,
+                    &self.state.nodes,
+                );
+                self.retry_last_target_node = normalize_optional(&current_target);
+                if transition.changed {
+                    if let Some(c) = self.retry_confirmation.as_mut() {
+                        c.agent = transition.agent;
+                    }
+                    self.retry_cwd_input
+                        .update(cx, |s, cx| s.set_value(transition.cwd, window, cx));
+                    self.retry_model_input
+                        .update(cx, |s, cx| s.set_value(transition.model, window, cx));
+                }
+            }
+        }
+
+        let proposal_ids: Vec<String> = self.proposal_inputs.keys().cloned().collect();
+        for pid in proposal_ids {
+            let Some(inputs) = self.proposal_inputs.get(&pid) else {
+                continue;
+            };
+            let current_target = inputs.target_node.read(cx).value().to_string();
+            if normalize_optional(&current_target) == inputs.last_target_node {
+                continue;
+            }
+            let prev_target = inputs.last_target_node.clone();
+            let current_agent = inputs.agent.clone();
+            let current_cwd = inputs.cwd.read(cx).value().to_string();
+            let current_model = inputs.model.read(cx).value().to_string();
+            let transition = apply_node_change(
+                prev_target.as_deref(),
+                Some(&current_target),
+                &current_agent,
+                &current_cwd,
+                &current_model,
+                &self.state.nodes,
+            );
+            let entities = self.proposal_inputs.get_mut(&pid).and_then(|inputs| {
+                inputs.last_target_node = normalize_optional(&current_target);
+                transition.changed.then(|| {
+                    inputs.agent = transition.agent;
+                    (inputs.cwd.clone(), inputs.model.clone())
+                })
+            });
+            if let Some((cwd_entity, model_entity)) = entities {
+                cwd_entity.update(cx, |s, cx| s.set_value(transition.cwd, window, cx));
+                model_entity.update(cx, |s, cx| s.set_value(transition.model, window, cx));
+            }
+        }
     }
 
     fn sync_pending_proposal_inputs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -609,11 +795,6 @@ impl Desktop {
                         target_node.update(cx, |s, cx| {
                             s.set_value(draft.target_node.clone().unwrap_or_default(), window, cx)
                         });
-                        let target_events = cx.subscribe(&target_node, |_, _, event, cx| {
-                            if matches!(event, InputEvent::Change) {
-                                cx.notify();
-                            }
-                        });
 
                         let cwd = cx.new(|cx| {
                             InputState::new(window, cx).placeholder("工作目录绝对路径（必填）")
@@ -624,6 +805,34 @@ impl Desktop {
                             TextareaState::new(window, cx).placeholder("任务提示词（必填）")
                         });
                         prompt.update(cx, |s, cx| s.set_value(draft.prompt.clone(), window, cx));
+
+                        let subscriptions = vec![
+                            cx.subscribe(&title, |_, _, event, cx| {
+                                if matches!(event, InputEvent::Change) {
+                                    cx.notify();
+                                }
+                            }),
+                            cx.subscribe(&model, |_, _, event, cx| {
+                                if matches!(event, InputEvent::Change) {
+                                    cx.notify();
+                                }
+                            }),
+                            cx.subscribe(&target_node, |_, _, event, cx| {
+                                if matches!(event, InputEvent::Change) {
+                                    cx.notify();
+                                }
+                            }),
+                            cx.subscribe(&cwd, |_, _, event, cx| {
+                                if matches!(event, InputEvent::Change) {
+                                    cx.notify();
+                                }
+                            }),
+                            cx.subscribe(&prompt, |_, _, event, cx| {
+                                if matches!(event, InputEvent::Change) {
+                                    cx.notify();
+                                }
+                            }),
+                        ];
 
                         let agent = if draft.agent.trim().is_empty() {
                             DEFAULT_AGENT.to_owned()
@@ -637,9 +846,14 @@ impl Desktop {
                                 agent,
                                 model,
                                 target_node,
+                                last_target_node: draft
+                                    .target_node
+                                    .as_deref()
+                                    .and_then(normalize_optional),
                                 cwd,
                                 prompt,
-                                _target_events: target_events,
+                                depends_on: draft.depends_on.clone(),
+                                _subscriptions: subscriptions,
                             },
                         );
                     }
@@ -665,6 +879,7 @@ impl Desktop {
         }
         self.bot_editor_mode = BotEditorMode::Closed;
         self.bot_form_error = None;
+        self.automate_authorized = None;
         self.local_config_open = false;
         self.local_config_bot_id = None;
         self.local_config_error = None;
@@ -738,6 +953,7 @@ impl Desktop {
                 .update(cx, |s, cx| s.set_value("", window, cx));
             self.bot_cwd_input
                 .update(cx, |s, cx| s.set_value("", window, cx));
+            self.bot_last_target_node = None;
             self.bot_target_node_input
                 .update(cx, |s, cx| s.set_value("", window, cx));
         }
@@ -781,6 +997,7 @@ impl Desktop {
             });
             self.bot_cwd_input
                 .update(cx, |s, cx| s.set_value(bot.cwd.clone(), window, cx));
+            self.bot_last_target_node = bot.target_node.as_deref().and_then(normalize_optional);
             self.bot_target_node_input.update(cx, |s, cx| {
                 s.set_value(bot.target_node.clone().unwrap_or_default(), window, cx)
             });
@@ -890,6 +1107,577 @@ impl Desktop {
         cx.notify();
     }
 
+    pub(crate) fn select_bot_target_node(
+        &mut self,
+        next: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let current_cwd = self.bot_cwd_input.read(cx).value().to_string();
+        let current_model = self.bot_model_input.read(cx).value().to_string();
+        let transition = apply_node_change(
+            self.bot_last_target_node.as_deref(),
+            next.as_deref(),
+            &self.bot_agent_choice,
+            &current_cwd,
+            &current_model,
+            &self.state.nodes,
+        );
+        self.bot_last_target_node = next.as_deref().and_then(normalize_optional);
+        self.bot_target_node_input.update(cx, |s, cx| {
+            s.set_value(transition.target_node.clone(), window, cx)
+        });
+        if transition.changed {
+            self.bot_agent_choice = transition.agent;
+            self.bot_cwd_input
+                .update(cx, |s, cx| s.set_value(transition.cwd, window, cx));
+            self.bot_model_input
+                .update(cx, |s, cx| s.set_value(transition.model, window, cx));
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn select_bot_agent(
+        &mut self,
+        next: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let current_model = self.bot_model_input.read(cx).value().to_string();
+        let (changed, agent, model) =
+            apply_agent_change(&self.bot_agent_choice, &next, &current_model);
+        self.bot_agent_choice = agent;
+        if changed {
+            self.bot_model_input
+                .update(cx, |s, cx| s.set_value(model, window, cx));
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn select_proposal_target_node(
+        &mut self,
+        proposal_id: &str,
+        next: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(entry) = self.proposal_inputs.get(proposal_id) else {
+            return;
+        };
+        let prev_target = entry.last_target_node.clone();
+        let current_agent = entry.agent.clone();
+        let current_cwd = entry.cwd.read(cx).value().to_string();
+        let current_model = entry.model.read(cx).value().to_string();
+        let target_entity = entry.target_node.clone();
+        let cwd_entity = entry.cwd.clone();
+        let model_entity = entry.model.clone();
+        let transition = apply_node_change(
+            prev_target.as_deref(),
+            next.as_deref(),
+            &current_agent,
+            &current_cwd,
+            &current_model,
+            &self.state.nodes,
+        );
+        if let Some(entry) = self.proposal_inputs.get_mut(proposal_id) {
+            entry.last_target_node = next.as_deref().and_then(normalize_optional);
+            if transition.changed {
+                entry.agent = transition.agent;
+            }
+        }
+        target_entity.update(cx, |s, cx| {
+            s.set_value(transition.target_node.clone(), window, cx)
+        });
+        if transition.changed {
+            cwd_entity.update(cx, |s, cx| s.set_value(transition.cwd, window, cx));
+            model_entity.update(cx, |s, cx| s.set_value(transition.model, window, cx));
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn select_proposal_agent(
+        &mut self,
+        proposal_id: &str,
+        next: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(entry) = self.proposal_inputs.get(proposal_id) else {
+            return;
+        };
+        let current_agent = entry.agent.clone();
+        let current_model = entry.model.read(cx).value().to_string();
+        let model_entity = entry.model.clone();
+        let (changed, agent, model) = apply_agent_change(&current_agent, &next, &current_model);
+        if let Some(entry) = self.proposal_inputs.get_mut(proposal_id) {
+            entry.agent = agent;
+        }
+        if changed {
+            model_entity.update(cx, |s, cx| s.set_value(model, window, cx));
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn revert_proposal_edits(
+        &mut self,
+        proposal_id: &str,
+        draft: &TicketDraft,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let entities = self.proposal_inputs.get_mut(proposal_id).map(|entry| {
+            entry.agent = if draft.agent.trim().is_empty() {
+                DEFAULT_AGENT.to_owned()
+            } else {
+                draft.agent.clone()
+            };
+            entry.last_target_node = draft.target_node.as_deref().and_then(normalize_optional);
+            entry.depends_on = draft.depends_on.clone();
+            (
+                entry.title.clone(),
+                entry.model.clone(),
+                entry.target_node.clone(),
+                entry.cwd.clone(),
+                entry.prompt.clone(),
+            )
+        });
+        if let Some((title, model, target_node, cwd, prompt)) = entities {
+            title.update(cx, |s, cx| s.set_value(draft.title.clone(), window, cx));
+            model.update(cx, |s, cx| {
+                s.set_value(draft.model.clone().unwrap_or_default(), window, cx)
+            });
+            target_node.update(cx, |s, cx| {
+                s.set_value(draft.target_node.clone().unwrap_or_default(), window, cx)
+            });
+            cwd.update(cx, |s, cx| s.set_value(draft.cwd.clone(), window, cx));
+            prompt.update(cx, |s, cx| s.set_value(draft.prompt.clone(), window, cx));
+        }
+        self.proposal_errors.remove(proposal_id);
+        cx.notify();
+    }
+
+    pub(crate) fn select_ticket_target_node(
+        &mut self,
+        next: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let current_cwd = self.ticket_cwd_input.read(cx).value().to_string();
+        let current_model = self.ticket_model_input.read(cx).value().to_string();
+        let transition = apply_node_change(
+            self.ticket_last_target_node.as_deref(),
+            next.as_deref(),
+            &self.ticket_agent_choice,
+            &current_cwd,
+            &current_model,
+            &self.state.nodes,
+        );
+        self.ticket_last_target_node = next.as_deref().and_then(normalize_optional);
+        self.ticket_target_node_input.update(cx, |s, cx| {
+            s.set_value(transition.target_node.clone(), window, cx)
+        });
+        if transition.changed {
+            self.ticket_agent_choice = transition.agent;
+            self.ticket_cwd_input
+                .update(cx, |s, cx| s.set_value(transition.cwd, window, cx));
+            self.ticket_model_input
+                .update(cx, |s, cx| s.set_value(transition.model, window, cx));
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn select_ticket_agent(
+        &mut self,
+        next: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let current_model = self.ticket_model_input.read(cx).value().to_string();
+        let (changed, agent, model) =
+            apply_agent_change(&self.ticket_agent_choice, &next, &current_model);
+        self.ticket_agent_choice = agent;
+        if changed {
+            self.ticket_model_input
+                .update(cx, |s, cx| s.set_value(model, window, cx));
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn select_retry_target_node(
+        &mut self,
+        next: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let current_agent = self
+            .retry_confirmation
+            .as_ref()
+            .map(|c| c.agent.clone())
+            .unwrap_or_else(|| DEFAULT_AGENT.to_owned());
+        let current_cwd = self.retry_cwd_input.read(cx).value().to_string();
+        let current_model = self.retry_model_input.read(cx).value().to_string();
+        let transition = apply_node_change(
+            self.retry_last_target_node.as_deref(),
+            next.as_deref(),
+            &current_agent,
+            &current_cwd,
+            &current_model,
+            &self.state.nodes,
+        );
+        self.retry_last_target_node = next.as_deref().and_then(normalize_optional);
+        self.retry_target_node_input.update(cx, |s, cx| {
+            s.set_value(transition.target_node.clone(), window, cx)
+        });
+        if transition.changed {
+            if let Some(c) = self.retry_confirmation.as_mut() {
+                c.agent = transition.agent;
+            }
+            self.retry_cwd_input
+                .update(cx, |s, cx| s.set_value(transition.cwd, window, cx));
+            self.retry_model_input
+                .update(cx, |s, cx| s.set_value(transition.model, window, cx));
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn select_retry_agent(
+        &mut self,
+        next: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let current_agent = self
+            .retry_confirmation
+            .as_ref()
+            .map(|c| c.agent.clone())
+            .unwrap_or_else(|| DEFAULT_AGENT.to_owned());
+        let current_model = self.retry_model_input.read(cx).value().to_string();
+        let (changed, agent, model) = apply_agent_change(&current_agent, &next, &current_model);
+        if let Some(c) = self.retry_confirmation.as_mut() {
+            c.agent = agent;
+        }
+        if changed {
+            self.retry_model_input
+                .update(cx, |s, cx| s.set_value(model, window, cx));
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn bot_editor_has_unsubmitted_edits(
+        &self,
+        bot_id: &str,
+        cx: &Context<Self>,
+    ) -> bool {
+        let BotEditorMode::Edit {
+            bot_id: editing_id, ..
+        } = &self.bot_editor_mode
+        else {
+            return false;
+        };
+        if editing_id != bot_id {
+            return false;
+        }
+        let Some(latest) = latest_bot_profile(&self.state, bot_id) else {
+            return false;
+        };
+        let name = self.bot_name_input.read(cx).value().to_string();
+        let instructions = self.bot_instructions_input.read(cx).value().to_string();
+        let memory = self.bot_memory_input.read(cx).value().to_string();
+        let project = self.bot_project_input.read(cx).value().to_string();
+        let model = self.bot_model_input.read(cx).value().to_string();
+        let target_node = self.bot_target_node_input.read(cx).value().to_string();
+        let cwd = self.bot_cwd_input.read(cx).value().to_string();
+        bot_profile_has_unsubmitted_edits(
+            latest,
+            &name,
+            &instructions,
+            &memory,
+            &project,
+            &self.bot_agent_choice,
+            &model,
+            &target_node,
+            &cwd,
+        )
+    }
+
+    pub(crate) fn edited_pending_proposal_ids(
+        &self,
+        bot_id: &str,
+        cx: &Context<Self>,
+    ) -> HashSet<String> {
+        let mut edited = HashSet::new();
+        let Some(thread) = self.state.bot_threads.get(bot_id) else {
+            return edited;
+        };
+        for msg in &thread.messages {
+            for proposal in &msg.proposals {
+                if proposal.state != ProposalState::Pending {
+                    continue;
+                }
+                let Some(inputs) = self.proposal_inputs.get(&proposal.proposal_id) else {
+                    continue;
+                };
+                let title = inputs.title.read(cx).value().to_string();
+                let prompt = inputs.prompt.read(cx).value().to_string();
+                let cwd = inputs.cwd.read(cx).value().to_string();
+                let target_node = inputs.target_node.read(cx).value().to_string();
+                let model = inputs.model.read(cx).value().to_string();
+                if proposal_has_unsubmitted_edits(
+                    &proposal.draft,
+                    &title,
+                    &prompt,
+                    &cwd,
+                    &target_node,
+                    &inputs.agent,
+                    &model,
+                ) {
+                    edited.insert(proposal.proposal_id.clone());
+                }
+            }
+        }
+        edited
+    }
+
+    pub(crate) fn locked_proposal_ids(&self, bot_id: &str) -> HashSet<String> {
+        self.state
+            .writes
+            .iter()
+            .filter_map(|(key, status)| match key {
+                WriteKey::BotDecide {
+                    bot_id: owner,
+                    proposal_id,
+                } if owner == bot_id && status.is_locked() => Some(proposal_id.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    pub(crate) fn locked_cancel_ticket_ids(&self) -> HashSet<String> {
+        self.state
+            .writes
+            .iter()
+            .filter_map(|(key, status)| match key {
+                WriteKey::TicketCancel(ticket_id) if status.is_locked() => Some(ticket_id.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    pub(crate) fn prefill_revise_composer(
+        &mut self,
+        bot_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let current = self.composer.read(cx).value().to_string();
+        let trimmed = current.trim();
+        let next = if trimmed.starts_with("修改工单：")
+            || trimmed.starts_with("修改工单:")
+            || trimmed.starts_with("修改草稿：")
+            || trimmed.starts_with("修改草稿:")
+        {
+            current
+        } else if trimmed.is_empty() {
+            "修改工单：".to_owned()
+        } else {
+            format!("修改工单：{trimmed}")
+        };
+        let scope = self.state.network_scope_key();
+        let target = ChatTarget::Bot(bot_id.to_owned());
+        self.drafts.set_text(&scope, &target, next.clone());
+        self.composer
+            .update(cx, |s, cx| s.set_value(next, window, cx));
+        cx.notify();
+    }
+
+    pub(crate) fn submit_visible_chat_action(
+        &mut self,
+        bot_id: String,
+        content: &'static str,
+        expected_work: BotWork,
+        cx: &mut Context<Self>,
+    ) {
+        let direct_state = self.state.bot_direct.get(&bot_id);
+        let destination = self.state.direct_destination(&bot_id);
+        if destination.is_some() {
+            self.notice = Some("本机 HTTPS 直连仅支持聊天，无法执行工单操作。".into());
+            self.notice_is_error = true;
+            cx.notify();
+            return;
+        }
+        if direct_state.is_some_and(|d| d.unsaved)
+            || self.drafts.destination_changed(&self.state, &bot_id)
+        {
+            self.notice = Some("请先保存回复或确认新的发送目标。".into());
+            self.notice_is_error = true;
+            cx.notify();
+            return;
+        }
+        if !self.state.connected {
+            self.notice = Some("当前未连接到个人网络，无法执行工单操作。".into());
+            self.notice_is_error = true;
+            cx.notify();
+            return;
+        }
+        let key = WriteKey::BotSend(bot_id.clone());
+        if let Some(status) = self.state.writes.get(&key) {
+            if status.is_in_flight() {
+                return;
+            }
+            if status.is_uncertain() {
+                self.notice = Some("上一条发送结果尚未确认，请先刷新对账后再决定是否重试。".into());
+                self.notice_is_error = true;
+                cx.notify();
+                return;
+            }
+        }
+        let (Some(thread), Some(latest_profile)) = (
+            self.state.bot_threads.get(&bot_id),
+            latest_bot_profile(&self.state, &bot_id),
+        ) else {
+            return;
+        };
+        let edited = self.edited_pending_proposal_ids(&bot_id, cx);
+        let locked_props = self.locked_proposal_ids(&bot_id);
+        let locked_cancels = self.locked_cancel_ticket_ids();
+        let bot_dirty = self.bot_editor_has_unsubmitted_edits(&bot_id, cx);
+        match resolve_chat_work_action(
+            content,
+            thread,
+            latest_profile,
+            &edited,
+            &locked_props,
+            &locked_cancels,
+            bot_dirty,
+        ) {
+            ChatWorkResolution::Work(resolved_work) if resolved_work == expected_work => {
+                let req = BotSendRequest {
+                    bot_id,
+                    content: content.to_owned(),
+                    call_ref: uuid::Uuid::new_v4().to_string(),
+                    intent: BotIntent::Chat,
+                    work: Some(resolved_work),
+                };
+                if let Err(err) = req.validate() {
+                    self.notice = Some(err);
+                    self.notice_is_error = true;
+                    cx.notify();
+                    return;
+                }
+                self.queue_write(FrozenWritePayload::BotSend(req));
+            }
+            ChatWorkResolution::Blocked(reason) => {
+                self.notice = Some(reason);
+                self.notice_is_error = true;
+            }
+            _ => {
+                self.notice = Some("当前待处理状态已变化，请刷新后再试。".into());
+                self.notice_is_error = true;
+            }
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn toggle_automate_authorization(
+        &mut self,
+        bot_id: String,
+        revision: String,
+        cx: &mut Context<Self>,
+    ) {
+        let already = self
+            .automate_authorized
+            .as_ref()
+            .is_some_and(|(id, rev)| id == &bot_id && rev == &revision);
+        if already {
+            self.automate_authorized = None;
+        } else {
+            self.automate_authorized = Some((bot_id, revision));
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn submit_authorized_automate(&mut self, cx: &mut Context<Self>) {
+        let content = self.composer.read(cx).value().to_string();
+        if content.trim().is_empty() {
+            return;
+        }
+        let Some(ChatTarget::Bot(bot_id)) = self.effective_chat_target() else {
+            return;
+        };
+        let scope = self.state.network_scope_key();
+        let direct_state = self.state.bot_direct.get(&bot_id);
+        let destination = self.state.direct_destination(&bot_id);
+        if destination.is_some() {
+            self.automate_authorized = None;
+            self.notice = Some("本机 HTTPS 直连仅支持聊天，不能自动派发工单。".into());
+            self.notice_is_error = true;
+            cx.notify();
+            return;
+        }
+        if direct_state.is_some_and(|d| d.unsaved)
+            || self.drafts.destination_changed(&self.state, &bot_id)
+        {
+            self.notice = Some("请先保存回复或确认新的发送目标。".into());
+            self.notice_is_error = true;
+            cx.notify();
+            return;
+        }
+        if !self.state.connected {
+            self.notice = Some("当前未连接到个人网络，无法自动派发工单。".into());
+            self.notice_is_error = true;
+            cx.notify();
+            return;
+        }
+        let key = WriteKey::BotSend(bot_id.clone());
+        if let Some(status) = self.state.writes.get(&key) {
+            if status.is_in_flight() {
+                return;
+            }
+            if status.is_uncertain() {
+                self.notice = Some("上一条发送结果尚未确认，请先刷新对账后再决定是否重试。".into());
+                self.notice_is_error = true;
+                cx.notify();
+                return;
+            }
+        }
+        let Some(bot) = latest_bot_profile(&self.state, &bot_id).cloned() else {
+            self.automate_authorized = None;
+            cx.notify();
+            return;
+        };
+        let bot_dirty = self.bot_editor_has_unsubmitted_edits(&bot_id, cx);
+        let auth_pair = self
+            .automate_authorized
+            .as_ref()
+            .map(|(b, r)| (b.as_str(), r.as_str()));
+        let call_ref = self.drafts.begin_submit(
+            &scope,
+            &ChatTarget::Bot(bot_id.clone()),
+            content.clone(),
+            || uuid::Uuid::new_v4().to_string(),
+        );
+        match build_authorized_automate_send(
+            &bot,
+            &self.state.nodes,
+            bot_dirty,
+            auth_pair,
+            content,
+            call_ref,
+        ) {
+            Ok(req) => {
+                self.automate_authorized = None;
+                self.queue_write(FrozenWritePayload::BotSend(req));
+            }
+            Err(err) => {
+                self.drafts.mark_refused(&scope, &ChatTarget::Bot(bot_id));
+                self.automate_authorized = None;
+                self.notice = Some(err);
+                self.notice_is_error = true;
+            }
+        }
+        cx.notify();
+    }
+
     pub(crate) fn submit_composer(&mut self, intent: BotIntent, cx: &mut Context<Self>) {
         let content = self.composer.read(cx).value().to_string();
         if content.trim().is_empty() {
@@ -982,19 +1770,61 @@ impl Desktop {
                 return;
             }
         }
+        let work = if intent == BotIntent::Chat {
+            if let (Some(thread), Some(latest_profile)) = (
+                self.state.bot_threads.get(&bot_id),
+                latest_bot_profile(&self.state, &bot_id),
+            ) {
+                let edited = self.edited_pending_proposal_ids(&bot_id, cx);
+                let locked_props = self.locked_proposal_ids(&bot_id);
+                let locked_cancels = self.locked_cancel_ticket_ids();
+                let bot_dirty = self.bot_editor_has_unsubmitted_edits(&bot_id, cx);
+                match resolve_chat_work_action(
+                    &content,
+                    thread,
+                    latest_profile,
+                    &edited,
+                    &locked_props,
+                    &locked_cancels,
+                    bot_dirty,
+                ) {
+                    ChatWorkResolution::OrdinaryChat => None,
+                    ChatWorkResolution::Work(action) => Some(action),
+                    ChatWorkResolution::Blocked(reason) => {
+                        self.notice = Some(reason);
+                        self.notice_is_error = true;
+                        cx.notify();
+                        return;
+                    }
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         let call_ref = self.drafts.begin_submit(
             &scope,
             &ChatTarget::Bot(bot_id.clone()),
             content.clone(),
             || uuid::Uuid::new_v4().to_string(),
         );
-        self.queue_write(FrozenWritePayload::BotSend(BotSendRequest {
-            work: None,
+        let req = BotSendRequest {
+            work,
             bot_id,
             content,
             call_ref,
             intent,
-        }));
+        };
+        if let Err(err) = req.validate() {
+            self.drafts
+                .mark_refused(&scope, &ChatTarget::Bot(req.bot_id));
+            self.notice = Some(err);
+            self.notice_is_error = true;
+            cx.notify();
+            return;
+        }
+        self.queue_write(FrozenWritePayload::BotSend(req));
         cx.notify();
     }
 
@@ -1095,16 +1925,36 @@ impl Desktop {
                 let target_node = inputs.target_node.read(cx).value().to_string();
                 let agent = inputs.agent.clone();
                 let model = inputs.model.read(cx).value().to_string();
+                let depends_on = self
+                    .state
+                    .bot_threads
+                    .get(&bot_id)
+                    .and_then(|thread| {
+                        thread
+                            .messages
+                            .iter()
+                            .flat_map(|m| m.proposals.iter())
+                            .find(|p| p.proposal_id == proposal_id)
+                            .map(|p| p.draft.depends_on.clone())
+                    })
+                    .unwrap_or_else(|| inputs.depends_on.clone());
 
-                let draft =
-                    match build_ticket_draft(&title, &prompt, &cwd, &target_node, &agent, &model) {
-                        Ok(d) => d,
-                        Err(err) => {
-                            self.proposal_errors.insert(proposal_id, err);
-                            cx.notify();
-                            return;
-                        }
-                    };
+                let draft = match build_proposal_ticket_draft(
+                    &title,
+                    &prompt,
+                    &cwd,
+                    &target_node,
+                    &agent,
+                    &model,
+                    depends_on,
+                ) {
+                    Ok(d) => d,
+                    Err(err) => {
+                        self.proposal_errors.insert(proposal_id, err);
+                        cx.notify();
+                        return;
+                    }
+                };
                 let resolved = resolve_ticket_target(
                     draft.target_node.as_deref(),
                     &self.state.nodes,
@@ -1278,6 +2128,7 @@ impl Desktop {
             self.retry_model_input.update(cx, |s, cx| {
                 s.set_value(detail.model.clone().unwrap_or_default(), window, cx)
             });
+            self.retry_last_target_node = normalize_optional(&detail.target_node);
             self.retry_target_node_input.update(cx, |s, cx| {
                 s.set_value(detail.target_node.clone(), window, cx)
             });

@@ -8,8 +8,8 @@ use crate::{
     views::{
         backend::Command,
         bots_state::{
-            ALLOWED_AGENTS, can_retry_ticket, display_node_name, resolve_ticket_target, short_id,
-            ticket_badge_label,
+            ALLOWED_AGENTS, can_retry_ticket, display_node_name, execution_target_capabilities,
+            resolve_ticket_target, short_id, ticket_badge_label,
         },
     },
 };
@@ -20,6 +20,7 @@ use gpui_kit::{
         input::{Input, Textarea},
         scroll::ScrollableElement,
     },
+    prelude::FluentBuilder,
     *,
 };
 use vibeface_client::{TicketOutcome, TicketState};
@@ -556,11 +557,14 @@ impl Desktop {
         let is_uncertain = write_status.is_some_and(WriteStatus::is_uncertain);
 
         let target_val = self.ticket_target_node_input.read(cx).value().to_string();
+        let cwd_val = self.ticket_cwd_input.read(cx).value().to_string();
         let resolved = resolve_ticket_target(
             (!target_val.trim().is_empty()).then_some(target_val.as_str()),
             &self.state.nodes,
             self.state.connected_node_id.as_deref(),
         );
+        let projects =
+            execution_target_capabilities(&self.state.nodes, resolved.node_id()).projects;
 
         let mut agent_row = div().flex().flex_wrap().gap_1();
         for agent in ALLOWED_AGENTS {
@@ -572,9 +576,8 @@ impl Desktop {
                     .small()
                     .w_auto()
                     .selected(active)
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.ticket_agent_choice = choice.clone();
-                        cx.notify();
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.select_ticket_agent(choice.clone(), window, cx);
                     })),
             );
         }
@@ -596,12 +599,37 @@ impl Desktop {
                 .ghost()
                 .small()
                 .w_auto()
+                .selected(target_val.trim() == node.device_id.as_str())
                 .on_click(cx.listener(move |this, _, window, cx| {
-                    this.ticket_target_node_input
-                        .update(cx, |s, cx| s.set_value(nid.clone(), window, cx));
-                    cx.notify();
+                    this.select_ticket_target_node(Some(nid.clone()), window, cx);
                 })),
             );
+        }
+
+        let mut project_chips = div().flex().flex_wrap().gap_1().items_center();
+        if !projects.is_empty() {
+            project_chips = project_chips.child(
+                div()
+                    .text_xs()
+                    .text_color(palette.text_muted)
+                    .child("节点项目："),
+            );
+            for (idx, path) in projects.iter().enumerate() {
+                let picked = path.clone();
+                project_chips = project_chips.child(
+                    Button::new(SharedString::from(format!("direct-ticket-project-{idx}")))
+                        .label(path.clone())
+                        .ghost()
+                        .small()
+                        .w_auto()
+                        .selected(cwd_val.trim() == path.as_str())
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.ticket_cwd_input
+                                .update(cx, |s, cx| s.set_value(picked.clone(), window, cx));
+                            cx.notify();
+                        })),
+                );
+            }
         }
 
         let mut card = div()
@@ -707,8 +735,12 @@ impl Desktop {
             .child(
                 self.labeled_field(
                     "工作目录（绝对路径）",
-                    Input::new(&self.ticket_cwd_input)
-                        .aria_label("工作目录")
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .child(Input::new(&self.ticket_cwd_input).aria_label("工作目录"))
+                        .when(!projects.is_empty(), |col| col.child(project_chips))
                         .into_any_element(),
                     palette,
                 ),
@@ -779,11 +811,14 @@ impl Desktop {
         let is_uncertain = write_status.is_some_and(WriteStatus::is_uncertain);
 
         let target_val = self.retry_target_node_input.read(cx).value().to_string();
+        let cwd_val = self.retry_cwd_input.read(cx).value().to_string();
         let resolved = resolve_ticket_target(
             (!target_val.trim().is_empty()).then_some(target_val.as_str()),
             &self.state.nodes,
             self.state.connected_node_id.as_deref(),
         );
+        let projects =
+            execution_target_capabilities(&self.state.nodes, resolved.node_id()).projects;
 
         let mut agent_row = div().flex().flex_wrap().gap_1();
         for agent in ALLOWED_AGENTS {
@@ -795,11 +830,8 @@ impl Desktop {
                     .small()
                     .w_auto()
                     .selected(active)
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        if let Some(c) = this.retry_confirmation.as_mut() {
-                            c.agent = choice.clone();
-                            cx.notify();
-                        }
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.select_retry_agent(choice.clone(), window, cx);
                     })),
             );
         }
@@ -821,12 +853,37 @@ impl Desktop {
                 .ghost()
                 .small()
                 .w_auto()
+                .selected(target_val.trim() == node.device_id.as_str())
                 .on_click(cx.listener(move |this, _, window, cx| {
-                    this.retry_target_node_input
-                        .update(cx, |s, cx| s.set_value(nid.clone(), window, cx));
-                    cx.notify();
+                    this.select_retry_target_node(Some(nid.clone()), window, cx);
                 })),
             );
+        }
+
+        let mut project_chips = div().flex().flex_wrap().gap_1().items_center();
+        if !projects.is_empty() {
+            project_chips = project_chips.child(
+                div()
+                    .text_xs()
+                    .text_color(palette.text_muted)
+                    .child("节点项目："),
+            );
+            for (idx, path) in projects.iter().enumerate() {
+                let picked = path.clone();
+                project_chips = project_chips.child(
+                    Button::new(SharedString::from(format!("retry-ticket-project-{idx}")))
+                        .label(path.clone())
+                        .ghost()
+                        .small()
+                        .w_auto()
+                        .selected(cwd_val.trim() == path.as_str())
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.retry_cwd_input
+                                .update(cx, |s, cx| s.set_value(picked.clone(), window, cx));
+                            cx.notify();
+                        })),
+                );
+            }
         }
 
         let mut panel = div()
@@ -941,8 +998,12 @@ impl Desktop {
             .child(
                 self.labeled_field(
                     "工作目录",
-                    Input::new(&self.retry_cwd_input)
-                        .aria_label("重试工作目录")
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .child(Input::new(&self.retry_cwd_input).aria_label("重试工作目录"))
+                        .when(!projects.is_empty(), |col| col.child(project_chips))
                         .into_any_element(),
                     palette,
                 ),
