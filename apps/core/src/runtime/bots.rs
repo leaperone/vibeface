@@ -1,5 +1,6 @@
 //! A connection submits an intent. The Node finishes the accepted turn even if the caller leaves.
 mod prompt;
+mod work;
 
 use super::{Runtime, tickets::TicketCreateParams};
 use crate::model::{bots::*, *};
@@ -103,18 +104,7 @@ impl Runtime {
             "bot_decide" => {
                 let req: BotDecideRequest = serde_json::from_value(args)?;
                 req.validate().map_err(anyhow::Error::msg)?;
-                let issuer = self.proposal_issuer(network, &req).await?;
-                if issuer == self.identity.device_id()? {
-                    self.own_decision(network, req).await
-                } else {
-                    self.membership_state().await?.project()?.node(&issuer)?;
-                    let payload = json!({"type":"bot_decide","network_id":network,"request":req});
-                    let (value,_)=self.peer_transport_request(
-                        &issuer,crate::net::RPC,&payload,Duration::from_secs(60),
-                        |err| err.context(vibeface_protocol::OutcomeUnknown("decision outcome unknown; check the original proposal before retrying".into())),
-                    ).await?;
-                    Ok(value)
-                }
+                self.route_review(network, req, None).await
             }
             "bot_import_turn" => {
                 let req: BotImportTurnRequest = serde_json::from_value(args)?;
@@ -137,6 +127,37 @@ impl Runtime {
                 Ok(serde_json::to_value(status)?)
             }
             _ => bail!("unknown Bot method"),
+        }
+    }
+
+    async fn route_review(
+        self: &Arc<Self>,
+        network: &str,
+        req: BotDecideRequest,
+        review: Option<BotWork>,
+    ) -> Result<Value> {
+        let issuer = self.proposal_issuer(network, &req).await?;
+        if issuer == self.identity.device_id()? {
+            self.own_decision(network, req, review).await
+        } else {
+            self.membership_state().await?.project()?.node(&issuer)?;
+            let payload =
+                json!({"type":"bot_decide","network_id":network,"request":req,"review":review});
+            let (value, _) = self
+                .peer_transport_request(
+                    &issuer,
+                    crate::net::RPC,
+                    &payload,
+                    Duration::from_secs(60),
+                    |err| {
+                        err.context(vibeface_protocol::OutcomeUnknown(
+                            "decision outcome unknown; check the original proposal before retrying"
+                                .into(),
+                        ))
+                    },
+                )
+                .await?;
+            Ok(value)
         }
     }
 
@@ -239,7 +260,7 @@ impl Runtime {
         let turn_id = turn_id_for(&local, &req.bot_id, &req.call_ref);
         let id = req.bot_id.clone();
         let intent = req.intent;
-        let content = req.content.clone();
+        let work = req.work.clone();
         let (thread, entry) =
             self.store
                 .call("bot.accept", move |s| {
@@ -266,30 +287,14 @@ impl Runtime {
             let pending = turn_id.clone();
             if self
                 .spawn_background(async move {
-                    let result = match intent {
-                        BotIntent::Ticket => Ok((
-                            "已准备工单，请核对后派发。".to_owned(),
-                            vec![prompt::direct_draft(&thread.bot, &local, &content)],
-                        )),
-                        BotIntent::Chat => n.answer_bot(&net, &thread).await,
-                    };
-                    let (text, drafts, failed) = bot_reply_outcome(result);
-                    let record = BotRecord::Reply {
-                        bot_id: thread.bot.bot_id,
-                        turn_id: pending,
-                        text,
-                        failed,
-                        drafts,
-                    };
-                    if n.finish_bot_turn(&net, record).await.is_err() {
-                        tracing::warn!(event = "bot.reply_not_recorded");
-                    }
+                    n.process_turn(&net, thread, pending, intent, work).await;
                 })
                 .is_err()
             {
                 self.finish_bot_turn(
                     network,
                     BotRecord::Reply {
+                        replaces: None,
                         bot_id,
                         turn_id,
                         text: "节点繁忙，未能开始回复。请稍后重新发送。".into(),
@@ -309,12 +314,14 @@ impl Runtime {
     async fn finish_bot_turn(self: &Arc<Self>, network: &str, mut record: BotRecord) -> Result<()> {
         if record.validate(network).is_err()
             && let BotRecord::Reply {
+                replaces,
                 text,
                 drafts,
                 failed,
                 ..
             } = &mut record
         {
+            *replaces = None;
             *text = "回复格式或长度超出限制，请缩短请求后再试。".into();
             drafts.clear();
             *failed = true;
@@ -333,6 +340,8 @@ impl Runtime {
         &self,
         network: &str,
         thread: &BotThread,
+        planning: bool,
+        revise: Option<&TicketDraft>,
     ) -> Result<(String, Vec<TicketDraft>)> {
         let _slot = self.bot_slots.acquire().await?;
         let _work = self.maintenance.enter()?;
@@ -345,7 +354,11 @@ impl Runtime {
             .take(64)
             .map(|n| {
                 json!({"device_id":n["device_id"],"name":n["name"],"online":n["online"],
-                "agents":n["capabilities"]["execution"]})
+                "agents":n["capabilities"]["execution"],
+                    "projects":n["capabilities"]["projects"],
+                    "execution_models":n["capabilities"]["execution_models"],
+                    "available_models":n["capabilities"]["available_models"],
+                    "unavailable_agents":n["capabilities"]["unavailable_agents"]})
             })
             .collect();
         let net = network.to_owned();
@@ -357,7 +370,10 @@ impl Runtime {
             .into_iter()
             .map(|m| json!({"ticket":m.message_id,"result":m.content}))
             .collect();
-        let (system, messages) = prompt::context(thread, &nodes, &results);
+        let (mut system, messages) = prompt::context(thread, &nodes, &results);
+        if planning {
+            system.push_str(&prompt::planning_instruction(revise));
+        }
         let reply = self
             .answer_with_fallback(
                 network,
@@ -460,6 +476,7 @@ impl Runtime {
         self: &Arc<Self>,
         network: &str,
         mut args: Value,
+        review: Option<BotWork>,
     ) -> Result<Value> {
         crate::logging::blank_credentials_in(&mut args);
         let req: BotDecideRequest = serde_json::from_value(args)?;
@@ -468,20 +485,29 @@ impl Runtime {
             self.proposal_issuer(network, &req).await? == self.identity.device_id()?,
             "wrong Node for this proposal"
         );
-        self.own_decision(network, req).await
+        self.own_decision(network, req, review).await
     }
 
-    async fn own_decision(self: &Arc<Self>, network: &str, req: BotDecideRequest) -> Result<Value> {
+    async fn own_decision(
+        self: &Arc<Self>,
+        network: &str,
+        req: BotDecideRequest,
+        review: Option<BotWork>,
+    ) -> Result<Value> {
         let n = self.clone();
         let net = network.to_owned();
-        self.own_bot_write(async move { n.resolve_proposal(&net, req).await })
-            .await
+        self.own_bot_write(async move {
+            n.resolve_proposal(&net, req, review.map(work::Claim::Chat))
+                .await
+        })
+        .await
     }
 
     async fn resolve_proposal(
         self: &Arc<Self>,
         network: &str,
         req: BotDecideRequest,
+        guard: Option<work::Claim>,
     ) -> Result<Value> {
         let record = BotRecord::Decision {
             request: req.clone(),
@@ -502,6 +528,10 @@ impl Runtime {
                 .as_deref()
                 .context("select an execution node")?;
             self.membership_state().await?.project()?.node(target)?;
+            if guard.is_some() && seen {
+                bail!("already claimed");
+            }
+            let bound = guard.as_ref().and_then(work::Claim::bound_cwd);
             if seen {
                 // Only an explicit replay of the same confirmed request can complete an
                 // interrupted handoff. A lagging local projection is not proof of absence.
@@ -510,10 +540,10 @@ impl Runtime {
                     .await?
                     .is_none();
             } else if target == local {
-                self.check_draft_target(&draft.cwd, &draft.agent)?;
+                self.check_bot_target(&draft.cwd, &draft.agent, draft.model.as_deref(), bound)
+                    .await?;
             } else {
-                let mut payload =
-                    json!({"type":"check_draft_target","cwd":draft.cwd,"agent":draft.agent});
+                let mut payload = json!({"type":"check_draft_target","cwd":draft.cwd,"agent":draft.agent,"model":draft.model,"bound_cwd":bound});
                 let response = self
                     .peer_rpc_readonly(network, target, &mut payload)
                     .await?;
@@ -526,6 +556,9 @@ impl Runtime {
             let entry = self
                 .store
                 .call("bot.claim_proposal", move |s| {
+                    if let Some(guard) = guard {
+                        guard.check(s, &net, record.bot_id())?;
+                    }
                     s.append_bot(&id, &net, record)
                 })
                 .await?;

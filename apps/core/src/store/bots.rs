@@ -23,7 +23,16 @@ pub(super) fn authorize(
         ensure!(!exists, "duplicate Bot request");
     }
     match record {
-        BotRecord::Reply { turn_id, .. } => {
+        BotRecord::Reply {
+            turn_id, replaces, ..
+        } => {
+            if let Some(old) = replaces {
+                let (issuer, pending) = proposal_issuer(db, network, bot, old)?;
+                ensure!(
+                    pending && issuer == author,
+                    "only the issuer can replace a pending draft"
+                );
+            }
             let open: bool = db.query_row(
                 "SELECT EXISTS(SELECT 1 FROM bot_turns WHERE network_id=? AND bot_id=? AND turn_id=? AND author=? AND reply IS NULL)",
                 params![network, bot, turn_id, author], |r| r.get(0),
@@ -103,6 +112,7 @@ pub(super) fn project(db: &Connection, entry: &JournalEntry, record: &BotRecord)
             )?;
         }
         BotRecord::Reply {
+            replaces,
             turn_id,
             text,
             failed,
@@ -115,6 +125,12 @@ pub(super) fn project(db: &Connection, entry: &JournalEntry, record: &BotRecord)
                 params![text, failed, now, net, bot, turn_id, author],
             )?;
             ensure!(changed == 1, "missing Bot turn");
+            if let Some(old) = replaces {
+                let changed = db.execute(
+                    "UPDATE bot_proposals SET decision='dismiss', decision_ref=? WHERE network_id=? AND bot_id=? AND proposal_id=? AND decision IS NULL",
+                    params![turn_id,net,bot,old])?;
+                ensure!(changed == 1, "draft was already handled");
+            }
             for (ordinal, draft) in drafts.iter().enumerate() {
                 db.execute(
                     "INSERT INTO bot_proposals(network_id,bot_id,proposal_id,turn_id,ordinal,draft)
@@ -299,9 +315,28 @@ impl Store {
         }
         let cards = self.bot_cards(network, bot, turn)?.0;
         if matches!(work, BotWork::Revise { .. }) {
-            ensure!(cards.len() == 1, "cannot replace a step of a plan");
+            ensure!(
+                cards.iter().all(|p| p.draft.depends_on.is_empty()),
+                "cannot replace a step of a plan"
+            );
         }
         Ok(cards)
+    }
+
+    pub(crate) fn bot_plan_turn(
+        &self,
+        network: &str,
+        bot: &str,
+        id: &str,
+        issuer: &str,
+    ) -> Result<String> {
+        let (owner, pending) = proposal_issuer(&self.connection, network, bot, id)?;
+        ensure!(owner == issuer && pending, "continue on the proposing Node");
+        Ok(self.connection.query_row(
+            "SELECT turn_id FROM bot_proposals WHERE network_id=? AND bot_id=? AND proposal_id=?",
+            params![network, bot, id],
+            |row| row.get(0),
+        )?)
     }
 
     pub(crate) fn bot_plan(
@@ -313,8 +348,8 @@ impl Store {
         Ok(self.bot_cards(network, bot, turn)?.0)
     }
 
-    fn check_dependencies(&self, network: &str, request: &mut BotDecideRequest) -> Result<()> {
-        let Some(draft) = request.draft.as_mut() else {
+    fn check_dependencies(&self, network: &str, request: &BotDecideRequest) -> Result<()> {
+        let Some(draft) = request.draft.as_ref() else {
             return Ok(());
         };
         let (turn, saved): (String,String) = self.connection.query_row(
@@ -418,7 +453,11 @@ impl Store {
                 }
             }
             BotRecord::Question { position, request } => {
-                self.bot_profile(network, &request.bot_id)?;
+                if let Some(work) = &request.work {
+                    self.bot_action_target(network, &request.bot_id, work)?;
+                } else {
+                    self.bot_profile(network, &request.bot_id)?;
+                }
                 let author = identity.device_id()?;
                 let (last, busy): (i64, bool) = self.connection.query_row(
                     "SELECT COALESCE(MAX(position),0), EXISTS(SELECT 1 FROM bot_turns
@@ -470,6 +509,7 @@ impl Store {
                 identity,
                 network,
                 BotRecord::Reply {
+                    replaces: None,
                     bot_id,
                     turn_id,
                     text: "节点重启中断了这次回复。请重新发送消息。".into(),

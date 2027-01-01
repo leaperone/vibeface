@@ -717,11 +717,21 @@ impl Runtime {
                 crate::client::approve_join(self, admin, &input["params"]).await
             }
             "bot_decide" => {
-                self.forwarded_bot_decision(network, input["request"].clone())
-                    .await
+                self.forwarded_bot_decision(
+                    network,
+                    input["request"].clone(),
+                    serde_json::from_value(input["review"].clone())?,
+                )
+                .await
             }
             "check_draft_target" => {
-                self.check_draft_target(field(input, "cwd")?, field(input, "agent")?)?;
+                self.check_bot_target(
+                    field(input, "cwd")?,
+                    field(input, "agent")?,
+                    input["model"].as_str(),
+                    input["bound_cwd"].as_str(),
+                )
+                .await?;
                 Ok(json!({"ready":true}))
             }
             "ticket_received" => {

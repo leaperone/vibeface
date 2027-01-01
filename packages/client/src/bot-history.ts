@@ -5,6 +5,7 @@ import type { KeyValue } from './lib/platform.ts'
 import type { NodeInfo } from './nodes.ts'
 
 export type PhoneModel = { apiBaseUrl: string; apiModel: string }
+export type PhoneInfer = (model: PhoneModel, context: ChatMessage[], current: () => boolean) => Promise<string>
 export type ReplyMode = 'auto' | 'node' | 'phone'
 export type DraftTarget =
   | { kind: 'node' }
@@ -86,7 +87,14 @@ function withSavedTail(saved: BotMessage[], incoming: BotMessage[]) {
   return [...incoming, ...missing]
 }
 
-function phoneContext(bot: BotProfile, messages: BotMessage[], content: string): ChatMessage[] {
+const CHAT_INSTRUCTION = '你是用户的长期对话助手。用用户的语言回答。当前仅可聊天，不能执行工具、访问文件或派发工单。'
+const PLAN_INSTRUCTION = '你是用户的任务规划助手。用用户的语言输出一份简洁、自包含、便于人工编辑的纯文本工作简报，包含背景上下文、任务目标与验收标准。当前仅做离线规划，不能执行工具、访问文件、创建或派发工单，也不得声称已执行任何操作或检查。'
+
+function sameModel(a?: PhoneModel, b?: PhoneModel): boolean {
+  return Boolean(a && b && a.apiBaseUrl === b.apiBaseUrl && a.apiModel === b.apiModel)
+}
+
+function phoneContext(bot: BotProfile, messages: BotMessage[], content: string, instruction = CHAT_INSTRUCTION): ChatMessage[] {
   const history: ChatMessage[] = []
   let budget = 64000
   for (let index = messages.length - 1; index >= Math.max(0, messages.length - 24); index--) {
@@ -99,7 +107,7 @@ function phoneContext(bot: BotProfile, messages: BotMessage[], content: string):
   }
   const profile = { name: bot.name, instructions: bot.instructions, memory: bot.memory, project: bot.project }
   return [
-    { role: 'system', content: '你是用户的长期对话助手。用用户的语言回答。当前仅可聊天，不能执行工具、访问文件或派发工单。\n' + JSON.stringify(profile) },
+    { role: 'system', content: instruction + '\n' + JSON.stringify(profile) },
     ...history, { role: 'user', content },
   ]
 }
@@ -110,6 +118,7 @@ export class PhoneHistory {
   private recentLoaded = new Set<string>()
   private listeners = new Set<() => void>()
   private sending = new Set<string>()
+  private planning = new Set<string>()
   private syncing = new Set<string>()
   private unsaved = new Map<string, Pair>()
   private errors = new Map<string, string>()
@@ -268,6 +277,10 @@ export class PhoneHistory {
       data.queue.at(-1)?.at ?? 0, this.unsaved.get(id)?.at ?? 0)
   }
 
+  private isBusy(id: string) {
+    return this.sending.has(id) || this.planning.has(id)
+  }
+
   view(id: string, live?: BotThread | null) {
     const data = this.read(id)
     const saved = this.readRecent(id)
@@ -285,13 +298,13 @@ export class PhoneHistory {
     return {
       model: data.model, mode: data.mode, ticketDraft: data.ticketDraft ?? '', draft: unsaved ? '' : data.draft, draftTarget: unsaved ? undefined : data.draftTarget,
       unsaved: Boolean(unsaved), messages, bot: base?.bot, pending: data.queue.length,
-      busy: this.sending.has(id), syncing: this.syncing.has(id), syncError: this.syncErrors.get(id),
+      busy: this.isBusy(id), syncing: this.syncing.has(id), syncError: this.syncErrors.get(id),
       error: this.corrupt.has(id) ? '本机对话读取失败，已停止写入。' : this.errors.get(id),
     }
   }
 
   choose(id: string, model?: PhoneModel, mode: 'auto' | 'phone' = 'phone') {
-    if (this.sending.has(id) || this.unsaved.has(id)) return false
+    if (this.isBusy(id) || this.unsaved.has(id)) return false
     this.errors.delete(id)
     return this.change(id, {
       mode: model ? mode : undefined,
@@ -341,11 +354,11 @@ export class PhoneHistory {
     return this.change(id, { draft: '', draftTarget: undefined })
   }
 
-  async send(bot: BotProfile, live: BotThread | null, infer: (model: PhoneModel, context: ChatMessage[], current: () => boolean) => Promise<string>) {
+  async send(bot: BotProfile, live: BotThread | null, infer: PhoneInfer) {
     const id = bot.bot_id
     const { model, draft, draftTarget } = this.read(id)
     const content = draft.trim()
-    if (!model || this.unsaved.has(id) || this.sending.has(id) || !content || this.erased) return false
+    if (!model || this.unsaved.has(id) || this.isBusy(id) || !content || this.erased) return false
     const phoneTarget: DraftTarget = { kind: 'phone', apiBaseUrl: model.apiBaseUrl, apiModel: model.apiModel }
     if (draftTarget && !sameDraftTarget(draftTarget, phoneTarget)) return false
     if (!validText(content)) {
@@ -371,6 +384,62 @@ export class PhoneHistory {
       return false
     } finally {
       this.sending.delete(id)
+      this.notify()
+    }
+  }
+
+  async plan(bot: BotProfile, live: BotThread | null, infer: PhoneInfer): Promise<boolean> {
+    const id = bot.bot_id
+    if (!id || this.erased) return false
+    const record = this.read(id)
+    if (this.corrupt.has(id)) return false
+    const model = record.model
+    const originalDraft = record.ticketDraft ?? ''
+    const task = originalDraft.trim()
+    if (!model || this.unsaved.has(id) || this.isBusy(id) || !task) return false
+    if (!validText(task)) {
+      this.errors.set(id, '任务内容过长，请精简后再规划。')
+      this.notify()
+      return false
+    }
+    const plannedModel: PhoneModel = { apiBaseUrl: model.apiBaseUrl, apiModel: model.apiModel }
+    const matchingLive = live && live.bot.bot_id === id ? live : null
+    const cached = this.bots.find(item => item.bot_id === id)
+    let profileBot = cached ? fresherBot(cached, bot) : bot
+    if (matchingLive) profileBot = fresherBot(profileBot, matchingLive.bot)
+    const context = phoneContext(profileBot, this.view(id, matchingLive).messages, task, PLAN_INSTRUCTION)
+    const isCurrent = () => {
+      if (this.erased || this.corrupt.has(id)) return false
+      const latest = this.read(id)
+      return sameModel(latest.model, plannedModel) && (latest.ticketDraft ?? '') === originalDraft
+    }
+    this.planning.add(id)
+    this.errors.delete(id)
+    this.notify()
+    try {
+      const reply = await infer(plannedModel, context, isCurrent)
+      if (this.erased || this.corrupt.has(id)) return false
+      if (!isCurrent()) {
+        this.errors.set(id, '草稿或模型已变更，已保留当前草稿。')
+        return false
+      }
+      const brief = typeof reply === 'string' ? reply.trim() : ''
+      if (!brief) {
+        this.errors.set(id, '未收到可用规划，草稿已保留。请检查网络和 API 设置。')
+        return false
+      }
+      if (!validText(brief)) {
+        this.errors.set(id, '生成的规划过长，已保留原草稿。')
+        return false
+      }
+      return this.change(id, { ticketDraft: brief })
+    } catch {
+      if (!this.erased) {
+        this.errors.set(id, '未能生成规划，草稿已保留。请检查网络和 API 设置。')
+      }
+      return false
+    } finally {
+      this.planning.delete(id)
       this.notify()
     }
   }

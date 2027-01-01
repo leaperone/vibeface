@@ -152,9 +152,34 @@ fn ticket_write_reply(
 }
 
 impl Runtime {
-    pub(super) fn check_draft_target(&self, cwd: &str, agent: &str) -> Result<()> {
-        validate_root_cwd(self, cwd)?;
-        resolve_execution_provider(self, Some(agent))?;
+    pub(super) async fn check_bot_target(
+        &self,
+        cwd: &str,
+        agent: &str,
+        model: Option<&str>,
+        bound: Option<&str>,
+    ) -> Result<()> {
+        let canonical = validate_root_cwd(self, cwd)?;
+        if let Some(path) = bound {
+            ensure!(
+                canonical == std::path::Path::new(path),
+                "bound project directory changed"
+            );
+        }
+        let (provider, _, default, _) = resolve_execution_provider(self, Some(agent))?;
+        self.check_ticket_provider(provider, model.or(default.as_deref()))
+            .await
+    }
+
+    async fn check_ticket_provider(&self, provider: Provider, model: Option<&str>) -> Result<()> {
+        let name = model.unwrap_or_default();
+        if !name.is_empty() {
+            validate_model(name)?;
+        }
+        ensure!(
+            self.provider_readiness(provider, name).await.can_attempt(),
+            "execution provider or selected model unavailable"
+        );
         Ok(())
     }
 
@@ -277,9 +302,8 @@ impl Runtime {
             .filter(|m| !m.is_empty())
             .map(str::to_owned)
             .or(default_model);
-        if let Some(m) = &model {
-            validate_model(m)?;
-        }
+        self.check_ticket_provider(provider, model.as_deref())
+            .await?;
 
         let body = EntryBody::TicketCreated {
             ticket_id: ticket_id.clone(),
@@ -1002,6 +1026,9 @@ mod tests {
             &fake,
             r#"#!/bin/sh
 cat >/dev/null
+case "$*" in
+  *--ephemeral*) echo '{"type":"item.completed","item":{"type":"agent_message","text":"{\"reply\":\"Review\",\"tickets\":[{\"title\":\"Build\",\"prompt\":\"build\"}]}"}}'; exit 0 ;;
+esac
 echo started >> attempts
 echo '{"type":"item.completed","item":{"type":"agent_message","text":"compiled"}}'
 "#,

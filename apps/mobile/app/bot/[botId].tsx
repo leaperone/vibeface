@@ -34,7 +34,9 @@ import { storage } from '@/platform/storage'
 import type { Mood } from '@vibeface/client/avatar/face.ts'
 import { moodOf } from '@vibeface/client/avatar/mood.ts'
 import { activeDraftTarget, draftNeedsConfirmation, nodeCanReply, phoneReplies, sameDraftTarget, type DraftTarget } from '@vibeface/client/bot-history.ts'
-import { BOT_AGENT_LABELS, isBotAgent, type BotMessage, type TicketDraft } from '@vibeface/client/bots.ts'
+import { prerequisiteHint, resolveWork } from '@vibeface/client/bot-work.ts'
+import { executionTarget } from '@vibeface/client/execution-target.ts'
+import { BOT_AGENT_LABELS, isBotAgent, type BotMessage, type BotWork, type TicketDraft } from '@vibeface/client/bots.ts'
 import { useBots } from '@vibeface/client/bots-context.tsx'
 import {
   emptyComposerState,
@@ -104,6 +106,7 @@ function BotConversation({ botId, scopeKey, pinScope }: { botId: string; scopeKe
   const phone = usePhoneBots()
   const [editing, setEditing] = useState(false)
   const [plusOpen, setPlusOpen] = useState(false)
+  const [autoRevision, setAutoRevision] = useState<string | null>(null)
   const [formStatus, setFormStatus] = useState<MobileBotFormStatus>({
     dirty: false,
     busy: false,
@@ -194,6 +197,12 @@ function BotConversation({ botId, scopeKey, pinScope }: { botId: string; scopeKe
   const nodeDraft = state.composers[botId] ?? emptyComposerState()
   const nodeWriteLocked = Boolean(nodeDraft.uncertain || nodeDraft.sending || nodeDraft.reconciling)
   const ticketMode = nodeDraft.intent === 'ticket'
+  const bound = executionTarget(state.nodes, activeBot?.target_node)
+  const canAuthorize = Boolean(state.connected && activeBot?.cwd && bound.node?.online &&
+    bound.agents.includes(activeBot.agent) && bound.projects.includes(activeBot.cwd))
+  const autoDispatch = canAuthorize && autoRevision !== null && autoRevision === activeBot?.revision
+  useEffect(() => { if (!canAuthorize || activeBot?.revision !== autoRevision) setAutoRevision(null) },
+    [canAuthorize, activeBot?.revision, autoRevision])
   const nodeAvailable = nodeCanReply(state.connected, state.nodes, activeBot?.agent)
   const direct = Boolean(phoneReplies(local, nodeAvailable) && !ticketMode && !nodeWriteLocked)
   const useDurableChatDraft = Boolean(phone && local && !ticketMode && !nodeWriteLocked)
@@ -245,7 +254,7 @@ function BotConversation({ botId, scopeKey, pinScope }: { botId: string; scopeKe
     return `节点（${agent ?? '节点服务'}）`
   }
 
-  async function executeSend(confirmedTarget?: DraftTarget) {
+  async function executeSend(confirmedTarget?: DraftTarget, work?: BotWork) {
     if (local?.unsaved || !botId || sendInFlightRef.current || composer.sending || composer.reconciling) return
     if (composer.uncertain && !composer.reconciled) return
     if (!composer.uncertain && !composer.text.trim()) return
@@ -258,7 +267,7 @@ function BotConversation({ botId, scopeKey, pinScope }: { botId: string; scopeKe
     }
     sendInFlightRef.current = true
     try {
-      if (direct) {
+      if (direct && !work) {
         if (!activeBot) return
         timeline.send()
         await phone?.history.send(activeBot, thread, askPhone)
@@ -268,7 +277,7 @@ function BotConversation({ botId, scopeKey, pinScope }: { botId: string; scopeKe
       if (ticketMode) {
         if (!nodeDraft.uncertain && phone && !phone.history.saveTicketDraft(botId, '')) return
         timeline.send()
-        const sent = await store.sendMessage(botId)
+        const sent = await store.sendMessage(botId, work)
         if (sent) {
           store.setDraftIntent(botId, 'chat')
         } else if (store.getState().composers[botId]?.text === composer.text && !store.getState().composers[botId]?.uncertain) {
@@ -282,7 +291,7 @@ function BotConversation({ botId, scopeKey, pinScope }: { botId: string; scopeKe
         store.setDraftText(botId, composer.text)
       }
       timeline.send()
-      const sent = await store.sendMessage(botId)
+      const sent = await store.sendMessage(botId, work)
       const after = store.getState()
       const result = after.composers[botId]
       if (!sent && phone && after.networkId === state.networkId && !result?.uncertain && result?.text === composer.text) {
@@ -297,6 +306,34 @@ function BotConversation({ botId, scopeKey, pinScope }: { botId: string; scopeKe
     if (local?.unsaved || !botId || sendInFlightRef.current || composer.sending || composer.reconciling) return
     if (composer.uncertain && !composer.reconciled) return
     if (!composer.uncertain && !composer.text.trim()) return
+    if (!composer.uncertain && ticketMode && autoDispatch && activeBot) {
+      await executeSend(undefined, { kind: 'automate', revision: activeBot.revision })
+      return
+    }
+    if (!composer.uncertain && !ticketMode) {
+      const resolved = resolveWork(composer.text, state.connected ? thread : null, id => {
+        const key = botId + ':' + id
+        const decision = state.proposalDecisions[key]
+        return !!(phone?.proposals.has(key) || decision?.busy || decision?.uncertain || decision?.reconciling)
+      })
+      if (resolved) {
+        if ('problem' in resolved) return Alert.alert('工单操作', resolved.problem)
+        if (local?.pending) return Alert.alert('工单操作', '请先将手机对话同步到节点。')
+        if (direct || local?.draftTarget?.kind === 'phone') {
+          Alert.alert('交给节点处理工单？', '只将这条指令交给节点，不切换聊天服务。', [
+            { text: '取消', style: 'cancel' },
+            { text: '继续', onPress: () => {
+              if (phone?.history.view(botId).draft === composer.text && store.getState().connected) {
+                void executeSend(undefined, resolved.action)
+              }
+            } },
+          ])
+          return
+        }
+        await executeSend(undefined, resolved.action)
+        return
+      }
+    }
     if (useDurableChatDraft && draftNeedsConfirmation(local, nodeAvailable)) {
       const nextTarget = activeDraftTarget(local, nodeAvailable)
       Alert.alert(
@@ -327,8 +364,30 @@ function BotConversation({ botId, scopeKey, pinScope }: { botId: string; scopeKe
     })
   }
 
+  async function planOnPhone() {
+    if (!activeBot || !phone || !local?.model || composerLocked || !ticketMode) return
+    if (!phone.history.saveTicketDraft(botId, nodeDraft.text)) return
+    const planned = await phone.history.plan(activeBot, thread, askPhone)
+    const current = store.getState().composers[botId]
+    if (planned && current?.intent === 'ticket' && current.text === nodeDraft.text) {
+      store.setDraftText(botId, phone.history.view(botId).ticketDraft)
+    }
+  }
+
+  function toggleAutomation() {
+    if (autoDispatch) return setAutoRevision(null)
+    if (!activeBot || !canAuthorize) {
+      Alert.alert('请先绑定项目', '在 Bot 设置里选择在线节点、项目和可用代理，保存后再开启。')
+      return
+    }
+    Alert.alert('允许自动派发工单？',
+      [bound.node?.name, activeBot.cwd, activeBot.agent, activeBot.model || '节点默认模型',
+       '本次对话中，从工单模式发送的任务将直接运行，可能修改文件。普通聊天仍需确认。离开对话或断线后，新的任务需要重新授权。已提交的计划会继续。'].join('\n'),
+      [{ text: '取消', style: 'cancel' }, { text: '允许自动派发', onPress: () => setAutoRevision(activeBot.revision) }])
+  }
+
   function enterTicketMode() {
-    if (!botId || !ticketAction.available) return
+    if (!botId || !canPrepare) return
     setPlusOpen(false)
     store.setDraftIntent(botId, 'ticket')
     if (local) store.setDraftText(botId, local.ticketDraft)
@@ -367,7 +426,7 @@ function BotConversation({ botId, scopeKey, pinScope }: { botId: string; scopeKe
   }
 
   const now = Date.now()
-  const composerLocked = Boolean(local?.unsaved) || composer.sending || composer.uncertain || composer.reconciling
+  const composerLocked = Boolean(local?.unsaved || local?.busy) || composer.sending || composer.uncertain || composer.reconciling
   const canQuoteMessage = Boolean(botId) && !ticketMode && !composerLocked
   const quoteDisabledReason = ticketMode
     ? '工单草稿模式下不可引用'
@@ -488,8 +547,9 @@ function BotConversation({ botId, scopeKey, pinScope }: { botId: string; scopeKe
     uncertain: composer.uncertain,
     pendingPhoneSync: Boolean(local?.pending),
   })
+  const canPrepare = ticketAction.available || Boolean(local?.model && !composerLocked)
   const canSendNow =
-    !local?.unsaved &&
+    !local?.unsaved && !local?.busy &&
     (direct ? Boolean(activeBot) : state.connected && !local?.pending) &&
     !composer.sending &&
     !composer.reconciling &&
@@ -744,6 +804,13 @@ function BotConversation({ botId, scopeKey, pinScope }: { botId: string; scopeKe
                           avatar={<BotFace bot={{ bot_id: botId, avatar: null }} mood="idle" size={28} still />}
                         />
 
+                        {message.proposals.some(p => p.state === 'pending') ? (
+                          <Text className="text-xs text-secondary">
+                            {message.proposals.length > 1
+                              ? '按下方顺序编号。发送“确认执行计划”可按依赖派发同项目的全部步骤。'
+                              : '可回复“确认派发”“修改草稿…”或“取消草稿”。'}
+                          </Text>
+                        ) : null}
                         {message.proposals.map((proposal) => {
                           const key = `${botId}:${proposal.proposal_id}`
                           const decisionState =
@@ -752,6 +819,7 @@ function BotConversation({ botId, scopeKey, pinScope }: { botId: string; scopeKe
                             <MobileProposalCard
                               key={`${state.networkId ?? 'offline'}:${botId}:${proposal.proposal_id}`}
                               proposal={proposal}
+                              prerequisite={prerequisiteHint(proposal, message.proposals)}
                               edits={phone?.proposals}
                               editKey={key}
                               botDefaultNode={activeBot?.target_node}
@@ -925,6 +993,24 @@ function BotConversation({ botId, scopeKey, pinScope }: { botId: string; scopeKe
                     </AlertPanel>
                   ) : null}
 
+                  {ticketMode && !nodeWriteLocked ? (
+                    <View className="gap-1">
+                      <View className="flex-row flex-wrap gap-2">
+                        {local?.model ? (
+                          <Button size="sm" variant="secondary" disabled={composerLocked || !nodeDraft.text.trim()}
+                            onPress={() => void planOnPhone()}>
+                            <Text>{local.busy ? '正在整理…' : '用手机 API 整理'}</Text>
+                          </Button>
+                        ) : null}
+                        {state.connected ? (
+                          <Button size="sm" variant="secondary" disabled={composerLocked} onPress={toggleAutomation}>
+                            <Text>{autoDispatch ? '关闭自动派发' : '开启自动派发'}</Text>
+                          </Button>
+                        ) : null}
+                      </View>
+                      {local?.error ? <Text role="alert" className="text-xs text-danger">{local.error}</Text> : null}
+                    </View>
+                  ) : null}
                   <ChatComposer
                     inputRef={input}
                     value={composer.text}
@@ -933,13 +1019,13 @@ function BotConversation({ botId, scopeKey, pinScope }: { botId: string; scopeKe
                     sending={composer.sending}
                     canSend={canSendNow}
                     inputLabel={composer.intent === 'ticket' ? '工单草稿内容' : '消息内容'}
-                    placeholder={direct ? '发给 ' + activeBot?.name + '…' : !state.connected ? '点顶部名字选择手机 API…' : composer.intent === 'ticket' ? '描述任务…' : `发给 ${activeBot?.name ?? 'Bot'}…`}
-                    sendLabel={composer.uncertain ? '重试发送' : composer.intent === 'ticket' ? '生成工单草稿' : '发送'}
+                    placeholder={ticketMode ? '描述任务…' : direct ? '发给 ' + activeBot?.name + '…' : !state.connected ? '点顶部名字选择手机 API…' : `发给 ${activeBot?.name ?? 'Bot'}…`}
+                    sendLabel={composer.uncertain ? '重试发送' : ticketMode ? autoDispatch ? '生成并自动派发' : '生成工单草稿' : '发送'}
                     onSend={() => void handleSend()}
                     banner={composer.intent === 'ticket' ? (
                       <View className="flex-row items-center gap-2 ps-3">
                         <Icon as={ScrollText} className="size-4 text-secondary" />
-                        <Text className="flex-1 text-sm text-secondary">工单草稿 · 确认后才会派发</Text>
+                        <Text className="flex-1 text-sm text-secondary">{!state.connected ? '仅在手机上整理，连接节点后再提交' : autoDispatch ? '发送后自动执行 · ' + activeBot?.cwd : '结合对话起草 · 确认后才会派发'}</Text>
                         <Button variant="ghost" iconOnly accessibilityLabel="退出工单草稿模式" disabled={composerLocked}
                           onPress={exitTicketMode}><Icon as={X} /></Button>
                       </View>
@@ -961,18 +1047,18 @@ function BotConversation({ botId, scopeKey, pinScope }: { botId: string; scopeKe
                         </View>
                         <Pressable
                           accessibilityRole="button"
-                          accessibilityState={{ disabled: !ticketAction.available }}
-                          disabled={!ticketAction.available}
+                          accessibilityState={{ disabled: !canPrepare }}
+                          disabled={!canPrepare}
                           onPress={enterTicketMode}
                           className={cn(
                             'min-h-14 flex-row items-center gap-3 rounded-control px-3 py-2.5',
-                            ticketAction.available ? 'active:bg-surface-muted' : 'opacity-50',
+                            canPrepare ? 'active:bg-surface-muted' : 'opacity-50',
                           )}
                         >
                           <Icon as={ScrollText} className="size-5 text-foreground" />
                           <View className="min-w-0 flex-1 gap-0.5">
                             <Text className="text-base font-medium text-foreground">生成工单草稿</Text>
-                            <Text className="text-xs text-secondary">{ticketAction.reason}</Text>
+                            <Text className="text-xs text-secondary">{!ticketAction.available && canPrepare ? '仅整理任务内容，不派发' : ticketAction.reason}</Text>
                           </View>
                         </Pressable>
                         <Pressable

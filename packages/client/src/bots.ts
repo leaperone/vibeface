@@ -45,6 +45,7 @@ export interface BotProfile {
 }
 
 export interface TicketDraft {
+  depends_on?: number[]
   title: string
   prompt: string
   cwd: string
@@ -116,7 +117,13 @@ export interface BotGetOptions {
   limit?: number
 }
 
+export type BotWork =
+  | { kind: 'confirm' | 'dismiss' | 'revise' | 'run_plan'; proposal_id: string; revision: string }
+  | { kind: 'cancel'; ticket_id: string; revision: string }
+  | { kind: 'automate'; revision: string }
+
 export interface BotSendInput {
+  work?: BotWork
   bot_id: string
   content: string
   call_ref: string
@@ -288,6 +295,7 @@ export function parseBotProfile(value: unknown): BotProfile {
 function parseTicketDraft(value: unknown): TicketDraft {
   if (!isRecord(value)) throw new Error('Invalid ticket draft: expected object')
   return {
+    ...(Array.isArray(value.depends_on) && value.depends_on.length ? { depends_on: value.depends_on.map(i => requireNumber(i, 'step')) } : {}),
     title: requireString(value.title ?? '', 'draft.title'),
     prompt: requireString(value.prompt ?? '', 'draft.prompt'),
     cwd: requireString(value.cwd ?? '', 'draft.cwd'),
@@ -358,6 +366,7 @@ function serializeTicketDraft(draft: TicketDraft): Record<string, unknown> {
   const agentError = validateAgent(agent)
   if (agentError) throw new Error(agentError)
   const params: Record<string, unknown> = { title, prompt, cwd, agent }
+  if (draft.depends_on?.length) params.depends_on = draft.depends_on
   const targetNode = draft.target_node?.trim()
   if (!targetNode) throw new Error('请选择执行设备。')
   params.target_node = targetNode
@@ -479,6 +488,7 @@ export async function sendBotMessage(rpc: RpcCaller, input: BotSendInput): Promi
     call_ref: callRef,
   }
   if (input.intent) params.intent = input.intent
+  if (input.work) params.work = input.work
   return parseWriteReceipt(await rpc('bot_send', params), parseBotThread)
 }
 

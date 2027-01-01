@@ -579,6 +579,8 @@ def run_mode(options, mode_name: str, dir_prefix: str):
 
             node = LinearNode(run_dir, "BOT", binary, core_binary, workspace, extra_init_args=["--root", str(workspace)])
             node.init()
+            node.cli("config", "--json", "--data-dir", str(node.data_dir),
+                     "set", "network.bind", f"127.0.0.1:{node.port}", input_text="")
             node.start()
             node.create_network(run_dir)
             run_bot_checks(node, run_dir, record_check)

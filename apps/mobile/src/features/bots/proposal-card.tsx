@@ -48,6 +48,7 @@ import { NodePicker } from './node-picker'
 
 interface MobileProposalCardProps {
   proposal: BotProposal
+  prerequisite?: string | null
   edits?: Map<string, TicketDraft>
   editKey: string
   botDefaultNode?: string | null
@@ -73,6 +74,7 @@ const toneClass: Record<ReturnType<typeof ticketStatusBadge>['tone'], string> = 
 
 export function MobileProposalCard({
   proposal,
+  prerequisite,
   edits,
   editKey,
   botDefaultNode,
@@ -95,6 +97,7 @@ export function MobileProposalCard({
   // Local edits live per proposal_id so background refreshes never overwrite edits.
   // Do not silently fall back an empty/unauthorized agent to codex.
   const initialDraft = useRef<TicketDraft>({
+    ...proposal.draft,
     title: proposal.draft.title,
     prompt: proposal.draft.prompt,
     cwd: proposal.draft.cwd,
@@ -491,7 +494,7 @@ export function MobileProposalCard({
   }
 
   // Pending proposal: editable fields + resolved target summary + explicit confirm/dismiss.
-  const blocker = validateDispatchDraft(draft, nodes)
+  const blocker = prerequisite ?? validateDispatchDraft(draft, nodes)
   const fieldsLocked = decisionState.busy || decisionState.uncertain || decisionState.reconciling
   const uncertainDecision = decisionState.uncertain ? decisionState.decision : null
   const canSubmitDispatch =

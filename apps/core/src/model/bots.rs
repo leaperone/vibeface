@@ -50,6 +50,8 @@ pub enum BotRecord {
         request: BotSendRequest,
     },
     Reply {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        replaces: Option<String>,
         bot_id: String,
         turn_id: String,
         text: String,
@@ -165,6 +167,7 @@ impl BotRecord {
                 );
             }
             Self::Reply {
+                replaces,
                 turn_id,
                 text,
                 failed,
@@ -183,6 +186,12 @@ impl BotRecord {
                     drafts.len() <= MAX_PROPOSALS && (!failed || drafts.is_empty()),
                     "invalid Bot proposals"
                 );
+                if let Some(id) = replaces {
+                    ensure!(
+                        id.strip_prefix("proposal-").is_some_and(is_hex64) && drafts.len() == 1,
+                        "invalid draft replacement"
+                    );
+                }
                 for (index, draft) in drafts.iter().enumerate() {
                     validate_draft(draft)?;
                     ensure!(
