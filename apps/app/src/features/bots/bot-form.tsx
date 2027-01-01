@@ -1,3 +1,4 @@
+import { changeAgent, changeTarget } from '@vibeface/client/execution-target.ts'
 import {
   BOT_AGENTS,
   BOT_AGENT_LABELS,
@@ -170,7 +171,21 @@ export function BotForm({
     if (fieldsLocked) return
     setDirty(true)
     setValidationError(null)
-    setValues((prev) => ({ ...prev, [key]: value }))
+    setValues((prev) => {
+      if (key === 'target_node') {
+        const updated = changeTarget(
+          { target_node: prev.target_node || null, cwd: prev.cwd, agent: prev.agent, model: prev.model || null },
+          (value as string) || null,
+          nodes,
+        )
+        return { ...prev, target_node: updated.target_node ?? '', cwd: updated.cwd, agent: updated.agent, model: updated.model ?? '' }
+      }
+      if (key === 'agent') {
+        const updated = changeAgent({ agent: prev.agent, cwd: prev.cwd, model: prev.model || null }, value as string)
+        return { ...prev, agent: updated.agent, model: updated.model ?? '' }
+      }
+      return { ...prev, [key]: value }
+    })
   }
 
   function handleLoadLatestWithCapture() {

@@ -1,4 +1,5 @@
 import { Link, createFileRoute } from '@tanstack/react-router'
+import { changeAgent, changeTarget } from '@vibeface/client/execution-target.ts'
 import {
   botErrorMessage,
   buildRetryTicketInput,
@@ -484,7 +485,15 @@ function TicketDetailPage() {
                       onValueChange={(next) => {
                         if (retryFormLocked) return
                         setRetryError(null)
-                        setRetryTargetNode(next === UNSET_TICKET_NODE ? '' : next)
+                        const updated = changeTarget(
+                          { target_node: retryTargetNode || null, cwd: retryCwd, agent: retryAgent, model: retryModel },
+                          next === UNSET_TICKET_NODE ? null : next,
+                          nodes,
+                        )
+                        setRetryTargetNode(updated.target_node ?? '')
+                        setRetryCwd(updated.cwd)
+                        setRetryAgent(updated.agent)
+                        setRetryModel(updated.model ?? '')
                       }}
                       disabled={retryFormLocked}
                     />
@@ -511,7 +520,9 @@ function TicketDetailPage() {
                     onValueChange={(next) => {
                       if (retryFormLocked || next === UNSET_TICKET_AGENT) return
                       setRetryError(null)
-                      setRetryAgent(next)
+                      const updated = changeAgent({ agent: retryAgent, cwd: retryCwd, model: retryModel }, next)
+                      setRetryAgent(updated.agent)
+                      setRetryModel(updated.model ?? '')
                     }}
                     disabled={retryFormLocked}
                   />

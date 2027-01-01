@@ -1,4 +1,5 @@
 import { Link } from '@tanstack/react-router'
+import { changeAgent, changeTarget } from '@vibeface/client/execution-target.ts'
 import {
   botErrorMessage,
   isBotAgent,
@@ -46,6 +47,7 @@ import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'reac
 
 interface ProposalCardProps {
   proposal: BotProposal
+  prerequisite?: string | null
   botDefaultNode?: string | null
   nodes: readonly NodeInfo[]
   nodesLoading?: boolean
@@ -62,6 +64,7 @@ interface ProposalCardProps {
 
 export function ProposalCard({
   proposal,
+  prerequisite,
   botDefaultNode,
   nodes,
   nodesLoading = false,
@@ -507,7 +510,7 @@ export function ProposalCard({
   }
 
   // Pending proposal: editable draft + resolved target summary + explicit confirm/dismiss.
-  const dispatchBlocker = validateDispatchDraft(draft, nodes)
+  const dispatchBlocker = prerequisite ?? validateDispatchDraft(draft, nodes)
   const fieldsLocked = decisionState.busy || decisionState.uncertain || decisionState.reconciling
   const uncertainDecision = decisionState.uncertain ? decisionState.decision : null
   const canSubmitDispatch =
@@ -526,9 +529,8 @@ export function ProposalCard({
   async function handleDispatch() {
     if (decisionInFlightRef.current || !canSubmitDispatch) return
     if (!decisionState.uncertain) {
-      const err = validateDispatchDraft(draft, nodes)
-      if (err) {
-        setValidationError(err)
+      if (dispatchBlocker) {
+        setValidationError(dispatchBlocker)
         return
       }
     }
@@ -602,7 +604,7 @@ export function ProposalCard({
               onValueChange={(next) => {
                 if (fieldsLocked) return
                 setValidationError(null)
-                setDraft((prev) => ({ ...prev, target_node: next === UNSET_TICKET_NODE ? null : next }))
+                setDraft((prev) => changeTarget(prev, next === UNSET_TICKET_NODE ? null : next, nodes))
               }}
               disabled={fieldsLocked}
             />
@@ -629,7 +631,7 @@ export function ProposalCard({
             onValueChange={(next) => {
               if (fieldsLocked || next === UNSET_TICKET_AGENT) return
               setValidationError(null)
-              setDraft((prev) => ({ ...prev, agent: next }))
+              setDraft((prev) => changeAgent(prev, next))
             }}
             disabled={fieldsLocked}
           />

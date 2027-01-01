@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { resolveWork, prerequisiteHint } from '@vibeface/client/bot-work.ts'
+import { resolveWork, prerequisiteHint, workCopy } from '@vibeface/client/bot-work.ts'
 import type { BotProfile, BotProposal, BotThread } from '@vibeface/client/bots.ts'
 const bot: BotProfile = { bot_id: 'bot', name: 'A', call_ref: 'create', revision: 'v1', revision_order: '1', updated_at_ms: 1,
   project: '', instructions: '', memory: '', agent: 'codex', cwd: '/test' }
@@ -30,4 +30,10 @@ test('an explicit plan command targets one group and pending dependencies disabl
   assert.match(prerequisiteHint(second,[first,second])!, /等待/)
   assert.match(prerequisiteHint(second,[{...first,state:'dismissed'},second])!, /停止/)
   assert.equal(prerequisiteHint(first,[first,second]), null)
+})
+
+test('work leftover copy stays on workCopy', () => {
+  assert.equal(workCopy.planHint, '按下方顺序编号。发送“确认执行计划”可按依赖派发同项目的全部步骤。')
+  assert.equal(workCopy.draftHint, '可回复“确认派发”“修改草稿…”或“取消草稿”。')
+  assert.notEqual(workCopy.handoffTitle, workCopy.handoffBody)
 })

@@ -1,5 +1,13 @@
 import type { BotProposal, BotThread, BotWork } from './bots.ts'
 
+export const workCopy = {
+  planHint: '按下方顺序编号。发送“确认执行计划”可按依赖派发同项目的全部步骤。',
+  draftHint: '可回复“确认派发”“修改草稿…”或“取消草稿”。',
+  syncFirst: '请先将手机对话同步到节点。',
+  handoffTitle: '交给节点处理工单？',
+  handoffBody: '只将这条指令交给节点，不切换聊天服务。',
+}
+
 type Resolution = { action: BotWork } | { problem: string } | null
 
 // Only an entire user command counts. Never search quoted messages, reports or provider text.
