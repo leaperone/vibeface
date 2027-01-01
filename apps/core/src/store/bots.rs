@@ -23,7 +23,22 @@ pub(super) fn authorize(
         ensure!(!exists, "duplicate Bot request");
     }
     match record {
-        BotRecord::Reply { turn_id, .. } => {
+        BotRecord::PlanPaused { turn_id, .. } => {
+            let answered:bool=db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM bot_turns WHERE network_id=? AND bot_id=? AND turn_id=? AND author=? AND reply IS NOT NULL)",
+                params![network,bot,turn_id,author],|r|r.get(0))?;
+            ensure!(answered, "only the accepting Node can report a paused plan");
+        }
+        BotRecord::Reply {
+            turn_id, replaces, ..
+        } => {
+            if let Some(old) = replaces {
+                let (issuer, pending) = proposal_issuer(db, network, bot, old)?;
+                ensure!(
+                    pending && issuer == author,
+                    "only the issuer can replace a pending draft"
+                );
+            }
             let open: bool = db.query_row(
                 "SELECT EXISTS(SELECT 1 FROM bot_turns WHERE network_id=? AND bot_id=? AND turn_id=? AND author=? AND reply IS NULL)",
                 params![network, bot, turn_id, author], |r| r.get(0),
@@ -69,6 +84,13 @@ pub(super) fn project(db: &Connection, entry: &JournalEntry, record: &BotRecord)
         )?;
     }
     match record {
+        BotRecord::PlanPaused {
+            turn_id, reason, ..
+        } => {
+            db.execute(
+                "UPDATE bot_turns SET reply=?,replied_at_ms=? WHERE network_id=? AND bot_id=? AND turn_id=? AND author=?",
+                params![reason.message(),now,net,bot,turn_id,author])?;
+        }
         BotRecord::Profile {
             version, config, ..
         } => {
@@ -103,6 +125,7 @@ pub(super) fn project(db: &Connection, entry: &JournalEntry, record: &BotRecord)
             )?;
         }
         BotRecord::Reply {
+            replaces,
             turn_id,
             text,
             failed,
@@ -115,6 +138,12 @@ pub(super) fn project(db: &Connection, entry: &JournalEntry, record: &BotRecord)
                 params![text, failed, now, net, bot, turn_id, author],
             )?;
             ensure!(changed == 1, "missing Bot turn");
+            if let Some(old) = replaces {
+                let changed = db.execute(
+                    "UPDATE bot_proposals SET decision='dismiss', decision_ref=? WHERE network_id=? AND bot_id=? AND proposal_id=? AND decision IS NULL",
+                    params![turn_id,net,bot,old])?;
+                ensure!(changed == 1, "draft was already handled");
+            }
             for (ordinal, draft) in drafts.iter().enumerate() {
                 db.execute(
                     "INSERT INTO bot_proposals(network_id,bot_id,proposal_id,turn_id,ordinal,draft)
@@ -237,6 +266,148 @@ impl Store {
         )
     }
 
+    // Check the full projection, not the current page. A chat action can only
+    // target the same immutable proposal the user saw on their device.
+    pub(crate) fn bot_action_target(
+        &self,
+        network: &str,
+        bot: &str,
+        work: &BotWork,
+    ) -> Result<Vec<BotProposal>> {
+        let (profile, _) = self.bot_profile(network, bot)?;
+        ensure!(profile.revision == work.revision(), "Bot settings changed");
+        if matches!(work, BotWork::Automate { .. }) {
+            ensure!(
+                profile.target_node.is_some() && !profile.cwd.trim().is_empty(),
+                "bind a project first"
+            );
+            return Ok(vec![]);
+        }
+        let (key, open) = match work {
+            BotWork::Cancel { ticket_id, .. } => (ticket_id, true),
+            BotWork::Confirm { proposal_id, .. }
+            | BotWork::Dismiss { proposal_id, .. }
+            | BotWork::Revise { proposal_id, .. }
+            | BotWork::RunPlan { proposal_id, .. } => (proposal_id, false),
+            BotWork::Automate { .. } => unreachable!(),
+        };
+        let mut stmt = self.connection.prepare(
+            "SELECT p.turn_id,p.proposal_id,p.ticket_id FROM bot_proposals p
+             LEFT JOIN tickets t USING (network_id,ticket_id)
+             WHERE p.network_id=? AND p.bot_id=? AND
+             (CASE WHEN ? THEN p.decision='dispatch' AND t.state='open' ELSE p.decision IS NULL END)
+             LIMIT 5",
+        )?;
+        let rows = stmt
+            .query_map(params![network, bot, open], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, Option<String>>(2)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let turn = &rows
+            .iter()
+            .find(|(_, id, ticket)| {
+                if open {
+                    ticket.as_ref() == Some(key)
+                } else {
+                    id == key
+                }
+            })
+            .context("the selected work is no longer pending")?
+            .0;
+        if matches!(work, BotWork::RunPlan { .. }) {
+            ensure!(
+                rows.iter().all(|r| &r.0 == turn),
+                "more than one pending plan"
+            );
+        } else {
+            ensure!(rows.len() == 1, "ambiguous work");
+        }
+        let cards = self.bot_cards(network, bot, turn)?.0;
+        if matches!(work, BotWork::Revise { .. }) {
+            ensure!(
+                cards.iter().all(|p| p.draft.depends_on.is_empty()),
+                "cannot replace a step of a plan"
+            );
+        }
+        Ok(cards)
+    }
+
+    pub(crate) fn bot_plan_turn(
+        &self,
+        network: &str,
+        bot: &str,
+        id: &str,
+        issuer: &str,
+    ) -> Result<String> {
+        let (owner, pending) = proposal_issuer(&self.connection, network, bot, id)?;
+        ensure!(owner == issuer && pending, "continue on the proposing Node");
+        Ok(self.connection.query_row(
+            "SELECT turn_id FROM bot_proposals WHERE network_id=? AND bot_id=? AND proposal_id=?",
+            params![network, bot, id],
+            |row| row.get(0),
+        )?)
+    }
+
+    pub(crate) fn bot_plan(
+        &self,
+        network: &str,
+        bot: &str,
+        turn: &str,
+    ) -> Result<Vec<BotProposal>> {
+        Ok(self.bot_cards(network, bot, turn)?.0)
+    }
+
+    // Decisions from all clients use the original plan, including on receipt lookup.
+    pub(crate) fn complete_bot_decision(
+        &self,
+        network: &str,
+        mut request: BotDecideRequest,
+    ) -> Result<BotDecideRequest> {
+        if let Some(draft) = &mut request.draft {
+            let saved: String = self.connection.query_row(
+                "SELECT draft FROM bot_proposals WHERE network_id=? AND bot_id=? AND proposal_id=?",
+                params![network, request.bot_id, request.proposal_id],
+                |r| r.get(0),
+            )?;
+            draft.depends_on = serde_json::from_str::<TicketDraft>(&saved)?.depends_on;
+        }
+        Ok(request)
+    }
+
+    fn check_dependencies(&self, network: &str, request: &BotDecideRequest) -> Result<()> {
+        let Some(draft) = request.draft.as_ref() else {
+            return Ok(());
+        };
+        let (turn, saved): (String,String) = self.connection.query_row(
+            "SELECT turn_id,draft FROM bot_proposals WHERE network_id=? AND bot_id=? AND proposal_id=?",
+            params![network,request.bot_id,request.proposal_id],|r| Ok((r.get(0)?,r.get(1)?))
+        )?;
+        let original: TicketDraft = serde_json::from_str(&saved)?;
+        ensure!(
+            draft.depends_on == original.depends_on,
+            "ticket dependencies changed"
+        );
+        if !original.depends_on.is_empty() {
+            let cards = self.bot_plan(network, &request.bot_id, &turn)?;
+            for step in original.depends_on {
+                let ticket = step
+                    .checked_sub(1)
+                    .and_then(|i| cards.get(i))
+                    .and_then(|card| card.ticket.as_ref());
+                ensure!(
+                    ticket.is_some_and(|t| t.state == TicketState::Finished
+                        && t.outcome == Some(TicketOutcome::Completed)),
+                    "wait for prior tickets to complete successfully"
+                );
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) fn bot_seen(&self, network: &str, record: &BotRecord) -> Result<bool> {
         let Some((reference, fingerprint)) = record.receipt()? else {
             return Ok(false);
@@ -312,7 +483,11 @@ impl Store {
                 }
             }
             BotRecord::Question { position, request } => {
-                self.bot_profile(network, &request.bot_id)?;
+                if let Some(work) = &request.work {
+                    self.bot_action_target(network, &request.bot_id, work)?;
+                } else {
+                    self.bot_profile(network, &request.bot_id)?;
+                }
                 let author = identity.device_id()?;
                 let (last, busy): (i64, bool) = self.connection.query_row(
                     "SELECT COALESCE(MAX(position),0), EXISTS(SELECT 1 FROM bot_turns
@@ -334,7 +509,8 @@ impl Store {
                 )?;
                 *position = last.checked_add(1).context("Bot turn limit reached")?;
             }
-            BotRecord::Decision { .. } | BotRecord::Reply { .. } => {}
+            BotRecord::Decision { request } => self.check_dependencies(network, request)?,
+            BotRecord::Reply { .. } | BotRecord::PlanPaused { .. } => {}
         }
         Ok(Some(self.append_entry(
             identity,
@@ -363,9 +539,10 @@ impl Store {
                 identity,
                 network,
                 BotRecord::Reply {
+                    replaces: None,
                     bot_id,
                     turn_id,
-                    text: "节点重启中断了这次回复。请重新发送消息。".into(),
+                    text: "节点重启中断了回复。请先核对原工单和草稿状态，不要重复派发。".into(),
                     failed: true,
                     drafts: Vec::new(),
                 },

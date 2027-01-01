@@ -31,6 +31,7 @@ pub(crate) mod health;
 pub(crate) mod mcp_auth;
 #[allow(dead_code)]
 mod peers;
+mod projects;
 #[allow(dead_code)]
 mod provider_adapter;
 #[allow(dead_code)]
@@ -318,6 +319,7 @@ pub struct Runtime {
     boot: String,
     sync_wakeup: tokio::sync::Notify,
     pub events: broadcast::Sender<Update>,
+    project_cache: Mutex<projects::ProjectCache>,
     bot_slots: Arc<tokio::sync::Semaphore>,
     pub(crate) active_tickets: std::sync::Mutex<HashMap<String, watch::Sender<bool>>>,
     pub maintenance: Arc<Gate>,
@@ -445,6 +447,7 @@ impl Runtime {
             boot: uuid::Uuid::new_v4().simple().to_string(),
             sync_wakeup: tokio::sync::Notify::new(),
             events,
+            project_cache: Mutex::default(),
             bot_slots: Arc::new(tokio::sync::Semaphore::new(4)),
             active_tickets: std::sync::Mutex::new(HashMap::new()),
             maintenance: Arc::new(Gate::new(dir.join("update-pending.json").try_exists()?)),
@@ -692,11 +695,14 @@ impl Runtime {
     pub(crate) async fn capabilities(&self) -> Value {
         let local = self.providers();
         let execution: Vec<&str> = local.switches.execution.iter().map(|p| p.name()).collect();
+        let roots = self.settings_snapshot().roots;
+        let projects = self.project_paths(&roots).await;
+        let (unavailable, models) = self.agent_catalog(&execution).await;
         json!({
             "version": env!("CARGO_PKG_VERSION"),
             "os": std::env::consts::OS,
             "arch": std::env::consts::ARCH,
-            "roots": self.settings_snapshot().roots,
+            "roots": roots, "projects": projects, "unavailable_agents":unavailable, "available_models":models,
             "relay": self.relay.lock().await.is_some(),
             "execution": execution,
             "execution_models": local.switches.execution_models.iter().map(|(k,v)| (k.name(), v)).collect::<BTreeMap<_,_>>(),

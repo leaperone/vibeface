@@ -6,9 +6,10 @@ use crate::ui::{
 };
 use std::collections::{BTreeMap, HashSet};
 use vibeface_client::{
-    BotCreateRequest, BotDecideRequest, BotDecision, BotImportTurnRequest, BotMessage, BotProfile,
-    BotProposal, BotRole, BotSendRequest, BotThread, BotUpdateRequest, ChatMessage, NodeInfo,
-    ProposalState, TicketCreateRequest, TicketDraft, TicketOutcome, TicketState, TicketSummary,
+    BotCreateRequest, BotDecideRequest, BotDecision, BotImportTurnRequest, BotIntent, BotMessage,
+    BotProfile, BotProposal, BotRole, BotSendRequest, BotThread, BotUpdateRequest, BotWork,
+    ChatMessage, NodeInfo, ProposalState, TicketCreateRequest, TicketDraft, TicketOutcome,
+    TicketState, TicketSummary,
 };
 use vibeface_protocol::bots::MAX_BOT_MESSAGE_BYTES;
 
@@ -129,6 +130,18 @@ pub fn build_ticket_draft(
     agent: &str,
     model: &str,
 ) -> Result<TicketDraft, String> {
+    build_proposal_ticket_draft(title, prompt, cwd, target_node, agent, model, Vec::new())
+}
+
+pub fn build_proposal_ticket_draft(
+    title: &str,
+    prompt: &str,
+    cwd: &str,
+    target_node: &str,
+    agent: &str,
+    model: &str,
+    depends_on: Vec<usize>,
+) -> Result<TicketDraft, String> {
     let title = title.trim().to_owned();
     if title.is_empty() {
         return Err("工单标题不能为空。".into());
@@ -143,6 +156,7 @@ pub fn build_ticket_draft(
     }
     let agent = normalize_agent(agent)?;
     Ok(TicketDraft {
+        depends_on,
         title,
         prompt,
         cwd,
@@ -150,6 +164,682 @@ pub fn build_ticket_draft(
         agent,
         model: normalize_optional(model),
     })
+}
+
+pub fn proposal_has_unsubmitted_edits(
+    original: &TicketDraft,
+    title: &str,
+    prompt: &str,
+    cwd: &str,
+    target_node: &str,
+    agent: &str,
+    model: &str,
+) -> bool {
+    let original_agent = if original.agent.trim().is_empty() {
+        DEFAULT_AGENT
+    } else {
+        original.agent.trim()
+    };
+    title.trim() != original.title.trim()
+        || prompt.trim() != original.prompt.trim()
+        || cwd.trim() != original.cwd.trim()
+        || normalize_optional(target_node)
+            != original.target_node.as_deref().and_then(normalize_optional)
+        || agent.trim() != original_agent
+        || normalize_optional(model) != original.model.as_deref().and_then(normalize_optional)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn bot_profile_has_unsubmitted_edits(
+    original: &BotProfile,
+    name: &str,
+    instructions: &str,
+    memory: &str,
+    project: &str,
+    agent: &str,
+    model: &str,
+    target_node: &str,
+    cwd: &str,
+) -> bool {
+    let original_agent = if original.agent.trim().is_empty() {
+        DEFAULT_AGENT
+    } else {
+        original.agent.trim()
+    };
+    name.trim() != original.name.trim()
+        || instructions.trim() != original.instructions.trim()
+        || memory.trim() != original.memory.trim()
+        || project.trim() != original.project.trim()
+        || agent.trim() != original_agent
+        || normalize_optional(model) != original.model.as_deref().and_then(normalize_optional)
+        || normalize_optional(target_node)
+            != original.target_node.as_deref().and_then(normalize_optional)
+        || cwd.trim() != original.cwd.trim()
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ExecutionTargetCapabilities {
+    pub agents: Vec<String>,
+    pub unavailable_agents: Vec<String>,
+    pub projects: Vec<String>,
+    pub execution_known: bool,
+}
+
+fn capability_strings(caps: Option<&serde_json::Value>, key: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let Some(items) = caps.and_then(|c| c.get(key)).and_then(|v| v.as_array()) else {
+        return out;
+    };
+    for item in items {
+        if let Some(raw) = item.as_str() {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() && !out.iter().any(|existing| existing.as_str() == trimmed) {
+                out.push(trimmed.to_owned());
+            }
+        }
+    }
+    out
+}
+
+pub fn execution_target_capabilities(
+    nodes: &[NodeInfo],
+    target_node: Option<&str>,
+) -> ExecutionTargetCapabilities {
+    let Some(target_id) = target_node.and_then(normalize_optional) else {
+        return ExecutionTargetCapabilities::default();
+    };
+    let Some(node) = nodes
+        .iter()
+        .find(|n| !n.revoked && n.device_id == target_id)
+    else {
+        return ExecutionTargetCapabilities::default();
+    };
+    let caps = node.capabilities.as_ref();
+    let unavailable_agents = capability_strings(caps, "unavailable_agents");
+    let execution_known = caps
+        .and_then(|c| c.get("execution"))
+        .is_some_and(|v| v.is_array());
+    let agents = capability_strings(caps, "execution")
+        .into_iter()
+        .filter(|a| ALLOWED_AGENTS.contains(&a.as_str()) && !unavailable_agents.contains(a))
+        .collect();
+    let projects = capability_strings(caps, "projects");
+    ExecutionTargetCapabilities {
+        agents,
+        unavailable_agents,
+        projects,
+        execution_known,
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TargetChangeTransition {
+    pub changed: bool,
+    pub target_node: String,
+    pub agent: String,
+    pub cwd: String,
+    pub model: String,
+}
+
+/// Clears stale `cwd` and `model` whenever the selected target node changes.
+/// When the newly selected node advertises a single project in `capabilities.projects`,
+/// pre-fills `cwd` with that project; otherwise clears `cwd`.
+/// When the newly selected node advertises a single available authorized agent different
+/// from the current agent, switches `agent` to it; otherwise keeps `current_agent`.
+pub fn apply_node_change(
+    prev_target_node: Option<&str>,
+    next_target_node: Option<&str>,
+    current_agent: &str,
+    current_cwd: &str,
+    current_model: &str,
+    nodes: &[NodeInfo],
+) -> TargetChangeTransition {
+    let prev_norm = prev_target_node.and_then(normalize_optional);
+    let next_norm = next_target_node.and_then(normalize_optional);
+    if prev_norm == next_norm {
+        return TargetChangeTransition {
+            changed: false,
+            target_node: next_norm.unwrap_or_default(),
+            agent: current_agent.to_owned(),
+            cwd: current_cwd.to_owned(),
+            model: current_model.to_owned(),
+        };
+    }
+    let caps = execution_target_capabilities(nodes, next_norm.as_deref());
+    let next_agent = if caps.agents.len() == 1
+        && !caps.agents.iter().any(|a| a.as_str() == current_agent)
+        && ALLOWED_AGENTS.contains(&caps.agents[0].as_str())
+    {
+        caps.agents[0].clone()
+    } else {
+        current_agent.to_owned()
+    };
+    let next_cwd = if caps.projects.len() == 1 {
+        caps.projects[0].clone()
+    } else {
+        String::new()
+    };
+    TargetChangeTransition {
+        changed: true,
+        target_node: next_norm.unwrap_or_default(),
+        agent: next_agent,
+        cwd: next_cwd,
+        model: String::new(),
+    }
+}
+
+/// Clears stale `model` whenever the selected agent changes.
+pub fn apply_agent_change(
+    current_agent: &str,
+    next_agent: &str,
+    current_model: &str,
+) -> (bool, String, String) {
+    if current_agent == next_agent {
+        (false, current_agent.to_owned(), current_model.to_owned())
+    } else {
+        (true, next_agent.to_owned(), String::new())
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProposalDependencyInfo {
+    pub step: usize,
+    pub status_label: &'static str,
+    pub satisfied: bool,
+}
+
+/// Resolves earlier 1-based step dependencies in the same reply.
+/// Server enforces prerequisites; the UI displays them and preserves manual approvals.
+pub fn proposal_dependencies_info(
+    proposals: &[BotProposal],
+    proposal_index: usize,
+) -> Vec<ProposalDependencyInfo> {
+    let Some(proposal) = proposals.get(proposal_index) else {
+        return Vec::new();
+    };
+    proposal
+        .draft
+        .depends_on
+        .iter()
+        .filter(|&&step| step > 0 && step <= proposal_index)
+        .map(|&step| {
+            let prior = &proposals[step - 1];
+            let (status_label, satisfied) = match prior.state {
+                ProposalState::Pending => ("待确认", false),
+                ProposalState::Dismissed => ("已忽略", false),
+                ProposalState::Dispatching => ("派发中", false),
+                ProposalState::Linked => match prior.ticket.as_ref() {
+                    Some(ticket) => (
+                        ticket_badge_label(ticket.state, ticket.outcome),
+                        ticket.state == TicketState::Finished
+                            && ticket.outcome == Some(TicketOutcome::Completed),
+                    ),
+                    None => ("等待对账", false),
+                },
+            };
+            ProposalDependencyInfo {
+                step,
+                status_label,
+                satisfied,
+            }
+        })
+        .collect()
+}
+
+pub fn format_proposal_dependencies(deps: &[ProposalDependencyInfo]) -> Option<String> {
+    if deps.is_empty() {
+        return None;
+    }
+    let parts: Vec<String> = deps
+        .iter()
+        .map(|d| format!("第 {} 步（{}）", d.step, d.status_label))
+        .collect();
+    if deps.iter().all(|d| d.satisfied) {
+        Some(format!("前置依赖：{} · 已满足", parts.join("、")))
+    } else {
+        Some(format!(
+            "前置依赖：{} · 需前置步骤完成后派发（服务端校验）",
+            parts.join("、")
+        ))
+    }
+}
+
+/// Returns the freshest known `BotProfile` by logical `revision_order` across thread & bot list.
+pub fn latest_bot_profile<'a>(state: &'a DesktopState, bot_id: &str) -> Option<&'a BotProfile> {
+    let from_thread = state.bot_threads.get(bot_id).map(|t| &t.bot);
+    let from_list = state.bots.iter().find(|b| b.bot_id == bot_id);
+    match (from_thread, from_list) {
+        (Some(a), Some(b)) => {
+            if b.revision_order > a.revision_order {
+                Some(b)
+            } else {
+                Some(a)
+            }
+        }
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SinglePendingCandidate {
+    pub proposal_id: String,
+    pub can_revise: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PendingPlanCandidate {
+    pub first_pending_proposal_id: String,
+    pub pending_proposal_ids: Vec<String>,
+    pub is_resuming: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SingleOpenTicketCandidate {
+    pub ticket_id: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct BotWorkCandidates {
+    pub revision: String,
+    pub single_pending: Option<SinglePendingCandidate>,
+    pub pending_plan_group: Option<PendingPlanCandidate>,
+    pub single_open_ticket: Option<SingleOpenTicketCandidate>,
+}
+
+/// Collects unambiguous current work candidates from the loaded thread, freezing `latest_profile.revision`.
+pub fn collect_bot_work_candidates(
+    thread: &BotThread,
+    latest_profile: &BotProfile,
+) -> BotWorkCandidates {
+    let mut out = BotWorkCandidates {
+        revision: latest_profile.revision.clone(),
+        ..Default::default()
+    };
+    if out.revision.trim().is_empty() {
+        return out;
+    }
+
+    let mut pending: Vec<(usize, &BotProposal, usize)> = Vec::new();
+    let mut open_linked: Vec<&str> = Vec::new();
+    let mut unreconciled_linked = false;
+
+    for (msg_idx, msg) in thread.messages.iter().enumerate() {
+        let card_count = msg.proposals.len();
+        for proposal in &msg.proposals {
+            match proposal.state {
+                ProposalState::Pending => {
+                    pending.push((msg_idx, proposal, card_count));
+                }
+                ProposalState::Linked => {
+                    if let Some(ticket) = &proposal.ticket {
+                        if ticket.state == TicketState::Open {
+                            open_linked.push(ticket.ticket_id.as_str());
+                        }
+                    } else if proposal.ticket_id.is_some() {
+                        unreconciled_linked = true;
+                    }
+                }
+                ProposalState::Dispatching | ProposalState::Dismissed => {}
+            }
+        }
+    }
+
+    if pending.len() == 1 {
+        let (msg_idx, proposal, _) = pending[0];
+        out.single_pending = Some(SinglePendingCandidate {
+            proposal_id: proposal.proposal_id.clone(),
+            can_revise: thread.messages[msg_idx]
+                .proposals
+                .iter()
+                .all(|p| p.draft.depends_on.is_empty()),
+        });
+    }
+
+    if let Some(&(first_msg_idx, first_proposal, first_card_count)) = pending.first()
+        && first_card_count > 1
+        && pending.iter().all(|(m_idx, _, _)| *m_idx == first_msg_idx)
+    {
+        out.pending_plan_group = Some(PendingPlanCandidate {
+            first_pending_proposal_id: first_proposal.proposal_id.clone(),
+            pending_proposal_ids: pending
+                .iter()
+                .map(|(_, p, _)| p.proposal_id.clone())
+                .collect(),
+            is_resuming: pending.len() < first_card_count,
+        });
+    }
+
+    if !unreconciled_linked && open_linked.len() == 1 {
+        let ticket_id = open_linked[0];
+        out.single_open_ticket = Some(SingleOpenTicketCandidate {
+            ticket_id: ticket_id.to_owned(),
+        });
+    }
+
+    out
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ChatWorkCommand {
+    Confirm,
+    Dismiss,
+    Revise,
+    Cancel,
+    RunPlan,
+}
+
+/// Deterministic, exact parser for visible chat work actions.
+/// Rejects quoted text, fuzzy confirmations, extra trailing text, and empty revisions.
+pub fn parse_exact_chat_work_command(content: &str) -> Option<ChatWorkCommand> {
+    let trimmed = content.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    match trimmed {
+        "确认派发" | "好，去做吧" => Some(ChatWorkCommand::Confirm),
+        "忽略工单" | "取消草稿" => Some(ChatWorkCommand::Dismiss),
+        "取消工单" => Some(ChatWorkCommand::Cancel),
+        "确认执行计划" | "继续执行计划" => Some(ChatWorkCommand::RunPlan),
+        _ => {
+            let rest = trimmed
+                .strip_prefix("修改工单")
+                .or_else(|| trimmed.strip_prefix("修改草稿"))?;
+            let body = rest
+                .strip_prefix('：')
+                .or_else(|| rest.strip_prefix(':'))
+                .or_else(|| rest.strip_prefix(' '))
+                .or_else(|| rest.strip_prefix('\n'))
+                .or_else(|| rest.strip_prefix('，'))
+                .or_else(|| rest.strip_prefix(','))?;
+            let body_trimmed = body.trim();
+            if body_trimmed.is_empty() || body_trimmed == "…" || body_trimmed == "..." {
+                None
+            } else {
+                Some(ChatWorkCommand::Revise)
+            }
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ChatWorkResolution {
+    OrdinaryChat,
+    Work(BotWork),
+    Blocked(String),
+}
+
+/// Resolves whether a user's `BotIntent::Chat` submission carries a deterministic `BotWork`
+/// action bound to the latest profile revision and exact immutable proposal/ticket ID.
+/// Ordinary chat never dispatches; unsubmitted edits on a candidate pending proposal or on open
+/// Bot settings guard against stale server-side execution.
+#[allow(clippy::too_many_arguments)]
+pub fn resolve_chat_work_action(
+    content: &str,
+    thread: &BotThread,
+    latest_profile: &BotProfile,
+    edited_pending_ids: &HashSet<String>,
+    locked_proposal_ids: &HashSet<String>,
+    locked_cancel_ticket_ids: &HashSet<String>,
+    bot_settings_dirty: bool,
+) -> ChatWorkResolution {
+    let Some(cmd) = parse_exact_chat_work_command(content) else {
+        return ChatWorkResolution::OrdinaryChat;
+    };
+    if thread.pending.is_some() {
+        return ChatWorkResolution::Blocked(
+            "Bot 正在处理上一条消息，请等待回复后再执行工单操作。".into(),
+        );
+    }
+    let ambiguous =
+        || ChatWorkResolution::Blocked("无法确定唯一的工单操作，请在对应卡片上处理。".into());
+    let candidates = collect_bot_work_candidates(thread, latest_profile);
+    if candidates.revision.trim().is_empty() {
+        return ambiguous();
+    }
+
+    match cmd {
+        ChatWorkCommand::Confirm => {
+            let Some(single) = candidates.single_pending else {
+                return ambiguous();
+            };
+            if bot_settings_dirty {
+                return ChatWorkResolution::Blocked(
+                    "Bot 设置有未保存的修改，请先保存或取消后再通过对话派发。".into(),
+                );
+            }
+            if edited_pending_ids.contains(&single.proposal_id) {
+                return ChatWorkResolution::Blocked(
+                    "待确认工单有未提交的本地修改，请在提案卡片中确认派发或先还原修改。".into(),
+                );
+            }
+            if locked_proposal_ids.contains(&single.proposal_id) {
+                return ChatWorkResolution::Blocked(
+                    "该工单提案正在提交或等待对账，请勿重复操作。".into(),
+                );
+            }
+            ChatWorkResolution::Work(BotWork::Confirm {
+                proposal_id: single.proposal_id,
+                revision: candidates.revision,
+            })
+        }
+        ChatWorkCommand::Dismiss => {
+            let Some(single) = candidates.single_pending else {
+                return ambiguous();
+            };
+            if bot_settings_dirty {
+                return ChatWorkResolution::Blocked(
+                    "Bot 设置有未保存的修改，请先保存或取消后再通过对话忽略草稿。".into(),
+                );
+            }
+            if edited_pending_ids.contains(&single.proposal_id) {
+                return ChatWorkResolution::Blocked(
+                    "待确认工单有未提交的本地修改，请在提案卡片中忽略或先还原修改。".into(),
+                );
+            }
+            if locked_proposal_ids.contains(&single.proposal_id) {
+                return ChatWorkResolution::Blocked(
+                    "该工单提案正在提交或等待对账，请勿重复操作。".into(),
+                );
+            }
+            ChatWorkResolution::Work(BotWork::Dismiss {
+                proposal_id: single.proposal_id,
+                revision: candidates.revision,
+            })
+        }
+        ChatWorkCommand::Revise => {
+            let Some(single) = candidates.single_pending.filter(|s| s.can_revise) else {
+                return ambiguous();
+            };
+            if bot_settings_dirty {
+                return ChatWorkResolution::Blocked(
+                    "Bot 设置有未保存的修改，请先保存或取消后再通过对话修改草稿。".into(),
+                );
+            }
+            if edited_pending_ids.contains(&single.proposal_id) {
+                return ChatWorkResolution::Blocked(
+                    "待确认工单有未提交的本地修改，请先提交或还原卡片修改后再通过对话修改草稿。"
+                        .into(),
+                );
+            }
+            if locked_proposal_ids.contains(&single.proposal_id) {
+                return ChatWorkResolution::Blocked(
+                    "该工单提案正在提交或等待对账，请勿重复操作。".into(),
+                );
+            }
+            ChatWorkResolution::Work(BotWork::Revise {
+                proposal_id: single.proposal_id,
+                revision: candidates.revision,
+            })
+        }
+        ChatWorkCommand::Cancel => {
+            let Some(open) = candidates.single_open_ticket else {
+                return ambiguous();
+            };
+            if bot_settings_dirty {
+                return ChatWorkResolution::Blocked(
+                    "Bot 设置有未保存的修改，请先保存或取消后再通过对话取消工单。".into(),
+                );
+            }
+            if locked_cancel_ticket_ids.contains(&open.ticket_id) {
+                return ChatWorkResolution::Blocked(
+                    "该工单取消请求正在提交或等待对账，请勿重复操作。".into(),
+                );
+            }
+            ChatWorkResolution::Work(BotWork::Cancel {
+                ticket_id: open.ticket_id,
+                revision: candidates.revision,
+            })
+        }
+        ChatWorkCommand::RunPlan => {
+            let Some(plan) = candidates.pending_plan_group else {
+                return ambiguous();
+            };
+            if bot_settings_dirty {
+                return ChatWorkResolution::Blocked(
+                    "Bot 设置有未保存的修改，请先保存或取消后再执行计划。".into(),
+                );
+            }
+            if plan
+                .pending_proposal_ids
+                .iter()
+                .any(|id| edited_pending_ids.contains(id))
+            {
+                return ChatWorkResolution::Blocked(
+                    "待执行计划中有未提交的本地修改，请先在对应卡片提交或还原修改后再执行计划。"
+                        .into(),
+                );
+            }
+            if plan
+                .pending_proposal_ids
+                .iter()
+                .any(|id| locked_proposal_ids.contains(id))
+            {
+                return ChatWorkResolution::Blocked(
+                    "计划中有步骤正在提交或等待对账，请勿重复操作。".into(),
+                );
+            }
+            ChatWorkResolution::Work(BotWork::RunPlan {
+                proposal_id: plan.first_pending_proposal_id,
+                revision: candidates.revision,
+            })
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AutomateTarget {
+    pub revision: String,
+    pub node_id: String,
+    pub node_name: String,
+    pub node_online: bool,
+    pub cwd: String,
+    pub agent: String,
+    pub model: Option<String>,
+}
+
+/// Validates whether a Bot profile satisfies strict prerequisites for explicitly authorized
+/// `BotWork::Automate { revision }` on a `BotIntent::Ticket` request.
+pub fn automate_eligibility(
+    bot: &BotProfile,
+    nodes: &[NodeInfo],
+    bot_settings_dirty: bool,
+) -> Result<AutomateTarget, String> {
+    if bot_settings_dirty {
+        return Err("Bot 设置有未保存的修改，请先保存后再授权自动执行。".into());
+    }
+    if bot.revision.trim().is_empty() {
+        return Err("缺少 Bot 配置版本 revision，无法授权自动执行。".into());
+    }
+    let cwd = bot.cwd.trim();
+    if cwd.is_empty() {
+        return Err("请先在 Bot 设置中绑定项目目录后再启用自动执行。".into());
+    }
+    let Some(target_node) = bot.target_node.as_deref().and_then(normalize_optional) else {
+        return Err("请先在 Bot 设置中指定明确的目标节点后再启用自动执行。".into());
+    };
+    let Some(node) = nodes.iter().find(|n| n.device_id == target_node) else {
+        return Err(format!(
+            "目标节点 {} 不在当前网络节点列表中，无法启用自动执行。",
+            short_id(&target_node)
+        ));
+    };
+    if node.revoked {
+        return Err("Bot 绑定的目标节点已被移除，请更换节点后再启用自动执行。".into());
+    }
+    let agent = normalize_agent(&bot.agent)?;
+    let caps = execution_target_capabilities(nodes, Some(&target_node));
+    if caps.unavailable_agents.iter().any(|a| a == &agent)
+        || (caps.execution_known && !caps.agents.iter().any(|a| a == &agent))
+    {
+        return Err("目标节点当前不支持该 Bot 配置的执行代理，请调整设置后再启用自动执行。".into());
+    }
+    let model = bot.model.as_deref().and_then(normalize_optional);
+    if let Some(m) = &model
+        && let Some(available) = node
+            .capabilities
+            .as_ref()
+            .and_then(|c| c.get("available_models"))
+            .and_then(|v| v.get(&agent))
+            .and_then(|v| v.as_array())
+    {
+        let names: Vec<&str> = available
+            .iter()
+            .filter_map(|v| v.as_str().map(str::trim))
+            .filter(|s| !s.is_empty())
+            .collect();
+        if !names.is_empty() && !names.contains(&m.as_str()) {
+            return Err(format!(
+                "目标节点不支持模型「{m}」，请更换模型或留空后再启用自动执行。"
+            ));
+        }
+    }
+    Ok(AutomateTarget {
+        revision: bot.revision.clone(),
+        node_id: node.device_id.clone(),
+        node_name: display_node_name(node),
+        node_online: node.online,
+        cwd: cwd.to_owned(),
+        agent,
+        model,
+    })
+}
+
+/// Builds an explicitly authorized `BotIntent::Ticket` request with `BotWork::Automate { revision }`.
+/// Never enables automatically: `authorized_for` must match `(bot.bot_id, bot.revision)`.
+pub fn build_authorized_automate_send(
+    bot: &BotProfile,
+    nodes: &[NodeInfo],
+    bot_settings_dirty: bool,
+    authorized_for: Option<(&str, &str)>,
+    content: String,
+    call_ref: String,
+) -> Result<BotSendRequest, String> {
+    if content.trim().is_empty() {
+        return Err("消息内容不能为空。".into());
+    }
+    if call_ref.trim().is_empty() {
+        return Err("缺少操作标识 call_ref。".into());
+    }
+    let target = automate_eligibility(bot, nodes, bot_settings_dirty)?;
+    let Some((auth_bot_id, auth_revision)) = authorized_for else {
+        return Err("尚未显式授权自动执行，请先确认并启用自动执行。".into());
+    };
+    if auth_bot_id != bot.bot_id.as_str() || auth_revision != target.revision.as_str() {
+        return Err("Bot 或配置版本已变化，自动执行授权已失效，请重新核对后授权。".into());
+    }
+    let req = BotSendRequest {
+        bot_id: bot.bot_id.clone(),
+        content,
+        call_ref,
+        intent: BotIntent::Ticket,
+        work: Some(BotWork::Automate {
+            revision: target.revision,
+        }),
+    };
+    req.validate()?;
+    Ok(req)
 }
 
 pub fn build_ticket_create_request(
@@ -1691,6 +2381,7 @@ mod tests {
 
     fn sample_draft() -> TicketDraft {
         TicketDraft {
+            depends_on: Vec::new(),
             title: "Run tests".into(),
             prompt: "Run unit tests".into(),
             cwd: "/repo".into(),
@@ -1816,6 +2507,7 @@ mod tests {
     fn write_guard_freezes_full_payload_requires_same_node_reconcile_and_blocks_blind_retry() {
         let mut writes = BTreeMap::new();
         let send_payload = FrozenWritePayload::BotSend(BotSendRequest {
+            work: None,
             bot_id: "bot-1".into(),
             content: "create deployment ticket".into(),
             call_ref: "ref-ticket-intent".into(),
@@ -1829,6 +2521,7 @@ mod tests {
             begin_new_write(
                 &mut writes,
                 FrozenWritePayload::BotSend(BotSendRequest {
+                    work: None,
                     bot_id: "bot-1".into(),
                     content: "different".into(),
                     call_ref: "ref-other".into(),
@@ -1867,6 +2560,7 @@ mod tests {
         let frozen2 = begin_new_write(
             &mut writes,
             FrozenWritePayload::BotSend(BotSendRequest {
+                work: None,
                 bot_id: "bot-1".into(),
                 content: "draft release".into(),
                 call_ref: "ref-ticket-2".into(),
@@ -2073,6 +2767,7 @@ mod tests {
             pending: None,
         };
         let send_req = BotSendRequest {
+            work: None,
             bot_id: "bot-1".into(),
             content: "check".into(),
             call_ref: "ref-send-1".into(),
@@ -2901,5 +3596,648 @@ mod tests {
         state.mode = DirectFallbackMode::PreferDirect;
         assert!(state.should_use_direct(true));
         assert!(state.should_use_direct(false));
+    }
+
+    #[test]
+    fn exact_chat_work_parser_rejects_quoted_fuzzy_and_empty_revisions() {
+        assert_eq!(
+            parse_exact_chat_work_command("确认派发"),
+            Some(ChatWorkCommand::Confirm)
+        );
+        assert_eq!(
+            parse_exact_chat_work_command("  好，去做吧  "),
+            Some(ChatWorkCommand::Confirm)
+        );
+        assert_eq!(
+            parse_exact_chat_work_command("忽略工单"),
+            Some(ChatWorkCommand::Dismiss)
+        );
+        assert_eq!(
+            parse_exact_chat_work_command("取消草稿"),
+            Some(ChatWorkCommand::Dismiss)
+        );
+        assert_eq!(
+            parse_exact_chat_work_command("取消工单"),
+            Some(ChatWorkCommand::Cancel)
+        );
+        assert_eq!(
+            parse_exact_chat_work_command("确认执行计划"),
+            Some(ChatWorkCommand::RunPlan)
+        );
+        assert_eq!(
+            parse_exact_chat_work_command("继续执行计划"),
+            Some(ChatWorkCommand::RunPlan)
+        );
+        assert_eq!(
+            parse_exact_chat_work_command("修改工单：把目录改为 /repo"),
+            Some(ChatWorkCommand::Revise)
+        );
+        assert_eq!(
+            parse_exact_chat_work_command("修改草稿: 只跑单测"),
+            Some(ChatWorkCommand::Revise)
+        );
+        assert_eq!(
+            parse_exact_chat_work_command("修改工单 改用 claude"),
+            Some(ChatWorkCommand::Revise)
+        );
+
+        for rejected in [
+            "\"确认派发\"",
+            "“确认派发”",
+            "'好，去做吧'",
+            "> 确认派发",
+            "好的，去做吧",
+            "确认派发吧",
+            "我觉得可以确认派发",
+            "帮我忽略工单",
+            "取消工单吧",
+            "确认执行计划吧",
+            "修改工单",
+            "修改工单：",
+            "修改工单…",
+            "修改草稿...",
+            "“修改工单：改标题”",
+            "请帮我修改工单：改标题",
+            "普通聊天消息",
+        ] {
+            assert_eq!(
+                parse_exact_chat_work_command(rejected),
+                None,
+                "unexpected match for {rejected}"
+            );
+        }
+    }
+
+    #[test]
+    fn chat_work_resolution_freezes_latest_revision_guards_edits_and_rejects_ambiguity() {
+        let bot_old = sample_bot("bot-1", "Ops", "rev-1", 100);
+        let bot_latest = sample_bot("bot-1", "Ops", "rev-2", 200);
+        let pending_single = BotProposal {
+            decision_ref: None,
+            proposal_id: "prop-single".into(),
+            draft: sample_draft(),
+            state: ProposalState::Pending,
+            ticket_id: None,
+            ticket: None,
+        };
+        let thread_single = BotThread {
+            bot: bot_old.clone(),
+            messages: vec![BotMessage {
+                call_ref: None,
+                message_id: "reply-1".into(),
+                role: BotRole::Assistant,
+                content: "draft".into(),
+                created_at_ms: 100,
+                proposals: vec![pending_single.clone()],
+            }],
+            next_before: None,
+            pending: None,
+        };
+
+        let empty = HashSet::new();
+        assert_eq!(
+            resolve_chat_work_action(
+                "确认派发",
+                &thread_single,
+                &bot_latest,
+                &empty,
+                &empty,
+                &empty,
+                false,
+            ),
+            ChatWorkResolution::Work(BotWork::Confirm {
+                proposal_id: "prop-single".into(),
+                revision: "rev-2".into(),
+            })
+        );
+        assert_eq!(
+            resolve_chat_work_action(
+                "好，去做吧",
+                &thread_single,
+                &bot_latest,
+                &empty,
+                &empty,
+                &empty,
+                false,
+            ),
+            ChatWorkResolution::Work(BotWork::Confirm {
+                proposal_id: "prop-single".into(),
+                revision: "rev-2".into(),
+            })
+        );
+        assert_eq!(
+            resolve_chat_work_action(
+                "取消草稿",
+                &thread_single,
+                &bot_latest,
+                &empty,
+                &empty,
+                &empty,
+                false,
+            ),
+            ChatWorkResolution::Work(BotWork::Dismiss {
+                proposal_id: "prop-single".into(),
+                revision: "rev-2".into(),
+            })
+        );
+        assert_eq!(
+            resolve_chat_work_action(
+                "修改工单：缩小改动范围",
+                &thread_single,
+                &bot_latest,
+                &empty,
+                &empty,
+                &empty,
+                false,
+            ),
+            ChatWorkResolution::Work(BotWork::Revise {
+                proposal_id: "prop-single".into(),
+                revision: "rev-2".into(),
+            })
+        );
+        // Single-card proposal is NOT a plan group.
+        assert!(matches!(
+            resolve_chat_work_action(
+                "确认执行计划",
+                &thread_single,
+                &bot_latest,
+                &empty,
+                &empty,
+                &empty,
+                false,
+            ),
+            ChatWorkResolution::Blocked(_)
+        ));
+
+        // Unsubmitted edits guard pending proposal against chat dispatch/dismiss/revise.
+        let edited = HashSet::from(["prop-single".to_owned()]);
+        for phrase in ["确认派发", "忽略工单", "修改工单：改标题"] {
+            assert!(
+                matches!(
+                    resolve_chat_work_action(
+                        phrase,
+                        &thread_single,
+                        &bot_latest,
+                        &edited,
+                        &empty,
+                        &empty,
+                        false,
+                    ),
+                    ChatWorkResolution::Blocked(_)
+                ),
+                "expected edit guard for {phrase}"
+            );
+        }
+        // Ordinary chat still passes even when a proposal has local edits (and cannot dispatch).
+        assert_eq!(
+            resolve_chat_work_action(
+                "先帮我解释一下原因",
+                &thread_single,
+                &bot_latest,
+                &edited,
+                &empty,
+                &empty,
+                false,
+            ),
+            ChatWorkResolution::OrdinaryChat
+        );
+        // Dirty Bot settings guard all work actions.
+        assert!(matches!(
+            resolve_chat_work_action(
+                "确认派发",
+                &thread_single,
+                &bot_latest,
+                &empty,
+                &empty,
+                &empty,
+                true,
+            ),
+            ChatWorkResolution::Blocked(_)
+        ));
+
+        // Unique pending plan group supports RunPlan, rejects Revise & ambiguous Confirm.
+        let mut step2_draft = sample_draft();
+        step2_draft.depends_on = vec![1];
+        let plan_thread = BotThread {
+            bot: bot_latest.clone(),
+            messages: vec![BotMessage {
+                call_ref: None,
+                message_id: "reply-plan".into(),
+                role: BotRole::Assistant,
+                content: "plan".into(),
+                created_at_ms: 110,
+                proposals: vec![
+                    BotProposal {
+                        decision_ref: None,
+                        proposal_id: "plan-p1".into(),
+                        draft: sample_draft(),
+                        state: ProposalState::Pending,
+                        ticket_id: None,
+                        ticket: None,
+                    },
+                    BotProposal {
+                        decision_ref: None,
+                        proposal_id: "plan-p2".into(),
+                        draft: step2_draft.clone(),
+                        state: ProposalState::Pending,
+                        ticket_id: None,
+                        ticket: None,
+                    },
+                ],
+            }],
+            next_before: None,
+            pending: None,
+        };
+        assert_eq!(
+            resolve_chat_work_action(
+                "确认执行计划",
+                &plan_thread,
+                &bot_latest,
+                &empty,
+                &empty,
+                &empty,
+                false,
+            ),
+            ChatWorkResolution::Work(BotWork::RunPlan {
+                proposal_id: "plan-p1".into(),
+                revision: "rev-2".into(),
+            })
+        );
+        assert!(matches!(
+            resolve_chat_work_action(
+                "确认派发",
+                &plan_thread,
+                &bot_latest,
+                &empty,
+                &empty,
+                &empty,
+                false,
+            ),
+            ChatWorkResolution::Blocked(_)
+        ));
+        assert!(matches!(
+            resolve_chat_work_action(
+                "修改工单：改第一步",
+                &plan_thread,
+                &bot_latest,
+                &empty,
+                &empty,
+                &empty,
+                false,
+            ),
+            ChatWorkResolution::Blocked(_)
+        ));
+        // Editing step 2 guards RunPlan.
+        let edited_step2 = HashSet::from(["plan-p2".to_owned()]);
+        assert!(matches!(
+            resolve_chat_work_action(
+                "确认执行计划",
+                &plan_thread,
+                &bot_latest,
+                &edited_step2,
+                &empty,
+                &empty,
+                false,
+            ),
+            ChatWorkResolution::Blocked(_)
+        ));
+
+        // Multiple pending plan groups across turns are ambiguous -> no RunPlan.
+        let mut two_plans = plan_thread.clone();
+        two_plans.messages.push(BotMessage {
+            call_ref: None,
+            message_id: "reply-plan-2".into(),
+            role: BotRole::Assistant,
+            content: "second plan".into(),
+            created_at_ms: 120,
+            proposals: vec![BotProposal {
+                decision_ref: None,
+                proposal_id: "plan2-p1".into(),
+                draft: sample_draft(),
+                state: ProposalState::Pending,
+                ticket_id: None,
+                ticket: None,
+            }],
+        });
+        assert!(matches!(
+            resolve_chat_work_action(
+                "确认执行计划",
+                &two_plans,
+                &bot_latest,
+                &empty,
+                &empty,
+                &empty,
+                false,
+            ),
+            ChatWorkResolution::Blocked(_)
+        ));
+
+        // Single linked Open ticket supports Cancel; unreconciled or multiple open tickets do not.
+        let open_thread = BotThread {
+            bot: bot_latest.clone(),
+            messages: vec![BotMessage {
+                call_ref: None,
+                message_id: "reply-open".into(),
+                role: BotRole::Assistant,
+                content: "running".into(),
+                created_at_ms: 130,
+                proposals: vec![BotProposal {
+                    decision_ref: Some("dec-1".into()),
+                    proposal_id: "prop-open".into(),
+                    draft: sample_draft(),
+                    state: ProposalState::Linked,
+                    ticket_id: Some("tkt-open-1".into()),
+                    ticket: Some(sample_summary("tkt-open-1", TicketState::Open, 130)),
+                }],
+            }],
+            next_before: None,
+            pending: None,
+        };
+        assert_eq!(
+            resolve_chat_work_action(
+                "取消工单",
+                &open_thread,
+                &bot_latest,
+                &empty,
+                &empty,
+                &empty,
+                false,
+            ),
+            ChatWorkResolution::Work(BotWork::Cancel {
+                ticket_id: "tkt-open-1".into(),
+                revision: "rev-2".into(),
+            })
+        );
+        let mut unreconciled_open = open_thread.clone();
+        unreconciled_open.messages[0].proposals.push(BotProposal {
+            decision_ref: Some("dec-2".into()),
+            proposal_id: "prop-unreconciled".into(),
+            draft: sample_draft(),
+            state: ProposalState::Linked,
+            ticket_id: Some("tkt-unknown".into()),
+            ticket: None,
+        });
+        assert!(matches!(
+            resolve_chat_work_action(
+                "取消工单",
+                &unreconciled_open,
+                &bot_latest,
+                &empty,
+                &empty,
+                &empty,
+                false,
+            ),
+            ChatWorkResolution::Blocked(_)
+        ));
+    }
+
+    #[test]
+    fn proposal_dependencies_preserve_depends_on_and_report_1_based_steps() {
+        let step1 = BotProposal {
+            decision_ref: Some("d1".into()),
+            proposal_id: "p1".into(),
+            draft: sample_draft(),
+            state: ProposalState::Linked,
+            ticket_id: Some("t1".into()),
+            ticket: Some(sample_summary("t1", TicketState::Finished, 100)),
+        };
+        let mut draft2 = sample_draft();
+        draft2.depends_on = vec![1];
+        let step2 = BotProposal {
+            decision_ref: None,
+            proposal_id: "p2".into(),
+            draft: draft2.clone(),
+            state: ProposalState::Pending,
+            ticket_id: None,
+            ticket: None,
+        };
+        let mut draft3 = sample_draft();
+        draft3.depends_on = vec![1, 2, 99];
+        let step3 = BotProposal {
+            decision_ref: None,
+            proposal_id: "p3".into(),
+            draft: draft3,
+            state: ProposalState::Pending,
+            ticket_id: None,
+            ticket: None,
+        };
+        let proposals = vec![step1, step2, step3];
+
+        let deps2 = proposal_dependencies_info(&proposals, 1);
+        assert_eq!(deps2.len(), 1);
+        assert_eq!(deps2[0].step, 1);
+        assert!(deps2[0].satisfied);
+        assert!(
+            format_proposal_dependencies(&deps2)
+                .unwrap()
+                .contains("第 1 步（已完成）")
+        );
+
+        let deps3 = proposal_dependencies_info(&proposals, 2);
+        assert_eq!(deps3.len(), 2);
+        assert_eq!(deps3[1].step, 2);
+        assert!(!deps3[1].satisfied);
+        assert!(
+            format_proposal_dependencies(&deps3)
+                .unwrap()
+                .contains("第 2 步（待确认）")
+        );
+
+        // Decision preserves depends_on verbatim.
+        let built = build_proposal_ticket_draft(
+            "Step 2",
+            "Do step 2",
+            "/repo",
+            "node-alpha-0001",
+            "codex",
+            "",
+            draft2.depends_on.clone(),
+        )
+        .unwrap();
+        assert_eq!(built.depends_on, vec![1]);
+        let nodes = vec![sample_node("node-alpha-0001", "Mac", true, true)];
+        let resolved = resolve_ticket_target(built.target_node.as_deref(), &nodes, None);
+        let req = build_bot_decide_request(
+            "bot-1".into(),
+            "p2".into(),
+            "ref-2".into(),
+            BotDecision::Dispatch,
+            Some(built),
+            Some(&resolved),
+        )
+        .unwrap();
+        assert_eq!(req.draft.as_ref().unwrap().depends_on, vec![1]);
+        assert!(req.validate().is_ok());
+
+        // Edited detection distinguishes unchanged vs edited drafts.
+        assert!(!proposal_has_unsubmitted_edits(
+            &draft2,
+            &draft2.title,
+            &draft2.prompt,
+            &draft2.cwd,
+            draft2.target_node.as_deref().unwrap_or(""),
+            &draft2.agent,
+            "",
+        ));
+        assert!(proposal_has_unsubmitted_edits(
+            &draft2,
+            "Edited title",
+            &draft2.prompt,
+            &draft2.cwd,
+            draft2.target_node.as_deref().unwrap_or(""),
+            &draft2.agent,
+            "",
+        ));
+    }
+
+    #[test]
+    fn node_and_agent_changes_clear_stale_fields_and_expose_node_projects() {
+        let mut node_a = sample_node("node-a", "Node A", true, true);
+        node_a.capabilities = Some(serde_json::json!({
+            "execution": ["codex", "claude"],
+            "projects": ["/work/a1", "/work/a2"],
+        }));
+        let mut node_b = sample_node("node-b", "Node B", false, true);
+        node_b.capabilities = Some(serde_json::json!({
+            "execution": ["claude"],
+            "projects": ["/work/only-b"],
+        }));
+        let nodes = vec![node_a, node_b];
+
+        let caps_a = execution_target_capabilities(&nodes, Some("node-a"));
+        assert_eq!(caps_a.projects, vec!["/work/a1", "/work/a2"]);
+
+        // Switching node-a -> node-b clears stale model, switches to sole agent claude, fills sole project.
+        let t1 = apply_node_change(
+            Some("node-a"),
+            Some("node-b"),
+            "codex",
+            "/work/a1",
+            "gpt-5",
+            &nodes,
+        );
+        assert!(t1.changed);
+        assert_eq!(t1.model, "");
+        assert_eq!(t1.cwd, "/work/only-b");
+        assert_eq!(t1.agent, "claude");
+
+        // Switching node-b -> node-a (2 projects) clears stale cwd and model.
+        let t2 = apply_node_change(
+            Some("node-b"),
+            Some("node-a"),
+            "claude",
+            "/work/only-b",
+            "claude-sonnet-4",
+            &nodes,
+        );
+        assert!(t2.changed);
+        assert_eq!(t2.model, "");
+        assert_eq!(t2.cwd, "");
+        assert_eq!(t2.agent, "claude");
+
+        // Re-selecting the same node is a no-op.
+        let t3 = apply_node_change(
+            Some("node-a"),
+            Some("node-a"),
+            "codex",
+            "/work/a1",
+            "gpt-5",
+            &nodes,
+        );
+        assert!(!t3.changed);
+        assert_eq!(t3.cwd, "/work/a1");
+        assert_eq!(t3.model, "gpt-5");
+
+        // Agent change clears stale model; same agent preserves model.
+        assert_eq!(
+            apply_agent_change("codex", "claude", "gpt-5"),
+            (true, "claude".into(), String::new())
+        );
+        assert_eq!(
+            apply_agent_change("codex", "codex", "gpt-5"),
+            (false, "codex".into(), "gpt-5".into())
+        );
+    }
+
+    #[test]
+    fn automate_requires_explicit_authorization_bound_project_and_exact_target() {
+        let mut node = sample_node("node-a", "Mac", true, true);
+        node.capabilities = Some(serde_json::json!({
+            "execution": ["codex"],
+            "available_models": { "codex": ["gpt-5"] },
+        }));
+        let nodes = vec![node];
+
+        let mut bot = sample_bot("bot-1", "Ops", "rev-9", 500);
+        // Unbound target_node -> ineligible.
+        assert!(automate_eligibility(&bot, &nodes, false).is_err());
+
+        bot.target_node = Some("node-a".into());
+        bot.cwd = "/work/repo".into();
+        bot.model = Some("gpt-5".into());
+        let eligible = automate_eligibility(&bot, &nodes, false).unwrap();
+        assert_eq!(eligible.node_id, "node-a");
+        assert_eq!(eligible.cwd, "/work/repo");
+        assert_eq!(eligible.agent, "codex");
+        assert_eq!(eligible.model.as_deref(), Some("gpt-5"));
+
+        // Never enabled automatically (authorized_for = None).
+        assert!(
+            build_authorized_automate_send(
+                &bot,
+                &nodes,
+                false,
+                None,
+                "fix tests".into(),
+                "ref-1".into(),
+            )
+            .is_err()
+        );
+        // Stale revision authorization is rejected.
+        assert!(
+            build_authorized_automate_send(
+                &bot,
+                &nodes,
+                false,
+                Some(("bot-1", "rev-old")),
+                "fix tests".into(),
+                "ref-1".into(),
+            )
+            .is_err()
+        );
+        // Unsaved bot settings block Automate.
+        assert!(
+            build_authorized_automate_send(
+                &bot,
+                &nodes,
+                true,
+                Some(("bot-1", "rev-9")),
+                "fix tests".into(),
+                "ref-1".into(),
+            )
+            .is_err()
+        );
+        // Explicit matching authorization builds valid BotIntent::Ticket + BotWork::Automate.
+        let req = build_authorized_automate_send(
+            &bot,
+            &nodes,
+            false,
+            Some(("bot-1", "rev-9")),
+            "fix tests".into(),
+            "ref-1".into(),
+        )
+        .unwrap();
+        assert_eq!(req.intent, BotIntent::Ticket);
+        assert_eq!(
+            req.work,
+            Some(BotWork::Automate {
+                revision: "rev-9".into()
+            })
+        );
+        assert!(req.validate().is_ok());
+
+        // Unsupported model on node is rejected.
+        bot.model = Some("nonexistent-model".into());
+        assert!(automate_eligibility(&bot, &nodes, false).is_err());
     }
 }

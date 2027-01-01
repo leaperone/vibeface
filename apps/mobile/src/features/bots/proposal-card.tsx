@@ -1,3 +1,5 @@
+import { changeAgent, changeTarget } from '@vibeface/client/execution-target.ts'
+import { ProjectPicker } from '@/features/bots/project-picker'
 import { Button } from '@/components/arc/button'
 import { Input } from '@/components/arc/input'
 import { Segmented } from '@/components/arc/segmented'
@@ -46,6 +48,7 @@ import { NodePicker } from './node-picker'
 
 interface MobileProposalCardProps {
   proposal: BotProposal
+  prerequisite?: string | null
   edits?: Map<string, TicketDraft>
   editKey: string
   botDefaultNode?: string | null
@@ -71,6 +74,7 @@ const toneClass: Record<ReturnType<typeof ticketStatusBadge>['tone'], string> = 
 
 export function MobileProposalCard({
   proposal,
+  prerequisite,
   edits,
   editKey,
   botDefaultNode,
@@ -93,11 +97,8 @@ export function MobileProposalCard({
   // Local edits live per proposal_id so background refreshes never overwrite edits.
   // Do not silently fall back an empty/unauthorized agent to codex.
   const initialDraft = useRef<TicketDraft>({
-    title: proposal.draft.title,
-    prompt: proposal.draft.prompt,
-    cwd: proposal.draft.cwd,
+    ...proposal.draft,
     target_node: proposal.draft.target_node ?? botDefaultNode ?? null,
-    agent: proposal.draft.agent,
     model: proposal.draft.model ?? null,
   })
   const [localDraft, setDraft] = useState<TicketDraft>(() => edits?.get(editKey) ?? initialDraft.current)
@@ -489,7 +490,7 @@ export function MobileProposalCard({
   }
 
   // Pending proposal: editable fields + resolved target summary + explicit confirm/dismiss.
-  const blocker = validateDispatchDraft(draft, nodes)
+  const blocker = prerequisite ?? validateDispatchDraft(draft, nodes)
   const fieldsLocked = decisionState.busy || decisionState.uncertain || decisionState.reconciling
   const uncertainDecision = decisionState.uncertain ? decisionState.decision : null
   const canSubmitDispatch =
@@ -561,7 +562,7 @@ export function MobileProposalCard({
             onChange={(target_node) => {
               if (fieldsLocked) return
               setValidationError(null)
-              setDraft((prev) => ({ ...prev, target_node }))
+              setDraft(prev => changeTarget(prev, target_node, nodes))
             }}
             disabled={fieldsLocked}
             refreshing={nodesLoading}
@@ -577,7 +578,7 @@ export function MobileProposalCard({
               onChange={(agent) => {
                 if (fieldsLocked) return
                 setValidationError(null)
-                setDraft((prev) => ({ ...prev, agent }))
+                setDraft(prev => changeAgent(prev, agent))
               }}
               disabled={fieldsLocked}
             />
@@ -601,6 +602,9 @@ export function MobileProposalCard({
               editable={!fieldsLocked}
             />
           </View>
+
+          <ProjectPicker key={draft.target_node} nodes={nodes} target={draft.target_node} cwd={draft.cwd}
+            disabled={fieldsLocked} onSelect={cwd => { setValidationError(null); setDraft(prev => ({ ...prev, cwd })) }} />
 
           <View className="gap-2">
             <Text className="text-xs text-secondary">模型（可选，留空用节点默认）</Text>

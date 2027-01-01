@@ -152,6 +152,9 @@ pub struct BotProfile {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TicketDraft {
+    /// One-based positions of earlier proposals in the same reply.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub depends_on: Vec<usize>,
     pub title: String,
     pub prompt: String,
     pub cwd: String,
@@ -391,6 +394,48 @@ impl BotUpdateRequest {
     }
 }
 
+/// Explicit user actions. Provider output and imported phone turns cannot carry one.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum BotWork {
+    Confirm {
+        proposal_id: String,
+        revision: String,
+    },
+    Dismiss {
+        proposal_id: String,
+        revision: String,
+    },
+    Revise {
+        proposal_id: String,
+        revision: String,
+    },
+    Cancel {
+        ticket_id: String,
+        revision: String,
+    },
+    RunPlan {
+        proposal_id: String,
+        revision: String,
+    },
+    Automate {
+        revision: String,
+    },
+}
+
+impl BotWork {
+    pub fn revision(&self) -> &str {
+        match self {
+            Self::Confirm { revision, .. }
+            | Self::Dismiss { revision, .. }
+            | Self::Revise { revision, .. }
+            | Self::Cancel { revision, .. }
+            | Self::RunPlan { revision, .. }
+            | Self::Automate { revision } => revision,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct BotSendRequest {
@@ -399,6 +444,8 @@ pub struct BotSendRequest {
     pub call_ref: String,
     #[serde(default)]
     pub intent: BotIntent,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub work: Option<BotWork>,
 }
 
 impl BotSendRequest {
@@ -408,6 +455,20 @@ impl BotSendRequest {
             return Err("bot message content must not be empty".into());
         }
         crate::validate_id(&self.call_ref)?;
+        if let Some(action) = &self.work {
+            crate::validate_id(action.revision())?;
+            if matches!(action, BotWork::Automate { .. }) != (self.intent == BotIntent::Ticket) {
+                return Err("invalid action for this message intent".into());
+            }
+            match action {
+                BotWork::Confirm { proposal_id, .. }
+                | BotWork::Dismiss { proposal_id, .. }
+                | BotWork::Revise { proposal_id, .. }
+                | BotWork::RunPlan { proposal_id, .. } => crate::validate_id(proposal_id)?,
+                BotWork::Cancel { ticket_id, .. } => crate::validate_id(ticket_id)?,
+                BotWork::Automate { .. } => {}
+            }
+        }
         Ok(())
     }
 }
@@ -523,6 +584,7 @@ mod tests {
 
     fn sample_draft() -> TicketDraft {
         TicketDraft {
+            depends_on: Vec::new(),
             title: "Fix unit test".into(),
             prompt: "Run targeted tests and fix the regression".into(),
             cwd: "/workspace/repo".into(),

@@ -15,8 +15,11 @@ use crate::{
     views::{
         backend::Command,
         bots_state::{
-            ALLOWED_AGENTS, can_retry_ticket, display_node_name, resolve_ticket_target, short_id,
-            ticket_badge_label, visible_pending_direct_turns,
+            ALLOWED_AGENTS, ProposalDependencyInfo, automate_eligibility, can_retry_ticket,
+            collect_bot_work_candidates, display_node_name, execution_target_capabilities,
+            format_proposal_dependencies, latest_bot_profile, normalize_optional,
+            proposal_dependencies_info, proposal_has_unsubmitted_edits, resolve_ticket_target,
+            short_id, ticket_badge_label, visible_pending_direct_turns,
         },
     },
 };
@@ -32,7 +35,7 @@ use gpui_kit::{
 };
 use vibeface_client::{
     BotDecideRequest, BotDecision, BotIntent, BotMessage, BotProfile, BotProposal, BotRole,
-    BotThread, ProposalState, TicketOutcome, TicketState,
+    BotThread, BotWork, ProposalState, TicketOutcome, TicketState,
 };
 
 impl Desktop {
@@ -412,12 +415,19 @@ impl Desktop {
                     .small()
                     .w_auto()
                     .selected(active)
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.bot_agent_choice = choice.clone();
-                        cx.notify();
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.select_bot_agent(choice.clone(), window, cx);
                     })),
             );
         }
+
+        let bot_target_val = self.bot_target_node_input.read(cx).value().to_string();
+        let bot_cwd_val = self.bot_cwd_input.read(cx).value().to_string();
+        let bot_projects = execution_target_capabilities(
+            &self.state.nodes,
+            normalize_optional(&bot_target_val).as_deref(),
+        )
+        .projects;
 
         let mut node_chips = div().flex().flex_wrap().gap_1().items_center().child(
             Button::new("bot-node-clear")
@@ -426,9 +436,7 @@ impl Desktop {
                 .small()
                 .w_auto()
                 .on_click(cx.listener(|this, _, window, cx| {
-                    this.bot_target_node_input
-                        .update(cx, |s, cx| s.set_value("", window, cx));
-                    cx.notify();
+                    this.select_bot_target_node(None, window, cx);
                 })),
         );
         for node in &self.state.nodes {
@@ -447,12 +455,37 @@ impl Desktop {
                 .ghost()
                 .small()
                 .w_auto()
+                .selected(bot_target_val.trim() == node.device_id.as_str())
                 .on_click(cx.listener(move |this, _, window, cx| {
-                    this.bot_target_node_input
-                        .update(cx, |s, cx| s.set_value(nid.clone(), window, cx));
-                    cx.notify();
+                    this.select_bot_target_node(Some(nid.clone()), window, cx);
                 })),
             );
+        }
+
+        let mut bot_project_chips = div().flex().flex_wrap().gap_1().items_center();
+        if !bot_projects.is_empty() {
+            bot_project_chips = bot_project_chips.child(
+                div()
+                    .text_xs()
+                    .text_color(palette.text_muted)
+                    .child("节点项目："),
+            );
+            for (idx, path) in bot_projects.iter().enumerate() {
+                let picked = path.clone();
+                bot_project_chips = bot_project_chips.child(
+                    Button::new(SharedString::from(format!("bot-project-pick-{idx}")))
+                        .label(path.clone())
+                        .ghost()
+                        .small()
+                        .w_auto()
+                        .selected(bot_cwd_val.trim() == path.as_str())
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.bot_cwd_input
+                                .update(cx, |s, cx| s.set_value(picked.clone(), window, cx));
+                            cx.notify();
+                        })),
+                );
+            }
         }
 
         let mut form = div()
@@ -606,8 +639,12 @@ impl Desktop {
                 .child(
                     self.labeled_field(
                         "默认工作目录（可选）",
-                        Input::new(&self.bot_cwd_input)
-                            .aria_label("默认工作目录")
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(Input::new(&self.bot_cwd_input).aria_label("默认工作目录"))
+                            .when(!bot_projects.is_empty(), |col| col.child(bot_project_chips))
                             .into_any_element(),
                         palette,
                     ),
@@ -1137,17 +1174,31 @@ impl Desktop {
             )
             .child(div().min_w_0().child(content_el));
 
-        for proposal in &msg.proposals {
-            card = card.child(self.render_proposal_card(bot_id, proposal, palette, cx));
+        let total_proposals = msg.proposals.len();
+        for (idx, proposal) in msg.proposals.iter().enumerate() {
+            let deps = proposal_dependencies_info(&msg.proposals, idx);
+            card = card.child(self.render_proposal_card(
+                bot_id,
+                proposal,
+                idx,
+                total_proposals,
+                &deps,
+                palette,
+                cx,
+            ));
         }
 
         card.into_any_element()
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn render_proposal_card(
         &self,
         bot_id: &str,
         proposal: &BotProposal,
+        proposal_index: usize,
+        total_proposals: usize,
+        deps: &[ProposalDependencyInfo],
         palette: Palette,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -1157,6 +1208,17 @@ impl Desktop {
             proposal_id: pid.clone(),
         };
         let write_status = self.state.writes.get(&write_key);
+        let step_prefix = if total_proposals > 1 {
+            format!(
+                "第 {} 步 / 共 {} 步 · ",
+                proposal_index + 1,
+                total_proposals
+            )
+        } else {
+            String::new()
+        };
+        let dep_banner = format_proposal_dependencies(deps);
+        let deps_satisfied = deps.iter().all(|d| d.satisfied);
 
         match proposal.state {
             ProposalState::Pending => {
@@ -1176,12 +1238,27 @@ impl Desktop {
                         .into_any_element();
                 };
 
+                let title_val = inputs.title.read(cx).value().to_string();
+                let prompt_val = inputs.prompt.read(cx).value().to_string();
+                let cwd_val = inputs.cwd.read(cx).value().to_string();
                 let target_val = inputs.target_node.read(cx).value().to_string();
+                let model_val = inputs.model.read(cx).value().to_string();
+                let is_edited = proposal_has_unsubmitted_edits(
+                    &proposal.draft,
+                    &title_val,
+                    &prompt_val,
+                    &cwd_val,
+                    &target_val,
+                    &inputs.agent,
+                    &model_val,
+                );
                 let resolved = resolve_ticket_target(
                     (!target_val.trim().is_empty()).then_some(target_val.as_str()),
                     &self.state.nodes,
                     self.state.connected_node_id.as_deref(),
                 );
+                let prop_projects =
+                    execution_target_capabilities(&self.state.nodes, resolved.node_id()).projects;
 
                 let mut agent_row = div().flex().flex_wrap().gap_1();
                 for agent in ALLOWED_AGENTS {
@@ -1194,11 +1271,8 @@ impl Desktop {
                             .small()
                             .w_auto()
                             .selected(active)
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                if let Some(entry) = this.proposal_inputs.get_mut(&pid_agent) {
-                                    entry.agent = choice.clone();
-                                    cx.notify();
-                                }
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.select_proposal_agent(&pid_agent, choice.clone(), window, cx);
                             })),
                     );
                 }
@@ -1221,17 +1295,48 @@ impl Desktop {
                         .ghost()
                         .small()
                         .w_auto()
+                        .selected(target_val.trim() == node.device_id.as_str())
                         .on_click(cx.listener(
                             move |this, _, window, cx| {
-                                if let Some(entry) = this.proposal_inputs.get(&pid_node) {
-                                    entry
-                                        .target_node
-                                        .update(cx, |s, cx| s.set_value(nid.clone(), window, cx));
-                                    cx.notify();
-                                }
+                                this.select_proposal_target_node(
+                                    &pid_node,
+                                    Some(nid.clone()),
+                                    window,
+                                    cx,
+                                );
                             },
                         )),
                     );
+                }
+
+                let mut prop_project_chips = div().flex().flex_wrap().gap_1().items_center();
+                if !prop_projects.is_empty() {
+                    prop_project_chips = prop_project_chips.child(
+                        div()
+                            .text_xs()
+                            .text_color(palette.text_muted)
+                            .child("节点项目："),
+                    );
+                    for (idx, path) in prop_projects.iter().enumerate() {
+                        let pid_proj = pid.clone();
+                        let picked = path.clone();
+                        prop_project_chips = prop_project_chips.child(
+                            Button::new(SharedString::from(format!("prop-project-{pid}-{idx}")))
+                                .label(path.clone())
+                                .ghost()
+                                .small()
+                                .w_auto()
+                                .selected(cwd_val.trim() == path.as_str())
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    if let Some(entry) = this.proposal_inputs.get(&pid_proj) {
+                                        entry.cwd.update(cx, |s, cx| {
+                                            s.set_value(picked.clone(), window, cx)
+                                        });
+                                        cx.notify();
+                                    }
+                                })),
+                        );
+                    }
                 }
 
                 let mut box_el = div()
@@ -1255,26 +1360,51 @@ impl Desktop {
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(palette.foreground)
                                     .child(if is_uncertain {
-                                        "待确认工单提案（已冻结，等待对账）"
+                                        format!("{step_prefix}待确认工单提案（已冻结，等待对账）")
                                     } else {
-                                        "待确认工单提案（派发前可编辑）"
+                                        format!("{step_prefix}待确认工单提案（派发前可编辑）")
                                     }),
                             )
                             .child(
                                 div()
                                     .text_xs()
-                                    .text_color(if is_uncertain {
+                                    .text_color(if is_uncertain || is_edited {
                                         palette.warning
                                     } else {
                                         palette.accent
                                     })
                                     .child(if is_uncertain {
                                         "结果未确认"
+                                    } else if is_edited {
+                                        "有未提交修改"
                                     } else {
                                         "未派发"
                                     }),
                             ),
                     );
+
+                if let Some(dep_text) = &dep_banner {
+                    box_el = box_el.child(
+                        div()
+                            .px_2()
+                            .py_1()
+                            .rounded_md()
+                            .bg(palette.surface)
+                            .border_1()
+                            .border_color(if deps_satisfied {
+                                palette.border
+                            } else {
+                                palette.warning
+                            })
+                            .text_xs()
+                            .text_color(if deps_satisfied {
+                                palette.success
+                            } else {
+                                palette.warning
+                            })
+                            .child(dep_text.clone()),
+                    );
+                }
 
                 if let Some(err) = self.proposal_errors.get(&pid) {
                     box_el = box_el.child(
@@ -1362,8 +1492,14 @@ impl Desktop {
                     .child(
                         self.labeled_field(
                             "工作目录",
-                            Input::new(&inputs.cwd)
-                                .aria_label("工作目录")
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap_1()
+                                .child(Input::new(&inputs.cwd).aria_label("工作目录"))
+                                .when(!prop_projects.is_empty(), |col| {
+                                    col.child(prop_project_chips)
+                                })
                                 .into_any_element(),
                             palette,
                         ),
@@ -1383,14 +1519,26 @@ impl Desktop {
                 let pid_dispatch = pid.clone();
                 let bot_dismiss = bot_id.to_owned();
                 let pid_dismiss = pid.clone();
+                let pid_revert = pid.clone();
+                let draft_revert = proposal.draft.clone();
+
+                let mut pending_actions = div().flex().flex_wrap().justify_end().gap_2();
+                if is_edited && !in_flight && !is_uncertain {
+                    pending_actions = pending_actions.child(
+                        Button::new(SharedString::from(format!("prop-revert-{pid}")))
+                            .label("还原修改")
+                            .ghost()
+                            .small()
+                            .w_auto()
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.revert_proposal_edits(&pid_revert, &draft_revert, window, cx);
+                            })),
+                    );
+                }
 
                 box_el
                     .child(
-                        div()
-                            .flex()
-                            .flex_wrap()
-                            .justify_end()
-                            .gap_2()
+                        pending_actions
                             .child(
                                 Button::new(SharedString::from(format!("prop-dismiss-{pid}")))
                                     .label("忽略提案")
@@ -1454,7 +1602,7 @@ impl Desktop {
                                 .text_sm()
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(palette.muted)
-                                .child(proposal.draft.title.clone()),
+                                .child(format!("{step_prefix}{}", proposal.draft.title)),
                         )
                         .child(
                             div()
@@ -1463,6 +1611,14 @@ impl Desktop {
                                 .child("已忽略"),
                         ),
                 )
+                .when_some(dep_banner, |col, dep_text| {
+                    col.child(
+                        div()
+                            .text_xs()
+                            .text_color(palette.text_muted)
+                            .child(dep_text),
+                    )
+                })
                 .child(
                     div()
                         .text_xs()
@@ -1515,7 +1671,7 @@ impl Desktop {
                                     .text_sm()
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(palette.foreground)
-                                    .child(proposal.draft.title.clone()),
+                                    .child(format!("{step_prefix}{}", proposal.draft.title)),
                             )
                             .child(div().text_xs().text_color(palette.warning).child(
                                 if tid_opt.is_some() {
@@ -1525,6 +1681,14 @@ impl Desktop {
                                 },
                             )),
                     )
+                    .when_some(dep_banner, |col, dep_text| {
+                        col.child(
+                            div()
+                                .text_xs()
+                                .text_color(palette.text_muted)
+                                .child(dep_text),
+                        )
+                    })
                     .child(div().text_xs().text_color(palette.warning).child(subtitle));
 
                 if let Some(status) = write_status
@@ -1622,10 +1786,18 @@ impl Desktop {
                                         .text_sm()
                                         .font_weight(FontWeight::MEDIUM)
                                         .text_color(palette.foreground)
-                                        .child(summary.title.clone()),
+                                        .child(format!("{step_prefix}{}", summary.title)),
                                 )
                                 .child(div().text_xs().text_color(badge_color).child(badge)),
                         )
+                        .when_some(dep_banner.clone(), |col, dep_text| {
+                            col.child(
+                                div()
+                                    .text_xs()
+                                    .text_color(palette.text_muted)
+                                    .child(dep_text),
+                            )
+                        })
                         .child(
                             div()
                                 .text_xs()
@@ -1761,7 +1933,7 @@ impl Desktop {
                                         .text_sm()
                                         .font_weight(FontWeight::MEDIUM)
                                         .text_color(palette.foreground)
-                                        .child(proposal.draft.title.clone()),
+                                        .child(format!("{step_prefix}{}", proposal.draft.title)),
                                 )
                                 .child(
                                     div()
@@ -1770,6 +1942,14 @@ impl Desktop {
                                         .child("等待对账"),
                                 ),
                         )
+                        .when_some(dep_banner, |col, dep_text| {
+                            col.child(
+                                div()
+                                    .text_xs()
+                                    .text_color(palette.text_muted)
+                                    .child(dep_text),
+                            )
+                        })
                         .child(div().text_xs().text_color(palette.warning).child(format!(
                             "已关联工单 {}，但目标节点尚未同步权威状态摘要。请勿盲目重复派发。",
                             short_id(&tid)
@@ -2117,6 +2297,288 @@ impl Desktop {
             );
         }
         if !is_uncertain {
+            let latest_profile = latest_bot_profile(&self.state, bot_id);
+            let direct_unsaved = direct_state.is_some_and(|d| d.unsaved);
+            let bot_dirty = self.bot_editor_has_unsubmitted_edits(bot_id, cx);
+            let edited_ids = self.edited_pending_proposal_ids(bot_id, cx);
+            let locked_props = self.locked_proposal_ids(bot_id);
+            let locked_cancels = self.locked_cancel_ticket_ids();
+
+            if self.state.connected
+                && !use_direct
+                && !direct_unsaved
+                && !changed
+                && let (Some(t), Some(profile)) = (thread, latest_profile)
+            {
+                let candidates = collect_bot_work_candidates(t, profile);
+                let has_any_action = candidates.single_pending.is_some()
+                    || candidates.pending_plan_group.is_some()
+                    || candidates.single_open_ticket.is_some();
+                if has_any_action {
+                    let action_busy = in_flight || reply_pending;
+                    let mut guard_note: Option<&'static str> = None;
+                    let mut actions_row = div().flex().flex_wrap().items_center().gap_2();
+
+                    if let Some(single) = &candidates.single_pending {
+                        let single_edited = edited_ids.contains(&single.proposal_id);
+                        let single_locked = locked_props.contains(&single.proposal_id);
+                        let single_blocked =
+                            action_busy || bot_dirty || single_edited || single_locked;
+                        if single_edited {
+                            guard_note = Some(
+                                "待确认工单有未提交修改，请在提案卡片提交或还原后再使用对话快捷操作。",
+                            );
+                        } else if bot_dirty {
+                            guard_note =
+                                Some("Bot 设置有未保存修改，请先保存或取消后再使用对话快捷操作。");
+                        }
+
+                        let confirm_bot = bot_id.to_owned();
+                        let confirm_work = BotWork::Confirm {
+                            proposal_id: single.proposal_id.clone(),
+                            revision: candidates.revision.clone(),
+                        };
+                        actions_row = actions_row.child(
+                            Button::new("chat-work-confirm")
+                                .label("确认派发")
+                                .primary()
+                                .small()
+                                .w_auto()
+                                .disabled(single_blocked)
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.submit_visible_chat_action(
+                                        confirm_bot.clone(),
+                                        "确认派发",
+                                        confirm_work.clone(),
+                                        cx,
+                                    );
+                                })),
+                        );
+
+                        let dismiss_bot = bot_id.to_owned();
+                        let dismiss_work = BotWork::Dismiss {
+                            proposal_id: single.proposal_id.clone(),
+                            revision: candidates.revision.clone(),
+                        };
+                        actions_row = actions_row.child(
+                            Button::new("chat-work-dismiss")
+                                .label("忽略工单")
+                                .ghost()
+                                .small()
+                                .w_auto()
+                                .disabled(single_blocked)
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.submit_visible_chat_action(
+                                        dismiss_bot.clone(),
+                                        "忽略工单",
+                                        dismiss_work.clone(),
+                                        cx,
+                                    );
+                                })),
+                        );
+
+                        if single.can_revise {
+                            let revise_bot = bot_id.to_owned();
+                            actions_row = actions_row.child(
+                                Button::new("chat-work-revise")
+                                    .label("修改工单…")
+                                    .ghost()
+                                    .small()
+                                    .w_auto()
+                                    .disabled(single_blocked)
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.prefill_revise_composer(&revise_bot, window, cx);
+                                    })),
+                            );
+                        }
+                    }
+
+                    if let Some(plan) = &candidates.pending_plan_group {
+                        let plan_edited = plan
+                            .pending_proposal_ids
+                            .iter()
+                            .any(|id| edited_ids.contains(id));
+                        let plan_locked = plan
+                            .pending_proposal_ids
+                            .iter()
+                            .any(|id| locked_props.contains(id));
+                        let plan_blocked = action_busy || bot_dirty || plan_edited || plan_locked;
+                        if plan_edited {
+                            guard_note =
+                                Some("待执行计划中有未提交修改，请先在对应卡片提交或还原修改。");
+                        } else if bot_dirty {
+                            guard_note = Some("Bot 设置有未保存修改，请先保存或取消后再执行计划。");
+                        }
+                        let label = if plan.is_resuming {
+                            "继续执行计划"
+                        } else {
+                            "确认执行计划"
+                        };
+                        let plan_bot = bot_id.to_owned();
+                        let plan_work = BotWork::RunPlan {
+                            proposal_id: plan.first_pending_proposal_id.clone(),
+                            revision: candidates.revision.clone(),
+                        };
+                        actions_row = actions_row.child(
+                            Button::new("chat-work-run-plan")
+                                .label(label)
+                                .primary()
+                                .small()
+                                .w_auto()
+                                .disabled(plan_blocked)
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.submit_visible_chat_action(
+                                        plan_bot.clone(),
+                                        label,
+                                        plan_work.clone(),
+                                        cx,
+                                    );
+                                })),
+                        );
+                    }
+
+                    if let Some(open) = &candidates.single_open_ticket {
+                        let cancel_locked = locked_cancels.contains(&open.ticket_id);
+                        let cancel_blocked = action_busy || bot_dirty || cancel_locked;
+                        if bot_dirty && guard_note.is_none() {
+                            guard_note = Some("Bot 设置有未保存修改，请先保存或取消后再取消工单。");
+                        }
+                        let cancel_bot = bot_id.to_owned();
+                        let cancel_work = BotWork::Cancel {
+                            ticket_id: open.ticket_id.clone(),
+                            revision: candidates.revision.clone(),
+                        };
+                        actions_row = actions_row.child(
+                            Button::new("chat-work-cancel")
+                                .label("取消工单")
+                                .danger()
+                                .small()
+                                .w_auto()
+                                .disabled(cancel_blocked)
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.submit_visible_chat_action(
+                                        cancel_bot.clone(),
+                                        "取消工单",
+                                        cancel_work.clone(),
+                                        cx,
+                                    );
+                                })),
+                        );
+                    }
+
+                    dock = dock.child(
+                        div()
+                            .p_2()
+                            .rounded_md()
+                            .bg(palette.surface_muted)
+                            .border_1()
+                            .border_color(if guard_note.is_some() {
+                                palette.warning
+                            } else {
+                                palette.border
+                            })
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(actions_row)
+                            .when_some(guard_note, |col, note| {
+                                col.child(div().text_xs().text_color(palette.warning).child(note))
+                            }),
+                    );
+                }
+            }
+
+            let automate_check = latest_profile
+                .map(|profile| automate_eligibility(profile, &self.state.nodes, bot_dirty));
+            let is_automate_armed = match (&self.automate_authorized, latest_profile) {
+                (Some((auth_bot, auth_rev)), Some(profile)) => {
+                    auth_bot == &profile.bot_id && auth_rev == &profile.revision
+                }
+                _ => false,
+            };
+
+            if is_automate_armed
+                && self.state.connected
+                && !use_direct
+                && let Some(Ok(target)) = &automate_check
+            {
+                let summary = format!(
+                    "项目目录：{} · 目标节点：{} ({}){} · 代理：{} · 模型：{} · 配置版本：{}",
+                    target.cwd,
+                    target.node_name,
+                    short_id(&target.node_id),
+                    if target.node_online {
+                        ""
+                    } else {
+                        "（离线）"
+                    },
+                    target.agent,
+                    target.model.as_deref().unwrap_or("节点默认"),
+                    short_id(&target.revision),
+                );
+                dock = dock.child(
+                    div()
+                        .p_2()
+                        .rounded_md()
+                        .bg(palette.surface_muted)
+                        .border_1()
+                        .border_color(palette.warning)
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(palette.warning)
+                                .child("已显式授权本次自动执行（Ticket 意图，跳过草稿确认；发送后自动关闭）"),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(palette.foreground)
+                                .child(summary),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_wrap()
+                                .justify_end()
+                                .gap_2()
+                                .child(
+                                    Button::new("composer-automate-revoke")
+                                        .label("撤销授权")
+                                        .ghost()
+                                        .small()
+                                        .w_auto()
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.automate_authorized = None;
+                                            cx.notify();
+                                        })),
+                                )
+                                .child(
+                                    Button::new("composer-automate-submit")
+                                        .label("按以上配置自动派发")
+                                        .primary()
+                                        .small()
+                                        .w_auto()
+                                        .disabled(
+                                            !self.state.connected
+                                                || use_direct
+                                                || direct_unsaved
+                                                || changed
+                                                || in_flight
+                                                || is_uncertain
+                                                || empty,
+                                        )
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.submit_authorized_automate(cx);
+                                        })),
+                                ),
+                        ),
+                );
+            }
+
             let status_hint = if use_direct && direct_busy {
                 "正在回复…"
             } else if use_direct {
@@ -2131,7 +2593,7 @@ impl Desktop {
                 "Enter 发送对话 · Shift+Enter 换行"
             };
             let send_disabled = changed
-                || direct_state.is_some_and(|d| d.unsaved)
+                || direct_unsaved
                 || if use_direct {
                     direct_busy || in_flight || empty
                 } else {
@@ -2145,6 +2607,13 @@ impl Desktop {
                 "发送中…"
             } else {
                 "发送"
+            };
+
+            let automate_toggle_target = match (&automate_check, latest_profile) {
+                (Some(Ok(target)), Some(profile)) => {
+                    Some((profile.bot_id.clone(), target.revision.clone()))
+                }
+                _ => None,
             };
 
             dock = dock
@@ -2175,6 +2644,35 @@ impl Desktop {
                                 .flex()
                                 .flex_wrap()
                                 .gap_2()
+                                .when_some(automate_toggle_target, |row, (auto_bot, auto_rev)| {
+                                    row.child(
+                                        Button::new("composer-toggle-automate")
+                                            .label(if is_automate_armed {
+                                                "自动执行（已授权）"
+                                            } else {
+                                                "自动执行"
+                                            })
+                                            .ghost()
+                                            .small()
+                                            .w_auto()
+                                            .selected(is_automate_armed)
+                                            .disabled(
+                                                !self.state.connected
+                                                    || use_direct
+                                                    || direct_unsaved
+                                                    || changed
+                                                    || in_flight
+                                                    || is_uncertain,
+                                            )
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.toggle_automate_authorization(
+                                                    auto_bot.clone(),
+                                                    auto_rev.clone(),
+                                                    cx,
+                                                );
+                                            })),
+                                    )
+                                })
                                 .child(
                                     Button::new("composer-send-ticket-draft")
                                         .label("生成工单草稿")

@@ -18,6 +18,13 @@ def rpc(node, method, **params):
     return json.loads(result.stdout)
 
 
+def rpc_refused(node, method, **params):
+    result = node.cli("call", "--data-dir", str(node.data_dir), "rpc",
+                      json.dumps({"method": method, **params}), check=False)
+    require(result.returncode != 0, f"{method} was unexpectedly accepted")
+    return result
+
+
 def manager_call(owner, *args):
     response = owner.cli("client", *owner.client_args(), *args, input_text="", check=False)
     require(response.returncode == 0, f"manager command {args[0]} failed")
@@ -157,6 +164,10 @@ def run_bot_checks(owner: LinearNode, run_dir: Path, record_check):
     owner.configure_fake_codex(fixture)
     try:
         peer.init()
+        configured = peer.cli("config", "--json", "--data-dir", str(peer.data_dir),
+                              "set", "network.bind", f"127.0.0.1:{peer.port}", input_text="", check=False)
+        require(configured.returncode == 0 and not json.loads(configured.stdout)["restart_required"],
+                "could not isolate peer network.bind on a stopped Node")
         peer.start()
         pair(owner, peer)
         peer.configure_fake_codex(fixture)
@@ -256,8 +267,245 @@ def run_bot_checks(owner: LinearNode, run_dir: Path, record_check):
         owner.verify_linear_log()
         peer.verify_linear_log()
         record_check("approved-remote-ticket-restart-and-follow-up")
+        run_bot_work_checks(owner, peer, run_dir, record_check)
     finally:
         peer.stop()
+
+
+def bot_work_fixture(run_dir: Path) -> Path:
+    binary = run_dir / "bot-work-fixture"
+    binary.write_text("""#!/usr/bin/env python3
+import json, sys, time
+from pathlib import Path
+prompt = sys.stdin.read()
+root = Path(__file__).parent
+if '--dangerously-bypass-approvals-and-sandbox' in sys.argv:
+    if 'EXEC:SLEEP_FOR_CANCEL' in prompt:
+        with (root / 'work-executions').open('a') as log:
+            log.write('cancel-sleep\\n')
+        print(json.dumps({'type': 'turn.started'}), flush=True)
+        time.sleep(30)
+        sys.exit(0)
+    tag = prompt.split('EXEC:', 1)[1].split()[0] if 'EXEC:' in prompt else 'unknown'
+    with (root / 'work-executions').open('a') as log:
+        log.write(tag + '\\n')
+    if tag == 'plan-fail-1':
+        print(json.dumps({'type': 'item.completed', 'item': {'type': 'agent_message', 'text': 'step 1 failed'}}), flush=True)
+        sys.exit(1)
+    reply = f'controlled work ok: {tag}'
+else:
+    assert '--sandbox' in sys.argv and 'read-only' in sys.argv
+    assert '--ephemeral' in sys.argv
+    assert Path.cwd() != root / 'workspace'
+    with (root / 'work-turns').open('a') as log:
+        log.write('turn\\n')
+    plans = {
+        'work-model-only': json.dumps({'reply': 'Drafted without execution.', 'tickets': [
+            {'title': 'Model only', 'prompt': 'EXEC:model-only'}]}),
+        'work-two-pending': json.dumps({'reply': 'Two pending proposals.', 'tickets': [
+            {'title': 'Task A', 'prompt': 'EXEC:task-a'},
+            {'title': 'Task B', 'prompt': 'EXEC:task-b'}]}),
+        'work-plain-confirm': 'Please choose which pending proposal to confirm.',
+        'work-revise-draft': json.dumps({'reply': 'Revised proposal.', 'tickets': [
+            {'title': 'Revised Task A', 'prompt': 'EXEC:revised-a'}]}),
+        'work-plan-ok': json.dumps({'reply': 'Two-step plan.', 'tickets': [
+            {'title': 'Step 1', 'prompt': 'EXEC:plan-step-1'},
+            {'title': 'Step 2', 'prompt': 'EXEC:plan-step-2', 'depends_on': [1]}]}),
+        'work-plan-fail': json.dumps({'reply': 'Failing two-step plan.', 'tickets': [
+            {'title': 'Failing step', 'prompt': 'EXEC:plan-fail-1'},
+            {'title': 'Blocked child', 'prompt': 'EXEC:plan-child-2', 'depends_on': [1]}]}),
+        'work-automate-plan': json.dumps({'reply': 'Automated two-step plan.', 'tickets': [
+            {'title': 'Auto step 1', 'prompt': 'EXEC:auto-step-1'},
+            {'title': 'Auto step 2', 'prompt': 'EXEC:auto-step-2', 'depends_on': [1]}]}),
+        'work-after-auto': json.dumps({'reply': 'Follow-up draft.', 'tickets': [
+            {'title': 'After automate', 'prompt': 'EXEC:after-auto'}]}),
+        'work-cancel-sleep': json.dumps({'reply': 'Starting cancellable task.', 'tickets': [
+            {'title': 'Long running', 'prompt': 'EXEC:SLEEP_FOR_CANCEL'}]}),
+    }
+    matches = [(prompt.rfind(key), key) for key in plans if key in prompt]
+    reply = plans[max(matches)[1]] if matches else 'acknowledged'
+print(json.dumps({'type': 'item.completed', 'item': {'type': 'agent_message', 'text': reply}}))
+""")
+    binary.chmod(stat.S_IRWXU)
+    return binary
+
+
+def run_bot_work_checks(owner: LinearNode, peer: LinearNode, run_dir: Path, record_check):
+    """Verify the Bot work contract with isolated Bots and separate fake-codex counters."""
+    fixture = bot_work_fixture(run_dir)
+    owner.configure_fake_codex(fixture)
+    peer.configure_fake_codex(fixture)
+    turns_file = run_dir / "work-turns"
+    execs_file = run_dir / "work-executions"
+
+    def turn_count() -> int:
+        return len(turns_file.read_text().splitlines()) if turns_file.exists() else 0
+
+    def executions() -> list[str]:
+        return execs_file.read_text().splitlines() if execs_file.exists() else []
+
+    def proposals_of(thread) -> list[dict]:
+        return [p for m in thread["messages"] for p in m["proposals"]]
+
+    def await_bot(node, bid, predicate, label="Bot work state"):
+        def matches():
+            value = rpc(node, "bot_get", bot_id=bid)
+            return value if not value.get("pending") and predicate(value) else None
+        return wait_for_deadline(label, matches, timeout=50)
+
+    def create_bot(call_ref, name, *, bound=True):
+        params = dict(call_ref=call_ref, name=name, instructions="work planner",
+                      project="project-work", memory="work-contract", agent="codex",
+                      cwd=str(owner.workspace) if bound else "")
+        if bound:
+            params["target_node"] = peer.device_id
+        return rpc(owner, "bot_create", **params)
+
+    # 1. Model output alone and phone import never execute.
+    bot1 = create_bot("work-bot-review", "Work reviewer")
+    bid1 = bot1["bot_id"]
+    rpc(owner, "bot_send", bot_id=bid1, call_ref="model-only", content="work-model-only")
+    await_bot(owner, bid1, lambda t: any(m["content"] == "Drafted without execution." for m in t["messages"]))
+    require(executions() == [], "model output alone executed a ticket")
+
+    turns_before_import = turn_count()
+    imported_payload = dict(
+        bot_id=bid1, call_ref="phone-import-1", content="imported task",
+        reply=json.dumps({"reply": "Imported plan", "tickets": [{"title": "Imported", "prompt": "EXEC:imported"}]}),
+    )
+    imported = rpc(owner, "bot_import_turn", **imported_payload)
+    require(imported["stored"] is True, "bot_import_turn did not store turn")
+    require(rpc(owner, "bot_import_turn", **imported_payload)["stored"] is True, "bot_import_turn not idempotent")
+    thread1 = rpc(owner, "bot_get", bot_id=bid1)
+    imported_msgs = [m for m in thread1["messages"] if m.get("call_ref") == "phone-import-1"]
+    require(imported_msgs and all(not m["proposals"] for m in imported_msgs),
+            "phone import created executable proposals")
+    require(turn_count() == turns_before_import and executions() == [],
+            "phone import triggered inference or execution")
+    record_check("bot-work-model-and-import-never-execute")
+
+    # 2. Two pending proposals: plain chat confirmation never executes; dismiss, revise, confirm + idempotent retry.
+    bot2 = create_bot("work-bot-chat", "Work chat")
+    bid2, rev2 = bot2["bot_id"], bot2["revision"]
+    rpc(owner, "bot_send", bot_id=bid2, call_ref="two-pending", content="work-two-pending", intent="ticket")
+    t2 = await_bot(owner, bid2, lambda t: len(proposals_of(t)) == 2)
+    p1, p2 = proposals_of(t2)
+    require(p1["state"] == "pending" and p2["state"] == "pending" and executions() == [],
+            "ticket intent without work executed proposals")
+
+    rpc(owner, "bot_send", bot_id=bid2, call_ref="plain-confirm", content="work-plain-confirm", intent="chat")
+    t2 = await_bot(owner, bid2, lambda t: any(
+        m["content"] == "Please choose which pending proposal to confirm." for m in t["messages"]))
+    require(all(p["state"] == "pending" for p in proposals_of(t2)) and executions() == [],
+            "chat confirmation with two pending proposals executed work")
+
+    rpc_refused(owner, "bot_send", bot_id=bid2, call_ref="ambiguous-confirm", content="确认派发",
+                work={"kind": "confirm", "proposal_id": p1["proposal_id"], "revision": rev2})
+    rpc(owner, "bot_decide", bot_id=bid2, call_ref="dismiss-p2", decision="dismiss",
+        proposal_id=p2["proposal_id"])
+    await_bot(owner, bid2, lambda t: any(
+        p["proposal_id"] == p2["proposal_id"] and p["state"] == "dismissed" for p in proposals_of(t)))
+    require(executions() == [], "dismiss executed work")
+
+    rpc(owner, "bot_send", bot_id=bid2, call_ref="revise-p1", content="work-revise-draft", intent="chat",
+        work={"kind": "revise", "proposal_id": p1["proposal_id"], "revision": rev2})
+    t2 = await_bot(owner, bid2, lambda t: any(
+        p["proposal_id"] == p1["proposal_id"] and p["state"] == "dismissed" for p in proposals_of(t))
+        and any(p["state"] == "pending" and p["draft"]["title"] == "Revised Task A" for p in proposals_of(t)))
+    p3 = next(p for p in proposals_of(t2) if p["state"] == "pending" and p["draft"]["title"] == "Revised Task A")
+    require(executions() == [], "revise executed work")
+
+    confirm_req = dict(bot_id=bid2, call_ref="confirm-p3", content="run revised task", intent="chat",
+                       work={"kind": "confirm", "proposal_id": p3["proposal_id"], "revision": rev2})
+    rpc(owner, "bot_send", **confirm_req)
+    rpc(owner, "bot_send", **confirm_req)
+    await_bot(owner, bid2, lambda t: any(
+        p["proposal_id"] == p3["proposal_id"] and (p.get("ticket") or {}).get("outcome") == "completed"
+        for p in proposals_of(t)))
+    require(executions() == ["revised-a"], f"expected single revised execution, got {executions()}")
+    record_check("bot-work-chat-two-pending-revise-confirm-idempotent")
+
+    # 3. Dependent plan: first succeeds, second runs after success.
+    bot3 = create_bot("work-bot-plan-ok", "Work plan ok")
+    bid3, rev3 = bot3["bot_id"], bot3["revision"]
+    rpc(owner, "bot_send", bot_id=bid3, call_ref="plan-ok", content="work-plan-ok", intent="ticket")
+    t3 = await_bot(owner, bid3, lambda t: len(proposals_of(t)) == 2)
+    s1, s2 = proposals_of(t3)
+    require(s2["draft"].get("depends_on") == [1] and executions() == ["revised-a"],
+            "plan dependencies missing or executed prematurely")
+    run_ok_req = dict(bot_id=bid3, call_ref="run-plan-ok", content="run both steps", intent="chat",
+                      work={"kind": "run_plan", "proposal_id": s1["proposal_id"], "revision": rev3})
+    rpc(owner, "bot_send", **run_ok_req)
+    rpc(owner, "bot_send", **run_ok_req)
+    await_bot(owner, bid3, lambda t: sum(
+        (p.get("ticket") or {}).get("outcome") == "completed" for p in proposals_of(t)) == 2)
+    require(executions() == ["revised-a", "plan-step-1", "plan-step-2"],
+            f"plan did not run step 1 then step 2: {executions()}")
+    record_check("bot-work-plan-first-success-second")
+
+    # 4. Dependent plan: failure stops child.
+    bot4 = create_bot("work-bot-plan-fail", "Work plan fail")
+    bid4, rev4 = bot4["bot_id"], bot4["revision"]
+    rpc(owner, "bot_send", bot_id=bid4, call_ref="plan-fail", content="work-plan-fail", intent="ticket")
+    t4 = await_bot(owner, bid4, lambda t: len(proposals_of(t)) == 2)
+    f1, f2 = proposals_of(t4)
+    rpc(owner, "bot_send", bot_id=bid4, call_ref="run-plan-fail", content="run failing plan", intent="chat",
+        work={"kind": "run_plan", "proposal_id": f1["proposal_id"], "revision": rev4})
+    t4 = await_bot(owner, bid4, lambda t: any(
+        p["proposal_id"] == f1["proposal_id"] and (p.get("ticket") or {}).get("outcome") == "failed"
+        for p in proposals_of(t)))
+    child = next(p for p in proposals_of(t4) if p["proposal_id"] == f2["proposal_id"])
+    require(not child.get("ticket_id") and executions() == ["revised-a", "plan-step-1", "plan-step-2", "plan-fail-1"],
+            f"failed parent did not stop child: {executions()}")
+    record_check("bot-work-plan-failure-stops-child")
+
+    # 5. Automate one-shot explicit authorization + cancel open ticket + unbound/target mismatch blocks.
+    bot5 = create_bot("work-bot-auto", "Work automate")
+    bid5, rev5 = bot5["bot_id"], bot5["revision"]
+    rpc_refused(owner, "bot_send", bot_id=bid5, call_ref="auto-chat-refused", content="work-automate-plan",
+                intent="chat", work={"kind": "automate", "revision": rev5})
+    auto_req = dict(bot_id=bid5, call_ref="auto-plan", content="work-automate-plan", intent="ticket",
+                    work={"kind": "automate", "revision": rev5})
+    rpc(owner, "bot_send", **auto_req)
+    rpc(owner, "bot_send", **auto_req)
+    await_bot(owner, bid5, lambda t: sum(
+        (p.get("ticket") or {}).get("outcome") == "completed" for p in proposals_of(t)) == 2)
+    require(executions() == ["revised-a", "plan-step-1", "plan-step-2", "plan-fail-1", "auto-step-1", "auto-step-2"],
+            f"automate plan did not execute once in order: {executions()}")
+
+    rpc(owner, "bot_send", bot_id=bid5, call_ref="after-auto", content="work-after-auto", intent="ticket")
+    t5 = await_bot(owner, bid5, lambda t: any(
+        p["state"] == "pending" and p["draft"]["title"] == "After automate" for p in proposals_of(t)))
+    after_p = next(p for p in proposals_of(t5) if p["draft"]["title"] == "After automate")
+    require(executions() == ["revised-a", "plan-step-1", "plan-step-2", "plan-fail-1", "auto-step-1", "auto-step-2"],
+            "automate authorization persisted past one-shot turn")
+
+    rpc(owner, "bot_send", bot_id=bid5, call_ref="start-cancel", content="work-cancel-sleep", intent="ticket",
+        work={"kind": "automate", "revision": rev5})
+    t5 = await_bot(owner, bid5, lambda t: any(
+        p["draft"]["title"] == "Long running" and (p.get("ticket") or {}).get("state") == "open" for p in proposals_of(t)))
+    cancel_tid = next(p["ticket_id"] for p in proposals_of(t5) if p["draft"]["title"] == "Long running")
+    rpc(owner, "bot_send", bot_id=bid5, call_ref="cancel-open", content="stop long task", intent="chat",
+        work={"kind": "cancel", "ticket_id": cancel_tid, "revision": rev5})
+    wait_for_deadline("Bot work cancel terminal", lambda: (
+        rpc(owner, "ticket_get", ticket_id=cancel_tid)["state"] == "cancelled"), timeout=30)
+
+    unbound = create_bot("work-bot-unbound", "Work unbound", bound=False)
+    execs_before_blocks = executions()
+    rpc_refused(owner, "bot_send", bot_id=unbound["bot_id"], call_ref="unbound-auto",
+                content="work-after-auto", intent="ticket",
+                work={"kind": "automate", "revision": unbound["revision"]})
+    rpc(owner, "bot_update", bot_id=bid5, revision=rev5, call_ref="rebind-bot5",
+        name=bot5["name"], instructions=bot5["instructions"], memory=bot5["memory"],
+        project=bot5["project"], agent=bot5["agent"], target_node=owner.device_id, cwd=bot5["cwd"])
+    rpc_refused(owner, "bot_send", bot_id=bid5, call_ref="stale-auto", content="work-after-auto",
+                intent="ticket", work={"kind": "automate", "revision": rev5})
+    rpc_refused(owner, "bot_send", bot_id=bid5, call_ref="stale-confirm", content="confirm stale",
+                intent="chat", work={"kind": "confirm", "proposal_id": after_p["proposal_id"], "revision": rev5})
+    require(executions() == execs_before_blocks, "blocked work calls unexpectedly executed a ticket")
+    owner.verify_linear_log()
+    peer.verify_linear_log()
+    record_check("bot-work-automate-cancel-and-target-mismatch-blocks")
 
 
 def run_discovery_checks(binary, core_binary, workspace, run_dir, record_check):

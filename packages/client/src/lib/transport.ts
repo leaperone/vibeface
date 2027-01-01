@@ -1,6 +1,7 @@
 import type { SecureApi, SecureChannel, SecureHandshake } from '../secure-api.ts'
 import type { ConnectionEntry, PublicIdentity, RelayGrant } from './node.ts'
 import { parseHttpOrigin } from './origin.ts'
+import publicBootstrap from '../../../../config/public-bootstrap.json' with { type: 'json' }
 
 export type DeviceChannel = {
   deviceId: string
@@ -63,6 +64,9 @@ const decoder = new TextDecoder('utf-8', { fatal: true })
 const devicePattern = /^[a-f0-9]{64}$/
 const ipPort = /^(\d{1,3}(\.\d{1,3}){3}|\[[0-9a-fA-F:.]+\]):\d{1,5}$/
 const prologue = encoder.encode('vibeface:client:v1')
+const OFFICIAL_APP_ORIGIN = 'https://app.vibeface.dev'
+const OFFICIAL_BOOTSTRAP_ORIGIN = parseHttpOrigin(publicBootstrap.gateway_url)?.origin ?? null
+const nativeGatewayOrigin = (endpoint: string) => endpoint === OFFICIAL_BOOTSTRAP_ORIGIN ? OFFICIAL_APP_ORIGIN : endpoint
 /** Frames from the secure module go to the socket as they are; DOM typings want an ArrayBuffer-backed view. */
 const frame = (bytes: Uint8Array) => bytes as Uint8Array<ArrayBuffer>
 /** The page this code runs in, if any; a phone app has none. */
@@ -178,12 +182,12 @@ function inbox(signal: AbortSignal | undefined, timeoutMs: number, onClose: (err
 }
 
 /** A WebSocket to a Gateway, which forwards to the Node `connect` names, or to the local page's own Node. */
-async function socketCarrier(url: string, connect: string | null, signal: AbortSignal | undefined, onClose: (error: Error) => void, timeoutMs: number, onQueued?: (position: number) => void): Promise<Carrier> {
-  // React Native sends its default native Origin; the public Node only allows the official app origin. Browsers set Origin
-  // themselves, and Chrome fails the handshake when given the third argument.
+async function socketCarrier(url: string, connect: string | null, nativeOrigin: string | null, signal: AbortSignal | undefined, onClose: (error: Error) => void, timeoutMs: number, onQueued?: (position: number) => void): Promise<Carrier> {
+  // React Native sends its default native Origin unless given one; browsers set Origin themselves, and Chrome fails
+  // the handshake when given the third argument.
   const WebSocketWithOptions = WebSocket as unknown as new (url: string, protocols?: string | string[], options?: unknown) => WebSocket
   const native = (globalThis as { navigator?: { product?: string } }).navigator?.product === 'ReactNative'
-  const socket = native ? new WebSocketWithOptions(url, undefined, { headers: { origin: 'https://app.vibeface.dev' } }) : new WebSocket(url)
+  const socket = native && nativeOrigin !== null ? new WebSocketWithOptions(url, undefined, { headers: { origin: nativeOrigin } }) : new WebSocket(url)
   socket.binaryType = 'arraybuffer'
   const frames = inbox(signal, timeoutMs, onClose, () => socket.close(), onQueued)
   socket.addEventListener('message', (event: MessageEvent) => {
@@ -335,7 +339,9 @@ export function createTransport(secure: SecureApi, keys: DeviceKeys, dialLan?: L
     }
     const url = new URL(entry.kind === 'local' ? '/api/local/ws' : '/api/client', endpoint)
     url.protocol = url.protocol === 'https:' ? 'wss:' : 'ws:'
-    return socketCarrier(url.href, entry.kind === 'local' ? null : JSON.stringify({ type: 'connect', target }), signal, onClose, timeoutMs, onQueued)
+    const connect = entry.kind === 'local' ? null : JSON.stringify({ type: 'connect', target })
+    const nativeOrigin = entry.kind === 'gateway' ? nativeGatewayOrigin(endpoint) : null
+    return socketCarrier(url.href, connect, nativeOrigin, signal, onClose, timeoutMs, onQueued)
   }
 
   /**

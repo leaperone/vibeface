@@ -1,3 +1,5 @@
+import { changeAgent, changeTarget } from '@vibeface/client/execution-target.ts'
+import { ProjectPicker } from '@/features/bots/project-picker'
 import { Button } from '@/components/arc/button'
 import { Skeleton } from '@/components/arc/feedback'
 import { Input } from '@/components/arc/input'
@@ -375,7 +377,11 @@ export default function TicketsScreen() {
               onChange={(next) => {
                 if (guarded) return
                 setCreateError(null)
+                const updated = changeTarget({ target_node: targetNode, cwd, agent, model }, next, nodes)
                 setTargetNode(next)
+                setCwd(updated.cwd)
+                setAgent(updated.agent)
+                setModel(updated.model)
               }}
               disabled={guarded}
               refreshing={loading}
@@ -390,6 +396,7 @@ export default function TicketsScreen() {
                 onChange={(next) => {
                   if (guarded) return
                   setCreateError(null)
+                  setModel(changeAgent({ agent, cwd, model }, next).model)
                   setAgent(next)
                 }}
                 disabled={guarded}
@@ -420,6 +427,9 @@ export default function TicketsScreen() {
               }}
               editable={!guarded}
             />
+
+            <ProjectPicker key={displayTargetNode} nodes={nodes} target={displayTargetNode} cwd={displayCwd}
+              disabled={guarded} onSelect={path => { setCreateError(null); setCwd(path) }} />
 
             <Textarea
               placeholder="任务说明"

@@ -209,6 +209,7 @@ export function proposalDraftForReview(
 
 function cloneTicketDraft(draft: TicketDraft): TicketDraft {
   return {
+    ...(draft.depends_on?.length ? { depends_on: [...draft.depends_on] } : {}),
     title: draft.title,
     prompt: draft.prompt,
     cwd: draft.cwd,
@@ -606,7 +607,7 @@ export interface BotsStore {
   setDraftIntent(botId: string, intent: BotSendIntent): void
   clearSendError(botId: string): void
   reconcileSend(botId: string): Promise<'applied' | 'not_found' | 'failed'>
-  sendMessage(botId: string): Promise<BotThread | null>
+  sendMessage(botId: string, work?: BotSendInput['work']): Promise<BotThread | null>
   decideProposal(
     botId: string,
     proposalId: string,
@@ -1732,7 +1733,7 @@ export function createBotsStore(options: BotsStoreOptions = {}): BotsStore {
     }))
   }
 
-  async function sendMessage(botId: string): Promise<BotThread | null> {
+  async function sendMessage(botId: string, work?: BotSendInput['work']): Promise<BotThread | null> {
     const active = transport
     const epoch = sessionEpoch
     if (!active || !active.isCurrent()) {
@@ -1769,6 +1770,7 @@ export function createBotsStore(options: BotsStoreOptions = {}): BotsStore {
         content,
         call_ref: nextCallRef(),
         intent: current.intent,
+        ...(work ? { work: { ...work } } : {}),
       }
     }
 

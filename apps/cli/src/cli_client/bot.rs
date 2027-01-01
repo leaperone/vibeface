@@ -245,6 +245,7 @@ fn build_send_request(
     call_ref: Option<String>,
 ) -> Result<BotSendRequest> {
     let req = BotSendRequest {
+        work: None,
         bot_id,
         content,
         call_ref: resolve_call_ref(call_ref)?,
@@ -277,6 +278,7 @@ fn build_decide_request(
             let target_node =
                 Some(target_node.context("--target-node is required when --decision dispatch")?);
             Some(TicketDraft {
+                depends_on: Vec::new(),
                 title,
                 prompt,
                 cwd,

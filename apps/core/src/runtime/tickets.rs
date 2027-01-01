@@ -117,6 +117,31 @@ fn resolve_execution_provider(node: &Runtime, requested: Option<&str>) -> Result
     Ok((provider, bin, model, env))
 }
 
+// Compare the spelling reviewed by the user, without resolving it again through a
+// symlink that may have changed between approval and execution.
+fn reviewed_directory(canonical: &std::path::Path, reviewed: &str) -> bool {
+    let path = std::path::Path::new(reviewed);
+    if canonical == path {
+        return true;
+    }
+    #[cfg(windows)]
+    if let Some(full) = canonical.to_str() {
+        if let Some(share) = full.strip_prefix(r"\\?\UNC\") {
+            return path == std::path::Path::new(&format!(r"\\{share}"));
+        }
+        if let Some(drive) = full.strip_prefix(r"\\?\") {
+            return path == std::path::Path::new(drive);
+        }
+    }
+    #[cfg(target_os = "macos")]
+    if path.starts_with("/tmp") || path.starts_with("/var") || path.starts_with("/etc") {
+        return path
+            .strip_prefix("/")
+            .is_ok_and(|rest| canonical == std::path::Path::new("/private").join(rest));
+    }
+    false
+}
+
 fn validate_root_cwd(node: &Runtime, raw_cwd: &str) -> Result<PathBuf> {
     let path = PathBuf::from(raw_cwd);
     ensure!(path.is_absolute(), "cwd must be an absolute path");
@@ -152,9 +177,34 @@ fn ticket_write_reply(
 }
 
 impl Runtime {
-    pub(super) fn check_draft_target(&self, cwd: &str, agent: &str) -> Result<()> {
-        validate_root_cwd(self, cwd)?;
-        resolve_execution_provider(self, Some(agent))?;
+    pub(super) async fn check_bot_target(
+        &self,
+        cwd: &str,
+        agent: &str,
+        model: Option<&str>,
+        bound: Option<&str>,
+    ) -> Result<()> {
+        let canonical = validate_root_cwd(self, cwd)?;
+        if let Some(path) = bound {
+            ensure!(
+                reviewed_directory(&canonical, path),
+                "bound project directory changed"
+            );
+        }
+        let (provider, _, default, _) = resolve_execution_provider(self, Some(agent))?;
+        self.check_ticket_provider(provider, model.or(default.as_deref()))
+            .await
+    }
+
+    async fn check_ticket_provider(&self, provider: Provider, model: Option<&str>) -> Result<()> {
+        let name = model.unwrap_or_default();
+        if !name.is_empty() {
+            validate_model(name)?;
+        }
+        ensure!(
+            self.provider_readiness(provider, name).await.can_attempt(),
+            "execution provider or selected model unavailable"
+        );
         Ok(())
     }
 
@@ -268,6 +318,12 @@ impl Runtime {
             "ticket isolation is unavailable; no execution was started"
         );
         let cwd = validate_root_cwd(self, &params.cwd)?;
+        if call_ref.starts_with("dispatch-proposal-") {
+            ensure!(
+                reviewed_directory(&cwd, &params.cwd),
+                "reviewed project directory changed"
+            );
+        }
         let (provider, bin, default_model, env) =
             resolve_execution_provider(self, params.agent.as_deref())?;
         let model = params
@@ -277,9 +333,8 @@ impl Runtime {
             .filter(|m| !m.is_empty())
             .map(str::to_owned)
             .or(default_model);
-        if let Some(m) = &model {
-            validate_model(m)?;
-        }
+        self.check_ticket_provider(provider, model.as_deref())
+            .await?;
 
         let body = EntryBody::TicketCreated {
             ticket_id: ticket_id.clone(),
@@ -987,6 +1042,25 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn project_aliases_do_not_authorize_a_different_directory() {
+        use std::path::Path;
+        assert!(!reviewed_directory(
+            Path::new("/root/project-b"),
+            "/root/project-a"
+        ));
+        #[cfg(windows)]
+        assert!(reviewed_directory(
+            Path::new(r"\\?\C:\work\repo"),
+            r"C:\work\repo"
+        ));
+        #[cfg(target_os = "macos")]
+        assert!(reviewed_directory(
+            Path::new("/private/tmp/repo"),
+            "/tmp/repo"
+        ));
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn interrupted_bot_handoff_only_runs_once_after_explicit_continuation() -> Result<()> {
@@ -1002,6 +1076,9 @@ mod tests {
             &fake,
             r#"#!/bin/sh
 cat >/dev/null
+case "$*" in
+  *--ephemeral*) echo '{"type":"item.completed","item":{"type":"agent_message","text":"{\"reply\":\"Review\",\"tickets\":[{\"title\":\"Build\",\"prompt\":\"build\"}]}"}}'; exit 0 ;;
+esac
 echo started >> attempts
 echo '{"type":"item.completed","item":{"type":"agent_message","text":"compiled"}}'
 "#,
