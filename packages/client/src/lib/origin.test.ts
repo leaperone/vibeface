@@ -198,3 +198,32 @@ test('transport revalidates unparsed entries before any browser socket or native
     }
   }
 })
+
+test('native WebSockets use the member gateway origin and keep the official app origin for the public gateway', async () => {
+  const previous = Object.getOwnPropertyDescriptor(globalThis, 'navigator')
+  const socket = Object.getOwnPropertyDescriptor(globalThis, 'WebSocket')
+  const reached = new Error('WebSocket constructor reached')
+  const keys: DeviceKeys = { load: async () => ({ deviceId: b }), remove: async () => {}, sign: async () => 'signature' }
+  const transport = createTransport({} as SecureApi, keys)
+  const calls: unknown[][] = []
+  try {
+    Object.defineProperty(globalThis, 'WebSocket', { configurable: true, value: class {
+      constructor(...args: unknown[]) { calls.push(args); throw reached }
+    } })
+    const dial = (address: string) => assert.rejects(transport.connectDevice({ kind: 'gateway', address, device_id: a }), reached)
+    Object.defineProperty(globalThis, 'navigator', { configurable: true, value: { product: 'ReactNative' } })
+    for (const address of ['http://127.0.0.1:4790', 'http://192.168.1.42:8734', 'HTTPS://NODE.EXAMPLE:443/', PUBLIC_GATEWAY]) {
+      await dial(address)
+      const origin = address === PUBLIC_GATEWAY ? APP_ORIGIN : new URL(address).origin
+      assert.deepEqual(calls.at(-1)?.slice(1), [undefined, { headers: { origin } }])
+    }
+    Object.defineProperty(globalThis, 'navigator', { configurable: true, value: { product: 'Gecko' } })
+    await dial('https://node.example')
+    assert.deepEqual(calls.at(-1), ['wss://node.example/api/client'])
+  } finally {
+    if (previous) Object.defineProperty(globalThis, 'navigator', previous)
+    else Reflect.deleteProperty(globalThis, 'navigator')
+    if (socket) Object.defineProperty(globalThis, 'WebSocket', socket)
+    else Reflect.deleteProperty(globalThis, 'WebSocket')
+  }
+})

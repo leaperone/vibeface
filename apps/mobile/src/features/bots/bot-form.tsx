@@ -1,3 +1,5 @@
+import { changeAgent, changeTarget } from '@vibeface/client/execution-target.ts'
+import { ProjectPicker } from '@/features/bots/project-picker'
 import { Button } from '@/components/arc/button'
 import { Input } from '@/components/arc/input'
 import { Segmented } from '@/components/arc/segmented'
@@ -213,7 +215,9 @@ export function MobileBotForm({
     if (fieldsLocked) return
     setDirty(true)
     setValidationError(null)
-    const next = { ...values, [key]: value }
+    const next = key === 'target_node' ? changeTarget(values, value, nodes)
+      : key === 'agent' && value !== null ? changeAgent(values, value)
+      : { ...values, [key]: value }
     setValues(next)
     onEditDraft?.({ values: next, revision: baseRevision })
   }
@@ -436,6 +440,8 @@ export function MobileBotForm({
               onChangeText={(text) => patch('cwd', text)}
               editable={!fieldsLocked}
             />
+            <ProjectPicker key={values.target_node} nodes={nodes} target={values.target_node} cwd={values.cwd}
+              disabled={fieldsLocked} onSelect={path => patch('cwd', path)} />
           </View>
 
         </>

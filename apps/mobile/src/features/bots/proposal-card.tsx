@@ -1,3 +1,5 @@
+import { changeAgent, changeTarget } from '@vibeface/client/execution-target.ts'
+import { ProjectPicker } from '@/features/bots/project-picker'
 import { Button } from '@/components/arc/button'
 import { Input } from '@/components/arc/input'
 import { Segmented } from '@/components/arc/segmented'
@@ -561,7 +563,7 @@ export function MobileProposalCard({
             onChange={(target_node) => {
               if (fieldsLocked) return
               setValidationError(null)
-              setDraft((prev) => ({ ...prev, target_node }))
+              setDraft(prev => changeTarget(prev, target_node, nodes))
             }}
             disabled={fieldsLocked}
             refreshing={nodesLoading}
@@ -577,7 +579,7 @@ export function MobileProposalCard({
               onChange={(agent) => {
                 if (fieldsLocked) return
                 setValidationError(null)
-                setDraft((prev) => ({ ...prev, agent }))
+                setDraft(prev => changeAgent(prev, agent))
               }}
               disabled={fieldsLocked}
             />
@@ -601,6 +603,9 @@ export function MobileProposalCard({
               editable={!fieldsLocked}
             />
           </View>
+
+          <ProjectPicker key={draft.target_node} nodes={nodes} target={draft.target_node} cwd={draft.cwd}
+            disabled={fieldsLocked} onSelect={cwd => { setValidationError(null); setDraft(prev => ({ ...prev, cwd })) }} />
 
           <View className="gap-2">
             <Text className="text-xs text-secondary">模型（可选，留空用节点默认）</Text>

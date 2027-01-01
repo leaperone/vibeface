@@ -2,6 +2,7 @@
 // All wire payloads use snake_case JSON over the existing rpc(method, params) transport
 // and never carry model API keys or external credentials.
 
+import { targetProblem } from './execution-target.ts'
 import { humanError } from './lib/errors.ts'
 import { isRecord, messageOf } from './lib/node.ts'
 import type { NodeInfo } from './nodes.ts'
@@ -603,7 +604,7 @@ export function validateDispatchDraft(draft: TicketDraft, nodes: readonly NodeIn
   if (agentError) return agentError
   const cwdError = validateAbsoluteCwd(draft.cwd)
   if (cwdError) return cwdError
-  return null
+  return targetProblem(draft, nodes)
 }
 
 export interface BotFormEditableFields {
