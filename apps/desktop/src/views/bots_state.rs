@@ -789,7 +789,7 @@ pub fn automate_eligibility(
             .filter_map(|v| v.as_str().map(str::trim))
             .filter(|s| !s.is_empty())
             .collect();
-        if !names.is_empty() && !names.iter().any(|&n| n == m.as_str()) {
+        if !names.is_empty() && !names.contains(&m.as_str()) {
             return Err(format!(
                 "目标节点不支持模型「{m}」，请更换模型或留空后再启用自动执行。"
             ));

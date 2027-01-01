@@ -1797,6 +1797,11 @@ impl Desktop {
                         return;
                     }
                 }
+            } else if crate::views::bots_state::parse_exact_chat_work_command(&content).is_some() {
+                self.notice = Some("请先刷新对话，核对工单状态后再操作。".into());
+                self.notice_is_error = true;
+                cx.notify();
+                return;
             } else {
                 None
             }

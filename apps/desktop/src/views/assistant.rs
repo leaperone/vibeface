@@ -1208,15 +1208,15 @@ impl Desktop {
             proposal_id: pid.clone(),
         };
         let write_status = self.state.writes.get(&write_key);
-        let step_prefix = (total_proposals > 1)
-            .then(|| {
-                format!(
-                    "第 {} 步 / 共 {} 步 · ",
-                    proposal_index + 1,
-                    total_proposals
-                )
-            })
-            .unwrap_or_default();
+        let step_prefix = if total_proposals > 1 {
+            format!(
+                "第 {} 步 / 共 {} 步 · ",
+                proposal_index + 1,
+                total_proposals
+            )
+        } else {
+            String::new()
+        };
         let dep_banner = format_proposal_dependencies(deps);
         let deps_satisfied = deps.iter().all(|d| d.satisfied);
 
