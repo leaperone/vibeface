@@ -46,6 +46,8 @@ CHECKS = (
     ("scripts/checksum.py", "--self-test"),
     ("scripts/android_signing.py", "--self-test"),
     ("scripts/ios_device.py", "--self-test"),
+    ("scripts/ios_signing.py", "--self-test"),
+    ("scripts/test_mobile_test.py",),
     ("scripts/offline-docs.py", "--self-test"),
     ("node", "--test", "contracts/delivery/local-evm-fixture.test.mjs"),
 )

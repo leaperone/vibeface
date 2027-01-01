@@ -109,19 +109,7 @@ with open(sys.argv[1]) as source:
 subprocess.run(['security', 'list-keychains', '-d', 'user', '-s', sys.argv[2], *old], check=True)
 PY
   security find-identity -v -p codesigning "$keychain" > "$private/identities.txt"
-  identity="$(python3 - "$private/identities.txt" "$profile_data" <<'PY'
-import json, re, sys
-with open(sys.argv[1]) as source:
-    identities = source.read()
-pair = json.loads(sys.argv[2])
-for fingerprint, team in re.findall(r'^\s*\d+\) ([A-Fa-f0-9]{40}) "Apple Distribution:.* \(([A-Z0-9]{10})\)"$', identities, re.M):
-    if team == pair['team'] and fingerprint.upper() in pair['certificates']:
-        print(fingerprint.upper())
-        break
-else:
-    raise SystemExit('P12 has no Apple Distribution identity allowed by both target profiles')
-PY
-)"
+  identity="$(python3 -B "$root/scripts/ios_signing.py" --identity "$private/identities.txt" "$profile_data")"
   mkdir -p "$provisioning_dir"
   for target in app share; do
     if [[ "$target" == app ]]; then profile_uuid="$app_uuid"; else profile_uuid="$share_uuid"; fi

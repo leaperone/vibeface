@@ -5,6 +5,7 @@ on:
     inputs:
       publish: {type: boolean, default: false}
       android_signed: {type: boolean, default: false}
+      internal_version_code: {type: string, default: ''}
       version:
         required: true
         type: string
@@ -34,6 +35,13 @@ jobs:
     outputs:
       artifact_id: ${{ steps.upload.outputs.artifact-id }}
     steps:
+      - name: Reject untrusted internal builds
+        if: >-
+          inputs.internal_version_code != '' && (
+            inputs.publish || !inputs.android_signed || github.event_name != 'workflow_dispatch' ||
+            github.workflow_ref != 'leaperone/vibeface/.github/workflows/release-mobile-test.yml@refs/heads/main' ||
+            github.ref != 'refs/heads/main' || inputs.source_sha != github.sha)
+        run: exit 1
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with: {ref: "${{ inputs.source_sha }}", persist-credentials: false}
       - uses: ./.github/actions/setup-rust
@@ -62,6 +70,11 @@ jobs:
           test "$mobile_version" = "$VERSION"
           echo "VERSION=$mobile_version" >> "$GITHUB_ENV"
           python3 -B scripts/run-delivery-live.py --verify-source-commit "$SOURCE_SHA"
+      - name: Apply internal Android versionCode
+        if: inputs.internal_version_code != ''
+        env:
+          INTERNAL_VERSION_CODE: ${{ inputs.internal_version_code }}
+        run: python3 -B scripts/mobile_test.py android
       - name: Build release APK
         working-directory: apps/mobile
         run: |
@@ -70,7 +83,12 @@ jobs:
           bash "$GITHUB_WORKSPACE/scripts/build-mobile-gradle.sh" :lan-browser:testDebugUnitTest --tests one.leaper.vibeface.lanbrowser.DiscoveryLifetimeTest --build-cache
           bash "$GITHUB_WORKSPACE/scripts/build-mobile-gradle.sh" assembleRelease --build-cache -PreactNativeArchitectures=arm64-v8a,x86_64
       - name: Sign and verify the release APK
-        if: inputs.publish && inputs.android_signed
+        id: sign
+        if: >-
+          inputs.android_signed && (
+            (inputs.publish && inputs.internal_version_code == '') ||
+            (!inputs.publish && inputs.internal_version_code != '' && github.event_name == 'workflow_dispatch' && github.workflow_ref == 'leaperone/vibeface/.github/workflows/release-mobile-test.yml@refs/heads/main' && github.ref == 'refs/heads/main' && inputs.source_sha == github.sha)
+          )
         env:
           ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
           ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
@@ -82,10 +100,11 @@ jobs:
           python3 -B scripts/android_signing.py apps/mobile/android/app/build/outputs/apk/release/app-release.apk --output ".artifacts/android/vibeface-${VERSION#v}-android.apk"
       - name: Package APK and checksum
         env:
-          PUBLISH: ${{ inputs.publish }}
-          ANDROID_SIGNED: ${{ inputs.android_signed }}
+          SIGNED_STEP_OUTCOME: ${{ steps.sign.outcome }}
+          INTERNAL_VERSION_CODE: ${{ inputs.internal_version_code }}
         run: |
-          if [[ "$PUBLISH" == false || "$ANDROID_SIGNED" == false ]]; then
+          if [[ "$SIGNED_STEP_OUTCOME" != "success" ]]; then
+            test -z "$INTERNAL_VERSION_CODE" || { echo 'Internal APK was not signed' >&2; exit 1; }
             mkdir -p .artifacts/android
             cp apps/mobile/android/app/build/outputs/apk/release/app-release.apk ".artifacts/android/vibeface-${VERSION#v}-android.apk"
           fi
@@ -98,3 +117,9 @@ jobs:
           name: android-release-${{ inputs.source_sha }}-${{ github.run_attempt }}
           path: .artifacts/android/*
           if-no-files-found: error
+      - name: Report the signed internal APK independently
+        if: inputs.internal_version_code != ''
+        env:
+          ARTIFACT_URL: ${{ steps.upload.outputs.artifact-url }}
+          VERSION_CODE: ${{ inputs.internal_version_code }}
+        run: echo "Verified Android APK ($VERSION_CODE) for $GITHUB_SHA - $ARTIFACT_URL" >> "$GITHUB_STEP_SUMMARY"

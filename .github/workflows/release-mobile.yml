@@ -86,7 +86,11 @@ jobs:
       runner: ${{ endsWith(github.triggering_actor, '[bot]') && contains(needs.identity.outputs.version, '-hourly.') && 'macos-26' || (inputs.macos_mode == 'github' && 'macos-26' || (inputs.macos_mode == 'local-runner' && 'local-macos' || (inputs.macos_mode == 'local-upload' && 'ubuntu-24.04' || 'hayabuild-macos'))) }}
       local_macos_url: ${{ github.event_name == 'workflow_dispatch' && inputs.macos_mode == 'local-upload' && !(endsWith(github.triggering_actor, '[bot]') && contains(needs.identity.outputs.version, '-hourly.')) && inputs.local_macos_url || '' }}
       local_macos_sha256: ${{ github.event_name == 'workflow_dispatch' && inputs.macos_mode == 'local-upload' && !(endsWith(github.triggering_actor, '[bot]') && contains(needs.identity.outputs.version, '-hourly.')) && inputs.local_macos_sha256 || '' }}
-    secrets: inherit
+    secrets:
+      IOS_CERTIFICATE_P12_BASE64: ${{ needs.identity.outputs.publish == 'true' && secrets.IOS_CERTIFICATE_P12_BASE64 || '' }}
+      IOS_CERTIFICATE_PASSWORD: ${{ needs.identity.outputs.publish == 'true' && secrets.IOS_CERTIFICATE_PASSWORD || '' }}
+      IOS_PROVISIONING_PROFILE_BASE64: ${{ needs.identity.outputs.publish == 'true' && secrets.IOS_PROVISIONING_PROFILE_BASE64 || '' }}
+      IOS_SHARE_PROVISIONING_PROFILE_BASE64: ${{ needs.identity.outputs.publish == 'true' && secrets.IOS_SHARE_PROVISIONING_PROFILE_BASE64 || '' }}
   collect:
     needs: [identity, android, ios]
     uses: ./.github/workflows/release-collect.yml
