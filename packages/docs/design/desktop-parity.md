@@ -86,6 +86,7 @@
 | leftover memory editor / setup-on-manager copy | 共享记忆编辑取消、字段、查明回执、版本行，以及新建 Bot 在管理设备上设置 | 不适用：TS 客户端内部重构；桌面 GPUI 文案不抽 TS↔Rust 层 |
 | leftover speaker/context/history copy | 共享另一 Bot 回退名、上下文指纹行、历史读取按钮 | 不适用：TS 客户端内部重构；桌面 GPUI 文案不抽 TS↔Rust 层 |
 | leftover ticket submission copy | 共享工单离线/对账/锁定派发文案与 Web 节点选项 | 不适用：TS 客户端内部重构；桌面 GPUI 文案不抽 TS↔Rust 层 |
+| leftover web work helpers | Web 接上已抽出的 `resolveWork` / `changeTarget` / `prerequisiteHint` | 不适用：桌面已有 `resolve_chat_work_action`；不抽 TS↔Rust 文案层 |
 
 ### 不适用
 

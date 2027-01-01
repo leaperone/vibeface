@@ -34,7 +34,7 @@ import { storage } from '@/platform/storage'
 import type { Mood } from '@vibeface/client/avatar/face.ts'
 import { moodOf } from '@vibeface/client/avatar/mood.ts'
 import { activeDraftTarget, draftNeedsConfirmation, nodeCanReply, phoneReplies, sameDraftTarget, type DraftTarget } from '@vibeface/client/bot-history.ts'
-import { prerequisiteHint, resolveWork } from '@vibeface/client/bot-work.ts'
+import { prerequisiteHint, resolveWork, workCopy } from '@vibeface/client/bot-work.ts'
 import { executionTarget } from '@vibeface/client/execution-target.ts'
 import { BOT_AGENT_LABELS, isBotAgent, type BotMessage, type BotWork, type TicketDraft } from '@vibeface/client/bots.ts'
 import { useBots } from '@vibeface/client/bots-context.tsx'
@@ -323,10 +323,10 @@ function BotConversation({ botId, scopeKey, pinScope }: { botId: string; scopeKe
       })
       if (resolved) {
         if ('problem' in resolved) return Alert.alert('工单操作', resolved.problem)
-        if (local?.pending) return Alert.alert('工单操作', '请先将手机对话同步到节点。')
+        if (local?.pending) return Alert.alert('工单操作', workCopy.syncFirst)
         if (direct || local?.draftTarget?.kind === 'phone') {
           const generation = focusGeneration.current
-          Alert.alert('交给节点处理工单？', '只将这条指令交给节点，不切换聊天服务。', [
+          Alert.alert(workCopy.handoffTitle, workCopy.handoffBody, [
             { text: '取消', style: 'cancel' },
             { text: '继续', onPress: () => {
               if (generation === focusGeneration.current && ready?.isCurrent() && phone?.history.view(botId).draft === composer.text && store.getState().connected) {
@@ -817,9 +817,7 @@ function BotConversation({ botId, scopeKey, pinScope }: { botId: string; scopeKe
 
                         {message.proposals.some(p => p.state === 'pending') ? (
                           <Text className="text-xs text-secondary">
-                            {message.proposals.length > 1
-                              ? '按下方顺序编号。发送“确认执行计划”可按依赖派发同项目的全部步骤。'
-                              : '可回复“确认派发”“修改草稿…”或“取消草稿”。'}
+                            {message.proposals.length > 1 ? workCopy.planHint : workCopy.draftHint}
                           </Text>
                         ) : null}
                         {message.proposals.map((proposal) => {

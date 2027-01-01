@@ -4,9 +4,11 @@ import {
   nodeCanReply,
   phoneReplies,
 } from '@vibeface/client/bot-history.ts'
+import { prerequisiteHint, resolveWork, workCopy } from '@vibeface/client/bot-work.ts'
 import {
   resolveTargetNode,
   type BotSendIntent,
+  type BotWork,
   type TicketDraft,
 } from '@vibeface/client/bots.ts'
 import { useBots } from '@vibeface/client/bots-context.tsx'
@@ -318,12 +320,12 @@ export function BotsHome() {
     }
   }
 
-  async function submitComposerSend() {
+  async function submitComposerSend(work?: BotWork) {
     if (!activeBot || !canSendNow || sendInFlightRef.current) return
     const id = activeBot.bot_id
     sendInFlightRef.current = true
     try {
-      if (direct) {
+      if (direct && !work) {
         if (await directBots?.history.send(activeBot, thread, directBots.askDirect)) scrollToLatest('smooth')
         return
       }
@@ -334,7 +336,7 @@ export function BotsHome() {
       }
       if (nodeComposer.intent === 'ticket' && directBots && !nodeComposer.uncertain &&
           !directBots.history.saveTicketDraft(id, '')) return
-      const sent = await store.sendMessage(id)
+      const sent = await store.sendMessage(id, work)
       const after = store.getState()
       const result = after.composers[id]
       if (!sent && after.networkId === state.networkId && !result?.uncertain && result?.text === composer.text) {
@@ -350,15 +352,42 @@ export function BotsHome() {
     }
   }
 
+  async function handleComposerSubmit() {
+    if (!activeBot || !canSendNow || sendInFlightRef.current) return
+    if (!composer.uncertain && composer.intent !== 'ticket') {
+      const resolved = resolveWork(composer.text, state.connected ? thread : null, id => {
+        const key = `${activeBot.bot_id}:${id}`
+        const decision = state.proposalDecisions[key]
+        return Boolean(decision?.busy || decision?.uncertain || decision?.reconciling)
+      })
+      if (resolved) {
+        if ('problem' in resolved) {
+          window.alert(resolved.problem)
+          return
+        }
+        if (local?.pending) {
+          window.alert(workCopy.syncFirst)
+          return
+        }
+        if (direct || local?.draftTarget?.kind === 'phone') {
+          if (!window.confirm(`${workCopy.handoffTitle}\n${workCopy.handoffBody}`)) return
+        }
+        await submitComposerSend(resolved.action)
+        return
+      }
+    }
+    await submitComposerSend()
+  }
+
   async function handleSend(event: React.FormEvent) {
     event.preventDefault()
-    await submitComposerSend()
+    await handleComposerSubmit()
   }
 
   function handleKeyDown(event: React.KeyboardEvent<HTMLTextAreaElement>) {
     if (event.key === 'Enter' && !event.shiftKey && !event.nativeEvent.isComposing) {
       event.preventDefault()
-      void submitComposerSend()
+      void handleComposerSubmit()
     }
   }
 
@@ -822,6 +851,11 @@ export function BotsHome() {
 
                         {message.proposals.length > 0 ? (
                           <div className="flex w-full max-w-[96%] flex-col gap-2 lg:max-w-[85%]">
+                            {message.proposals.some((p) => p.state === 'pending') ? (
+                              <p className="text-xs text-secondary">
+                                {message.proposals.length > 1 ? workCopy.planHint : workCopy.draftHint}
+                              </p>
+                            ) : null}
                             {message.proposals.map((proposal) => {
                               const key = `${activeBot.bot_id}:${proposal.proposal_id}`
                               const decisionState =
@@ -830,6 +864,7 @@ export function BotsHome() {
                                 <ProposalCard
                                   key={`${state.networkId ?? 'offline'}:${activeBot.bot_id}:${proposal.proposal_id}`}
                                   proposal={proposal}
+                                  prerequisite={prerequisiteHint(proposal, message.proposals)}
                                   botDefaultNode={activeBot.target_node}
                                   nodes={state.nodes}
                                   nodesLoading={state.nodesLoading}

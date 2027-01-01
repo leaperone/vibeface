@@ -1,4 +1,5 @@
 import { Link, createFileRoute } from '@tanstack/react-router'
+import { changeAgent, changeTarget } from '@vibeface/client/execution-target.ts'
 import {
   botErrorMessage,
   isBotAgent,
@@ -369,7 +370,15 @@ function TicketsPage() {
                   onValueChange={(next) => {
                     if (guarded) return
                     setCreateError(null)
-                    setTargetNode(next === UNSET_TICKET_NODE ? '' : next)
+                    const updated = changeTarget(
+                      { target_node: targetNode || null, cwd, agent, model },
+                      next === UNSET_TICKET_NODE ? null : next,
+                      nodes,
+                    )
+                    setTargetNode(updated.target_node ?? '')
+                    setCwd(updated.cwd)
+                    setAgent(updated.agent)
+                    setModel(updated.model ?? '')
                   }}
                   disabled={guarded}
                 />
@@ -396,7 +405,9 @@ function TicketsPage() {
                 onValueChange={(next) => {
                   if (guarded || next === UNSET_TICKET_AGENT) return
                   setCreateError(null)
-                  setAgent(next)
+                  const updated = changeAgent({ agent, cwd, model }, next)
+                  setAgent(updated.agent)
+                  setModel(updated.model ?? '')
                 }}
                 disabled={guarded}
               />
