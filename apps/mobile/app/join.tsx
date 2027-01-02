@@ -1,6 +1,6 @@
 import * as Clipboard from 'expo-clipboard'
 import { openURL, useLinkingURL } from 'expo-linking'
-import { ArchiveRestore, Camera, ClipboardPaste, ExternalLink, Hourglass, Laptop, Link2, ShieldAlert, X } from 'lucide-react-native'
+import { ArchiveRestore, Camera, ClipboardPaste, ExternalLink, Hourglass, Laptop, Link2, RotateCcw, ShieldAlert, X } from 'lucide-react-native'
 import { humanError, spentInvite, spentInviteText } from '@vibeface/client/lib/errors.ts'
 import { useEffect, useState } from 'react'
 import { Pressable, View } from 'react-native'
@@ -160,6 +160,11 @@ function JoinForm({ busy, actionError, clearActionError, onSubmit }: {
   }, [invitation, ready])
   if (scanning) return <Scanner title={joinCopy.scan} onCancel={() => setScanning(false)} onScanned={(link) => { edit(link); setScanning(false) }} />
   const invalid = !ready && invitation.trim() !== ''
+  const saved = device.entries.at(-1)
+  const savedName = saved ? device.entryName(saved) : ''
+  const resume = saved ? <Button variant={ready ? 'secondary' : 'primary'} disabled={busy} onPress={() => device.resume()}>
+    <Icon as={RotateCcw} /><Text>重新连接</Text>
+  </Button> : null
   const failure = error || submitError || (edited ? '' : device.error)
   // Scanning leads; once there is a link it shrinks to one line, and the name and 加入 take over.
   if (ready) return <View className="gap-4">
@@ -174,12 +179,19 @@ function JoinForm({ busy, actionError, clearActionError, onSubmit }: {
     </View>
     <ErrorText error={failure} />
     <Button disabled={busy || !name.trim()} onPress={() => { setError(''); onSubmit(invitation.trim(), name.trim()) }}><Text>{busy ? joinCopy.joining : joinCopy.join}</Text></Button>
+    {resume}
   </View>
   return <View className="gap-4">
-    <Text role="heading" className="text-lg font-medium">连接你的网络</Text>
+    {resume ? <View className="gap-4 border-b border-border pb-6">
+      <Text role="heading" className="text-lg font-medium">已断开原网络</Text>
+      <Text className="text-sm text-muted">{savedName ? `上次连接的是“${savedName}”。` : ''}{self}仍保留原来的身份，可以直接回去，不用再加入。</Text>
+      <ErrorText error={failure} />
+      {resume}
+    </View> : null}
+    <Text role="heading" className="text-lg font-medium">{resume ? '用加入链接连接' : '连接你的网络'}</Text>
     <Text className="text-sm text-muted">{joinCopy.linkSource()}</Text>
-    <ErrorText error={failure} />
-    <Button onPress={() => setScanning(true)}><Icon as={Camera} /><Text>{joinCopy.scan}</Text></Button>
+    {resume ? null : <ErrorText error={failure} />}
+    <Button variant={resume ? 'secondary' : 'primary'} onPress={() => setScanning(true)}><Icon as={Camera} /><Text>{joinCopy.scan}</Text></Button>
     <View className="gap-2">
       <Text className="text-sm font-medium text-muted">{joinCopy.byLink}</Text>
       <Textarea accessibilityLabel="加入链接" placeholder={joinCopy.paste} autoCapitalize="none" autoCorrect={false} numberOfLines={4}

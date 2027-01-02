@@ -1,166 +1,105 @@
 import { Link, createFileRoute } from '@tanstack/react-router'
 import { useDevice } from '@vibeface/client/identity/context.tsx'
-import {
-  configureNodeRoots,
-  configureProvider,
-  getNodeSettings,
-  probeProviders,
-} from '@vibeface/client/nodes.ts'
+import { nodeSettingsCopy as copy } from '@vibeface/client/node-settings.ts'
+import { useNodeSettings } from '@vibeface/client/use-node-settings.ts'
 import { Alert } from '@vibeface/uiarc/alert/alert.tsx'
+import { Badge } from '@vibeface/uiarc/badge/badge.tsx'
 import { Button } from '@vibeface/uiarc/button/button.tsx'
 import { Card } from '@vibeface/uiarc/card/card.tsx'
 import { Input } from '@vibeface/uiarc/input/input.tsx'
+import { Skeleton } from '@vibeface/uiarc/skeleton/skeleton.tsx'
+import { Switch } from '@vibeface/uiarc/switch/switch.tsx'
 import { ArrowLeft, RefreshCw } from 'lucide-react'
-import { useCallback, useEffect, useState } from 'react'
 
 export const Route = createFileRoute('/_app/devices/$deviceId')({ component: DeviceDetailPage })
 
 function DeviceDetailPage() {
   const { deviceId } = Route.useParams()
-  const { ready } = useDevice()
-  const [settings, setSettings] = useState<Record<string, unknown> | null>(null)
-  const [probes, setProbes] = useState<Record<string, unknown> | null>(null)
-  const [rootsInput, setRootsInput] = useState('')
-  const [providerName, setProviderName] = useState('codex')
-  const [error, setError] = useState<string | null>(null)
-  const [busy, setBusy] = useState(false)
+  return <NodeSettingsPage key={deviceId} deviceId={deviceId} />
+}
 
-  const rpc = useCallback(
-    (method: string, params: Record<string, unknown>) => ready!.rpc(method, params),
-    [ready],
-  )
-
-  const loadSettings = useCallback(async () => {
-    if (!ready) return
-    setBusy(true)
-    setError(null)
-    try {
-      const data = await getNodeSettings(rpc, deviceId)
-      setSettings(data)
-      const nestedRoots = (data.settings as { roots?: unknown } | undefined)?.roots
-      const rawRoots = Array.isArray(nestedRoots) ? nestedRoots : data.roots
-      const roots = Array.isArray(rawRoots) ? rawRoots.join(', ') : ''
-      setRootsInput(roots)
-    } catch (err) {
-      setError(err instanceof Error ? err.message : String(err))
-    } finally {
-      setBusy(false)
-    }
-  }, [ready, rpc, deviceId])
-
-  useEffect(() => {
-    void loadSettings()
-  }, [loadSettings])
-
-  async function onSaveRoots(event: React.FormEvent) {
-    event.preventDefault()
-    setBusy(true)
-    setError(null)
-    try {
-      const roots = rootsInput
-        .split(',')
-        .map((s) => s.trim())
-        .filter(Boolean)
-      const data = await configureNodeRoots(rpc, roots, deviceId)
-      setSettings(data)
-    } catch (err) {
-      setError(err instanceof Error ? err.message : String(err))
-    } finally {
-      setBusy(false)
-    }
-  }
-
-  async function onProbe() {
-    setBusy(true)
-    setError(null)
-    try {
-      setProbes(await probeProviders(rpc, { target_node: deviceId }))
-    } catch (err) {
-      setError(err instanceof Error ? err.message : String(err))
-    } finally {
-      setBusy(false)
-    }
-  }
-
-  async function onEnableProvider(enabled: boolean) {
-    setBusy(true)
-    setError(null)
-    try {
-      const data = await configureProvider(rpc, {
-        provider: providerName,
-        target_node: deviceId,
-        execution: enabled,
-      })
-      setSettings(data)
-    } catch (err) {
-      setError(err instanceof Error ? err.message : String(err))
-    } finally {
-      setBusy(false)
-    }
+function NodeSettingsPage({ deviceId }: { deviceId: string }) {
+  const { ready, directory } = useDevice()
+  const page = useNodeSettings(ready, directory, deviceId)
+  const { settings, busy } = page
+  const locked = busy !== null || !ready
+  const outcome = (section: typeof page.latest) => {
+    const { error, notice } = page.outcomes[section]
+    return <>
+      {error ? (
+        <Alert tone="danger" title="操作没有完成" onDismiss={settings ? () => page.dismiss(section) : undefined}>
+          {error}
+        </Alert>
+      ) : null}
+      {notice ? <p role="status" className="text-sm text-secondary">{notice}</p> : null}
+    </>
   }
 
   return (
     <div className="flex flex-col gap-4">
+      <Link to="/devices" className="inline-flex w-fit items-center gap-1 text-sm font-medium opacity-75">
+        <ArrowLeft className="h-4 w-4" />
+        返回节点列表
+      </Link>
       <div className="flex items-center justify-between gap-2">
-        <Link to="/devices" className="inline-flex items-center gap-1 text-sm font-medium opacity-75">
-          <ArrowLeft className="h-4 w-4" />
-          返回节点列表
-        </Link>
-        <div className="flex gap-2">
-          <Button variant="secondary" size="sm" onClick={() => void loadSettings()} disabled={busy}>
-            <RefreshCw className="h-4 w-4" />
-            刷新设置
-          </Button>
-          <Button size="sm" onClick={() => void onProbe()} disabled={busy}>
-            探测代理
-          </Button>
-        </div>
+        <h1 className="min-w-0 truncate text-xl font-medium">{page.name}</h1>
+        <Button variant="secondary" size="sm" onClick={() => void page.refresh()} disabled={locked} loading={busy === 'load'}>
+          <RefreshCw className="h-4 w-4" />
+          {copy.refresh}
+        </Button>
       </div>
 
-      {error ? (
-        <Alert tone="danger" title="操作失败" onDismiss={() => setError(null)}>
-          {error}
-        </Alert>
-      ) : null}
+      {settings ? null : outcome(page.latest)}
+      {!ready && !settings ? <p className="text-sm text-secondary">连接恢复后会读取节点设置。</p> : null}
+      {page.loading ? <Skeleton label={copy.loading} lines={5} /> : null}
 
-      <Card title="允许的工作根目录" description={`节点 ${deviceId}`}>
-        <form className="flex flex-col gap-3" onSubmit={(e) => void onSaveRoots(e)}>
-          <Input
-            label="根目录列表（逗号分隔绝对路径）"
-            value={rootsInput}
-            onChange={(e) => setRootsInput(e.target.value)}
-          />
-          <div className="flex justify-end">
-            <Button type="submit" size="sm" disabled={busy}>
-              保存根目录
-            </Button>
+      {settings ? <>
+        <Card title={copy.roots} description={copy.rootsHint}>
+          <div className="flex flex-col gap-3">
+            <form className="flex flex-wrap items-end gap-2" onSubmit={event => { event.preventDefault(); if (page.draft.trim()) void page.addRoot(page.draft) }}>
+              <div className="min-w-48 flex-1">
+                <Input label={copy.rootInput} placeholder={copy.rootPlaceholder} value={page.draft} spellCheck={false} autoComplete="off" onChange={event => page.setDraft(event.target.value)} />
+              </div>
+              <Button type="submit" disabled={locked || !page.draft.trim()} loading={busy === 'roots'}>{copy.add}</Button>
+            </form>
+            {outcome('roots')}
+            {settings.roots.length ? <ul className="flex flex-col gap-1">
+              {settings.roots.map(root => <li key={root} className="flex items-center justify-between gap-2">
+                <span className="min-w-0 break-all font-mono text-sm">{page.shown(root)}</span>
+                <Button variant="ghost" size="sm" aria-label={`${copy.remove} ${page.shown(root)}`} disabled={locked} onClick={() => void page.removeRoot(root)}>{copy.remove}</Button>
+              </li>)}
+            </ul> : <p className="text-sm text-secondary">{copy.noRoots}</p>}
+            {settings.suggested.length ? <div className="flex flex-wrap items-center gap-2">
+              <span className="text-sm text-secondary">{copy.suggested}</span>
+              {settings.suggested.map(root => <Button key={root} variant="secondary" size="sm" disabled={locked} onClick={() => void page.addRoot(root)}>{page.shown(root)}</Button>)}
+            </div> : null}
           </div>
-        </form>
-      </Card>
-
-      <Card title="执行代理开关" description="环境变量密钥不会回显。">
-        <div className="flex flex-wrap items-end gap-2">
-          <Input label="代理名称" value={providerName} onChange={(e) => setProviderName(e.target.value)} />
-          <Button size="sm" onClick={() => void onEnableProvider(true)} disabled={busy}>
-            启用
-          </Button>
-          <Button variant="secondary" size="sm" onClick={() => void onEnableProvider(false)} disabled={busy}>
-            禁用
-          </Button>
-        </div>
-      </Card>
-
-      {settings ? (
-        <Card title="节点设置快照">
-          <pre className="max-h-72 overflow-auto font-mono text-xs">{JSON.stringify(settings, null, 2)}</pre>
         </Card>
-      ) : null}
 
-      {probes ? (
-        <Card title="代理探测结果">
-          <pre className="max-h-72 overflow-auto font-mono text-xs">{JSON.stringify(probes, null, 2)}</pre>
+        <Card title={copy.providers} description={copy.providersHint}>
+          <div className="flex flex-col gap-3">
+            <ul className="flex flex-col divide-y divide-border">
+              {settings.providers.map(item => <li key={item.provider} className="flex items-center justify-between gap-3 py-3">
+                <div className="flex min-w-0 flex-col gap-1">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="text-sm font-medium">{item.label}</span>
+                    <Badge tone={item.tone} size="sm">{item.status}</Badge>
+                  </div>
+                  {item.detail ? <span className="text-xs text-secondary">{item.detail}</span> : null}
+                  {item.model ? <span className="break-all text-xs text-secondary">模型：{item.model}</span> : null}
+                </div>
+                <Switch aria-label={`启用 ${item.label}`} checked={item.enabled} disabled={locked} onCheckedChange={next => void page.setEnabled(item.provider, next)} />
+              </li>)}
+            </ul>
+            <div className="flex justify-end">
+              <Button variant="secondary" size="sm" onClick={() => void page.probe()} disabled={locked} loading={busy === 'probe'}>
+                {busy === 'probe' ? copy.probing : copy.probe}
+              </Button>
+            </div>
+            {outcome('providers')}
+          </div>
         </Card>
-      ) : null}
+      </> : null}
     </div>
   )
 }

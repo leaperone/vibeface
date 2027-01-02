@@ -278,6 +278,8 @@ enum Connect {
 enum SessionTransport {
     Local,
     WebSocket,
+    /// Forwarded over this Node's own attach to a gateway.
+    Gateway,
     Quic(Connection),
 }
 
@@ -287,6 +289,7 @@ impl SessionTransport {
         match self {
             Self::Local => json!({"kind":"local","checked_at_ms":checked_at_ms}),
             Self::WebSocket => json!({"kind":"websocket","checked_at_ms":checked_at_ms}),
+            Self::Gateway => json!({"kind":"gateway","checked_at_ms":checked_at_ms}),
             Self::Quic(connection) => json!({
                 "kind":"quic",
                 "checked_at_ms":checked_at_ms,
@@ -637,7 +640,7 @@ pub(crate) async fn serve_gateway_socket(
         node,
         ClientSocket::Gateway(Box::new(stream)),
         None,
-        SessionTransport::WebSocket,
+        SessionTransport::Gateway,
     )
     .await;
     drop(permit);

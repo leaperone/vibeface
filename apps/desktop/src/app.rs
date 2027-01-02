@@ -222,7 +222,7 @@ impl Desktop {
         let retry_model_input = single_input("模型名称（可选）");
         let retry_target_node_input = single_input("目标节点 ID（留空使用当前连接节点）");
         let retry_cwd_input = single_input("工作目录绝对路径（必填）");
-        let node_roots_input = single_input("允许目录（多个路径用逗号或换行分隔）");
+        let node_roots_input = single_input("~/projects");
 
         let bot_instructions_input = cx.new(|cx| {
             TextareaState::new(window, cx).placeholder("描述 Bot 的职责、边界与偏好（可选）")

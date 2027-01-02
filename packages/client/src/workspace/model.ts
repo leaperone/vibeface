@@ -116,7 +116,7 @@ function parseNodeSessionPath(value: unknown): NodeSessionPath | null {
   if (!isRecord(value)) return null
   const checkedAt = diagnosticTime(value.checked_at_ms)
   if (checkedAt === null) return null
-  if (value.kind === "local" || value.kind === "websocket") return { kind: value.kind, checkedAt }
+  if (value.kind === "local" || value.kind === "websocket" || value.kind === "gateway") return { kind: value.kind, checkedAt }
   if (value.kind !== "quic") return null
   try {
     return { kind: "quic", checkedAt, upstreamDeviceId: validTarget(value.upstream_device_id), returnPath: parseSelectedPath(value.return_path) }
