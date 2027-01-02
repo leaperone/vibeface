@@ -87,6 +87,9 @@
 | leftover speaker/context/history copy | 共享另一 Bot 回退名、上下文指纹行、历史读取按钮 | 不适用：TS 客户端内部重构；桌面 GPUI 文案不抽 TS↔Rust 层 |
 | leftover ticket submission copy | 共享工单离线/对账/锁定派发文案与 Web 节点选项 | 不适用：TS 客户端内部重构；桌面 GPUI 文案不抽 TS↔Rust 层 |
 | leftover web work helpers | Web 接上已抽出的 `resolveWork` / `changeTarget` / `prerequisiteHint` | 不适用：桌面已有 `resolve_chat_work_action`；不抽 TS↔Rust 文案层 |
+| #1035 | 所连节点被移除后改连其他成员节点；选择恢复文件不受断线影响 | 已补（#1035） |
+| #1035 | 设置 → 安全提供手机找回入口 | 已补（#1035）：位于本机节点 → 安全，桌面端与邀请链接一样只提供复制链接，不显示二维码 |
+| #1035 | 发起找回时自动查找恢复文件里记录的节点 | 待补。桌面端尚无用恢复文件发起找回的入口，可在网页、手机 App 或 CLI 发起 |
 
 ### 不适用
 

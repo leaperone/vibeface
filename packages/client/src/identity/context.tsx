@@ -11,7 +11,7 @@ import { HEARTBEAT_TICK_MS, heartbeat } from '../lib/heartbeat.ts'
 import { absorbPush, behind, catchUpParams, hold, noteNotices, settle } from '../lib/replay.ts'
 import type { Notices, Vector } from '../lib/replay.ts'
 import { shouldAutoConnect } from './connection-lane.ts'
-import { joinCopy, nodeJoinCopy, nodeJoinFailure, onlyManagerText } from './copy.ts'
+import { joinCopy, nodeJoinCopy, nodeJoinFailure, onlyManagerText, recoveryCopy } from './copy.ts'
 import { linkTarget } from './switch-network.ts'
 import { hideRecovery, recoveryHidden } from './recovery-notice.ts'
 import { approvalMatches, joinMatches, parseApprovalPins, parsePendingJoin, parseWaitRecord, pendingJoinJson, readIdentityRecord, recoveryCheckpointHash, waitRecordJson } from './persistence.ts'
@@ -23,7 +23,7 @@ import { recoveryCode, recoveryFileName, secureKit } from '../lib/secure.ts'
 import type { AuthenticationTrust, RecoveryFile } from '../lib/secure.ts'
 import { nextLink } from '../lib/link.ts'
 import type { Link, LinkEvent } from '../lib/link.ts'
-import { candidates, defaultGateway, gatewaysOf, markReached, mergeEntrances, openEntrances, storedEntrances, storedGateway, verifiedEntrances } from '../lib/entrances.ts'
+import { candidates, connectionPath, defaultGateway, gatewaysOf, markReached, mergeEntrances, openEntrances, remainingEntrances, storedEntrances, storedGateway, verifiedEntrances } from '../lib/entrances.ts'
 import type { Entrance, Gateway, OpenEntrance } from '../lib/entrances.ts'
 import type { KeyValue, LanSighting, LocalLaunch, Platform } from '../lib/platform.ts'
 import { connectLogSink, failureFields, logSource, reportLog } from '../lib/web-log.ts'
@@ -42,8 +42,9 @@ type Feed = { networkId: string; backlog: ChangedEvent[] | null; pending?: { see
 type Session = { channel: DeviceChannel; entry: ConnectionEntry; info: EntryInfo; generation: number; networkId?: string; feed?: Feed }
 /** A relay grant as cached for one network until it expires. */
 type CachedGrant = HeldGrant & { networkId: string }
-type Reconnect = { entry: ConnectionEntry; networkId: string; attempt: number }
-type AuthenticatedEntry = Pick<Reconnect, 'entry' | 'networkId'>
+/** `standIn`: `entry` replaces a removed Node and has not answered for this device yet. */
+type Reconnect = { entry: ConnectionEntry; networkId: string; attempt: number; standIn?: true }
+type AuthenticatedEntry = Omit<Reconnect, 'attempt'>
 type GenerationChanged = (transition: ActionTransition<number>) => void
 /** This browser's own recovery as its Node last told: waiting until `effectiveAt` on this browser's clock, or stopped. */
 type RecoveryWait = { status: 'waiting'; effectiveAt: number | null } | { status: 'stopped' }
@@ -107,7 +108,8 @@ type DeviceContextValue = {
   createLocalNetwork(name: string, password: string, nodeName?: string, onGenerationChanged?: GenerationChanged): Promise<void>; openLocalAccess(onGenerationChanged?: GenerationChanged): Promise<void>
   refreshDirectory(): Promise<void>; createInvitation(): Promise<Invitation>
   startApproval(joinId: string): Promise<void>; approveJoin(joinId: string, manage: boolean): Promise<void>; rejectJoin(joinId: string): Promise<void>; revoke(deviceId: string): Promise<void>; setManage(deviceId: string, manage: boolean): Promise<void>; renameDevice(deviceId: string, name: string): Promise<void>
-  beginRecovery(input: { file: RecoveryFile; password: string; name: string; entry: ConnectionEntry }, onGenerationChanged?: GenerationChanged): Promise<void>
+  /** `entry` null: through the first Node the file lists that answers over the access address. */
+  beginRecovery(input: { file: RecoveryFile; password: string; name: string; entry: ConnectionEntry | null }, onGenerationChanged?: GenerationChanged): Promise<void>
   replaceRecoveryFile(input: { file: RecoveryFile; oldPassword: string; password: string }): Promise<void>
   downloadBackup(): Promise<void>; confirmBootstrap(saved: boolean): Promise<void>; confirmRecovery(members: Member[], onGenerationChanged?: GenerationChanged): Promise<void>; cancelSensitive(): void
   /** This connection's place in line at a busy Gateway, 1 next; null when it is not waiting. */
@@ -177,7 +179,7 @@ function deviceStore(storage: KeyValue, self: string) {
       const value = load('last-authenticated')
       if (!value) return null
       const v = record(value)
-      return { entry: parseEntry(v.entry), networkId: validTarget(v.networkId) }
+      return { entry: parseEntry(v.entry), networkId: validTarget(v.networkId), ...v.standIn === true ? { standIn: true } : {} }
     } catch { return null }
   }
   /** The last authenticated target first, then saved ones from most to least recently authenticated. */
@@ -209,7 +211,13 @@ export function DeviceProvider({ platform, children, restart }: { platform: Plat
   const { load, store, savedEntries, loadAuthenticated, resumeTargets, loadJoining, loadApprovalPins, loadEntrances, loadGateways } = deviceStore(platform.storage, self)
   const { Identity, createGenesis, governancePayload, inviteSigningPayload, joinCommit, openPackage, sealPackage, shortCode, ticketEncode, verifiedView, verifyAddress, verifyAuthentication, verifyRemoval, verifyState } = secureKit(platform.secure)
   const { connectDevice, initClient, parseJoinLink, replaceClient, signClient } = platform.transport
-  const discoverLocalSetup = async (signal: AbortSignal) => page ? page.discoverLocalSetup(signal) : null
+  /** The computer whose own page this is; a reconnect reads it outside any render. */
+  const localComputer = useRef<string | null>(null)
+  const discoverLocalSetup = async (signal: AbortSignal) => {
+    const setup = page ? await page.discoverLocalSetup(signal) : null
+    if (setup) localComputer.current = setup.entry.device_id
+    return setup
+  }
   const localEntry = async (me: PublicIdentity, launch: LocalLaunch | null) => page ? page.localEntry(me, launch) : null
   /**
    * The manager's short code (design 3.4): only from its own network, its own nonce and the request it saw before
@@ -496,11 +504,14 @@ export function DeviceProvider({ platform, children, restart }: { platform: Plat
     const held = relayGrant.current
     return held?.networkId === networkId && held.expiresAt > Date.now() ? { url: held.url, token: held.token } : undefined
   }
+  const nodesOf = (view: MembershipView) => view.members.filter(member => member.kind === 'node').map(member => member.device_id).sort().join()
+  const entranceNodes = useRef('')
   /**
    * Signed entrance records, checked against the verified directory, merged into this origin's list; the public
    * gateways the Node verified replace the saved ones.
    */
   async function refreshEntrances(active: Session, view: MembershipView) {
+    entranceNodes.current = nodesOf(view)
     try {
       const result = record(await callSession(active, 'entrances'))
       const fresh = verifiedEntrances(result.entrances, view, verifyAddress)
@@ -635,10 +646,11 @@ export function DeviceProvider({ platform, children, restart }: { platform: Plat
         })
         const way = active.entry
         // The Node it was on answers for this device whichever way it is reached; another may not have synced yet.
-        const own = way.device_id === target.entry.device_id
+        const chosen = way.device_id === target.entry.device_id
+        const own = chosen && !target.standIn
         if (own && active.info.network_id && active.info.network_id !== target.networkId) throw new AuthenticationError('这个节点已属于另一组设备。', way)
         const auth = record(await callSession(active, 'authenticate', { network_id: target.networkId }))
-        if (own && removed(auth, active, target.networkId)) return true
+        if (chosen && removed(auth, active, target.networkId)) return reconnect.current ? 'next' : true
         if (auth.principal === null && (auth.revoked === true || own)) throw new AuthenticationError(auth.revoked === true ? removedText(self) : `${self}已不在我的设备里。`, way)
         if (auth.principal === null) throw new Error(`这个访问地址还没同步到${self}。`)
         const verified = await authenticate(auth, active, { kind: 'network', networkId: target.networkId })
@@ -648,8 +660,8 @@ export function DeviceProvider({ platform, children, restart }: { platform: Plat
       } catch (cause) {
         const failedWay = active?.entry ?? openedWay ?? (cause instanceof AuthenticationError ? cause.entry : undefined)
         const reportedWay = failedWay ?? head
-        const ownFailure = failedWay
-          ? failedWay.device_id === target.entry.device_id
+        const ownFailure = target.standIn ? active !== null && cause instanceof AuthenticationError && cause.message === removedText(self)
+          : failedWay ? failedWay.device_id === target.entry.device_id
           : batch.length === 1 && head.device_id === target.entry.device_id
         // the first three rounds after a drop only, so a long time offline does not push crash records out;
         // a switch the person made is no failure.
@@ -796,10 +808,41 @@ export function DeviceProvider({ platform, children, restart }: { platform: Plat
     await authenticate(auth, active)
     return false
   }
-  /** A device removed from the network shows only that, once its signed removal checks out. */
+  /**
+   * A device removed from the network, once its signed removal checks out. A client that is still a member moves on
+   * to another member Node; with none left, or on that computer's own page where it can rejoin, only the removal shows.
+   */
   function removed(auth: unknown, active: Session, networkId: string) {
-    try { if (!verifyRemoval(auth, active.entry.device_id, networkId)) return false } catch (cause) { throw new AuthenticationError(messageOf(cause)) }
-    resetConnection(); setPhase('removed'); setRemovedFrom(active.entry)
+    let view: MembershipView | null
+    try { view = verifyRemoval(auth, active.entry.device_id, networkId) } catch (cause) { throw new AuthenticationError(messageOf(cause)) }
+    if (!view) return false
+    const from = active.entry
+    const saved = loadEntrances(view.network_id)
+    const left = from.kind === 'local' || localComputer.current === from.device_id ? [] : remainingEntrances(saved, view, own().deviceId)
+    if (!left.length) {
+      resetConnection(); setPhase('removed'); setRemovedFrom(from)
+      return true
+    }
+    // The Gateway that forwarded to the removed Node forwards to the others too.
+    const relay = from.kind === 'gateway' && connectionPath(from, saved) === 'relay' ? from.address : currentGateway()
+    const kept = savedEntries().filter(item => !view.revoked.some(gone => gone.device_id === item.device_id))
+    const next: ConnectionEntry = [...kept].reverse().find(item => item.kind !== 'local' && left.some(node => node.device_id === item.device_id))
+      ?? openEntrances(left).map((item): ConnectionEntry => ({ kind: 'gateway', address: item.gateway_url, device_id: item.device_id }))[0]
+      ?? { kind: 'gateway', address: relay, device_id: left[0].device_id }
+    const target: Reconnect = { entry: next, networkId: view.network_id, attempt: 0, standIn: true }
+    const resuming = reconnect.current !== null
+    const others = resumeQueue.current.filter(item => item.networkId !== view.network_id)
+    if (resuming) { generation.current += 1; session.current = null; active.channel.close() }
+    else { resetConnection(); step({ type: 'ready', joined: true }) }
+    resumeQueue.current = others
+    reconnect.current = target; showResume(target)
+    setEntries(kept); setPhase('reconnecting'); setError('')
+    // Saved now, so a restart goes on to the others even after the removed Node stopped.
+    try {
+      store(`entrances.${view.network_id}`, left); store('connections', kept.map(entryJson))
+      store('last-authenticated', { entry: entryJson(next), networkId: view.network_id, standIn: true }); store('stay-disconnected', null)
+    } catch (cause) { setError(messageOf(cause)) }
+    scheduleReconnect(true)
     return true
   }
   /** Sets this removed computer's data aside and waits for it to come back fresh, then offers the join. */
@@ -889,6 +932,8 @@ export function DeviceProvider({ platform, children, restart }: { platform: Plat
     const me = own().deviceId
     const pending = ready.principal.can_manage ? await readJoinRequests(request, ready.principal.network_id, me) : []
     if (session.current !== active || active.generation !== generation.current) throw changed()
+    // A Node that joined since this connection opened is somewhere to go when this one is gone.
+    if (ready.principal.source === 'membership' && entranceNodes.current !== nodesOf(view)) void refreshEntrances(active, view)
     setDirectory(view); setRecoverySince(sinceOf(response)); setNodeClockOffset((nodeNow(response) ?? Date.now()) - Date.now()); setJoins(pending)
   }
   async function readJoinRequests(request: ReturnType<typeof scoped>, networkId: string, managerId: string) {
@@ -1448,10 +1493,48 @@ export function DeviceProvider({ platform, children, restart }: { platform: Plat
    * to ask the Node how it stands. The new file is saved before the Node hears of it. After dispatch only reads the
    * original Node's answer for this checkpoint.
    */
-  async function beginRecovery(input: { file: RecoveryFile; password: string; name: string; entry: ConnectionEntry }, onGenerationChanged?: GenerationChanged) {
+  function recoveryRead(opened: Awaited<ReturnType<typeof openPackage>>) {
+    const expires = Date.now() + 60_000
+    const proof = `{"device_id":"${own().deviceId}","expires_at_ms":${expires},"network_id":"${opened.networkId}"}`
+    const signature = opened.root.sign('identity-recovery-read', new TextEncoder().encode(proof))
+    return { expires_at_ms: expires, signature, checkpoints: opened.material.checkpoints, events: opened.material.events }
+  }
+  /** The first Node the file lists that still belongs to its network and answers through the access address. */
+  async function findRecoveryEntry(opened: Awaited<ReturnType<typeof openPackage>>): Promise<ConnectionEntry> {
+    const { genesis, checkpoints, events } = opened.material
+    const lists = (view: MembershipView, id: string) => view.members.some(member => member.device_id === id && member.kind === 'node') && !view.revoked.some(item => item.device_id === id)
+    const known = verifiedView({ genesis, checkpoints, events }, opened.networkId)
+    const address = currentGateway()
+    const ways = known.members.filter(member => lists(known, member.device_id))
+      .map(member => ({ way: { kind: 'gateway', address, device_id: member.device_id } as ConnectionEntry, delayMs: 0 }))
+    let refusal: unknown
+    const probe = async (way: ConnectionEntry, signal: AbortSignal) => {
+      const channel = await connectDevice(way, { timeoutMs: 10000, signal })
+      try {
+        if (channel.deviceId !== way.device_id) throw new Error('连接的设备和预期的不一致，已断开。')
+        let read: Record<string, unknown>
+        try { read = record(await channel.request('recovery_state', recoveryRead(opened))) }
+        catch (cause) {
+          if (cause instanceof Error && /another recovery is waiting/i.test(cause.message)) return channel
+          if (isResponseError(cause)) refusal ??= cause
+          throw cause
+        }
+        if (!lists(verifiedView(read.state, opened.networkId, nodeNow(read)), way.device_id)) throw new Error('这个节点已被移出。')
+        return channel
+      } catch (cause) { channel.close(); throw cause }
+    }
+    const controller = new AbortController()
+    try {
+      const won = await firstOpen(ways, probe, controller.signal)
+      won.channel.close()
+      return won.way
+    } catch { throw refusal ?? new Error(recoveryCopy.noNode) }
+    finally { controller.abort() }
+  }
+  async function beginRecovery(input: { file: RecoveryFile; password: string; name: string; entry: ConnectionEntry | null }, onGenerationChanged?: GenerationChanged) {
     const existing = loadWait()
     if (existing.kind === 'invalid' || existing.kind === 'unreadable'
-      || existing.kind === 'valid' && existing.value.entry.device_id !== input.entry.device_id) throw waitRecordError()
+      || existing.kind === 'valid' && input.entry && existing.value.entry.device_id !== input.entry.device_id) throw waitRecordError()
     const name = deviceName(input.name)
     if (existing.kind === 'valid') {
       const version = generation.current, password = input.password
@@ -1470,11 +1553,24 @@ export function DeviceProvider({ platform, children, restart }: { platform: Plat
       } finally { opened.release() }
     }
     recoveryPaused.current = false
-    const active = await open(input.entry, { onGenerationChanged })
-    const request = scoped(active)
     let password = input.password
-    input.password = ''
-    const opened = await openPackage(input.file, password)
+    let active: Session, opened: Awaited<ReturnType<typeof openPackage>>
+    if (input.entry) {
+      active = await open(input.entry, { onGenerationChanged })
+      input.password = ''
+      opened = await openPackage(input.file, password)
+    } else {
+      const version = generation.current
+      input.password = ''
+      opened = await openPackage(input.file, password)
+      try {
+        if (version !== generation.current) throw changed()
+        const found = await findRecoveryEntry(opened)
+        if (version !== generation.current) throw changed()
+        active = await open(found, { onGenerationChanged })
+      } catch (cause) { opened.release(); throw cause }
+    }
+    const request = scoped(active)
     let released = false
     const release = () => { if (released) return; released = true; opened.release(); password = '' }
     try {
@@ -1489,11 +1585,8 @@ export function DeviceProvider({ platform, children, restart }: { platform: Plat
       // The Node checks the checkpoint's time against its own clock; an empty Node has not told it.
       let offset = 0
       if (!fresh) {
-        const expires = Date.now() + 60_000
-        const proof = `{"device_id":"${me}","expires_at_ms":${expires},"network_id":"${opened.networkId}"}`
-        const signature = opened.root.sign('identity-recovery-read', new TextEncoder().encode(proof))
         let read: Record<string, unknown>
-        try { read = record(await request('recovery_state', { expires_at_ms: expires, signature, checkpoints: opened.material.checkpoints, events: opened.material.events })) }
+        try { read = record(await request('recovery_state', recoveryRead(opened))) }
         catch (cause) {
           if (!(cause instanceof Error && /another recovery is waiting/i.test(cause.message)) || !await resumeWait(active, opened, password, onGenerationChanged)) throw cause
           release(); return
@@ -1509,7 +1602,7 @@ export function DeviceProvider({ platform, children, restart }: { platform: Plat
       const members = view.members.filter(member => !revoked.has(member.device_id) && member.device_id !== me)
       // A computer already in some network must be one of this network's own; a link could name anyone's.
       if (!members.some(member => member.device_id === active.entry.device_id)) {
-        if (!fresh) throw new Error('这个节点不在你的网络里。换一个你自己的节点，再扫它网页上的找回二维码。')
+        if (!fresh) throw new Error('这个节点不在你的网络里。换一个你自己的节点再试。')
         members.push({ device_id: active.entry.device_id, kind: 'node', name: active.info.name, manage: false })
       }
       const newManager: Member = { device_id: me, kind: 'client', name, manage: true }

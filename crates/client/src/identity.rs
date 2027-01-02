@@ -8,6 +8,7 @@
 use crate::connection::{Connection, Endpoint};
 mod durable;
 mod enrollment;
+mod failover;
 mod plan;
 #[cfg(test)]
 mod recovery_tests;

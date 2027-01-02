@@ -1,5 +1,5 @@
 import { SettingsGroup, SettingsRow } from '@/components/arc/product-kit'
-import { CurrentRecoveryFile, RecoveredStep, RecoveryControls, RecoveryPendingCard, RotateHintCard } from '@/features/identity/recovery-controls'
+import { CurrentRecoveryFile, PhoneRecovery, RecoveredStep, RecoveryControls, RecoveryPendingCard, RotateHintCard } from '@/features/identity/recovery-controls'
 import { useDevice } from '@vibeface/client/identity/context.tsx'
 import { securityCopy } from '@vibeface/client/identity/copy.ts'
 import { ChevronRight, ShieldAlert, ShieldCheck } from 'lucide-react'
@@ -26,7 +26,7 @@ export function SecuritySettings() {
             {due}{shown ? null : <ChevronRight aria-hidden="true" className="size-4" />}
           </SettingsRow>
         ) : directory ? <SettingsRow icon={ShieldCheck} label={securityCopy.recovery}>{securityCopy.noRecovery}</SettingsRow> : null}
-        {recovered ? null : <><CurrentRecoveryFile /><RecoveryControls asked={asked} /></>}
+        {recovered ? null : <><CurrentRecoveryFile /><PhoneRecovery /><RecoveryControls asked={asked} /></>}
       </SettingsGroup>
     </>
   )

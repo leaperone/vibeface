@@ -2,22 +2,24 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import { fileURLToPath } from 'node:url'
 import { deviceCopy, recoveryCopy, securityCopy } from '@vibeface/client/identity/copy.ts'
-import { checkpoint, governanceDevice, governanceScreen, me, other, spare } from '../../lib/governance-test-harness.ts'
+import { recoveryTarget } from '@vibeface/client/identity/recovery-link.ts'
+import { checkpoint, entry, governanceDevice, governanceScreen, me, other, spare } from '../../lib/governance-test-harness.ts'
 
 const root = fileURLToPath(new URL('../../../', import.meta.url))
 class Field { value: string; files: unknown[]; constructor(value = '', files: unknown[] = []) { this.value = value; this.files = files } focus() {} }
 
-function screen(file: string, device: Record<string, any>, pathname = '/', name?: string) {
+function screen(file: string, device: Record<string, any>, pathname = '/', name?: string, props?: Record<string, unknown>) {
   return governanceScreen(root, `src/${file}`, device, {
-    name,
+    name, props,
     live: ['identity/recovery-controls', 'identity/security-settings', 'devices/device-members', 'devices/network-access'],
     globals: { window: { addEventListener() {}, removeEventListener() {} }, HTMLInputElement: Field, HTMLTextAreaElement: Field, document: { addEventListener() {}, removeEventListener() {}, activeElement: null, body: null, getElementById: () => null } },
     modules: {
       '@tanstack/react-router': { createFileRoute: () => (options: unknown) => options, useRouterState: () => pathname },
       '@vibeface/client/bots-context.tsx': { useBotsStore: () => ({}) },
       '@/components/arc/product-kit': { useAction: () => ({ busy: null, error: null, run: (_: string, work: () => unknown) => work() }) },
+      '@/lib/device-name': { defaultBrowserName: () => 'browser' },
       '@/lib/utils': { cn: () => '' },
-      '@/lib/qr-code': { encodeQrCode: () => ({ kind: 'empty' }) },
+      '@/lib/qr-code': { encodeQrCode: (link: string) => ({ kind: 'encoded', image: link }) },
       '@/lib/use-clipboard': { useClipboard: () => ({ state: { status: 'idle' } }) },
     },
   })
@@ -106,4 +108,23 @@ test('a device without management sees none of these controls', () => {
   const { device } = governanceDevice(false, true)
   assert.equal(screen('routes/_app/devices.index.tsx', device).find('SettingsGroup'), undefined)
   assert.equal(screen('routes/_app/settings.tsx', device).find('SettingsGroup'), undefined)
+})
+
+test('settings show the QR code a phone scans to recover through this network', () => {
+  const page = screen('routes/_app/settings.tsx', governanceDevice().device)
+  assert.ok(page.find('SettingsDisclosure'))
+  assert.deepEqual(recoveryTarget(page.get('img').src), { kind: 'gateway', address: 'https://node.example', device_id: entry })
+  assert.ok(page.find('Button', '复制链接'))
+})
+
+test('a browser that knows no Node starts recovery from the file alone', async () => {
+  const { device, calls } = governanceDevice()
+  device.ready = null
+  const page = screen('features/identity/recovery-controls.tsx', device, '/', 'RecoveryControls', { only: 'restore' })
+  assert.ok(page.page().includes(recoveryCopy.autoTargetHint))
+  const file = new File(['fixture'], 'recovery.json')
+  const fields: Record<string, Field> = { bundle: new Field('', [file]), password: new Field('test-passphrase'), name: new Field('browser'), address: new Field(), device_id: new Field() }
+  page.get('form').onSubmit({ preventDefault() {}, currentTarget: { elements: { namedItem: (name: string) => fields[name] }, querySelectorAll: () => [] } })
+  await new Promise(setImmediate)
+  assert.equal(JSON.stringify(calls), JSON.stringify([['begin', { file, password: 'test-passphrase', name: 'browser', entry: null }]]))
 })

@@ -2,25 +2,29 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import { fileURLToPath } from 'node:url'
 import { deviceCopy, recoveryCopy, securityCopy } from '@vibeface/client/identity/copy.ts'
-import { checkpoint, governanceDevice, governanceScreen, me, other } from '../../../app/src/lib/governance-test-harness.ts'
+import { recoveryLink } from '@vibeface/client/identity/recovery-link.ts'
+import { checkpoint, entry, governanceDevice, governanceScreen, me, other } from '../../../app/src/lib/governance-test-harness.ts'
 
 const root = fileURLToPath(new URL('../../', import.meta.url))
 const file = { name: 'recovery.json', dispose: async () => {} }
+const chosen = { canceled: false, assets: [{ uri: 'file:///r', name: file.name }] }
+const named = { kind: 'gateway', address: 'https://named.example', device_id: entry } as const
 const settle = () => new Promise(setImmediate)
 
-function screen(path: string, device: Record<string, any>, name?: string) {
-  const asked: { title: string; buttons: { text: string; onPress?: () => void }[] }[] = []
+function screen(path: string, device: Record<string, any>, name?: string, pick: () => Promise<unknown> = async () => chosen) {
+  const asked: { title: string; message: string; buttons: { text: string; onPress?: () => void }[] }[] = []
   const went: unknown[] = []
   const page = governanceScreen(root, path, device, {
     name,
     live: ['recovery/recovery', 'recovery/security-settings', 'devices/device-members', 'lib/use-run', 'lib/use-selection-owner'],
     modules: {
-      'react-native': { Alert: { alert: (title: string, _: string, buttons: { text: string }[]) => { asked.push({ title, buttons }) } } },
+      'react-native': { Alert: { alert: (title: string, message: string, buttons: { text: string }[]) => { asked.push({ title, message, buttons }) } } },
       'expo-router': { Stack: { Screen: 'Screen' }, useFocusEffect() {}, useRouter: () => ({ canDismiss: () => false, replace: (to: unknown) => went.push(to) }) },
       'expo-haptics': { notificationAsync: async () => {}, NotificationFeedbackType: {} },
-      'expo-document-picker': { getDocumentAsync: async () => ({ canceled: false, assets: [{ uri: 'file:///r', name: file.name }] }) },
+      'expo-document-picker': { getDocumentAsync: pick },
       '@/platform': { self: '这台手机', defaultName: '手机' },
-      '@/platform/files': { privateFiles: { run: (work: (active: () => boolean) => unknown) => work(() => true), retain: async () => ({ uri: 'file:///r' }), ownedFile: () => file, release() {}, releasePicker() {} } },
+      '@/platform/files': { privateFiles: { run: (work: (active: () => boolean) => unknown) => work(() => true), retain: async () => ({ uri: 'file:///r' }), ownedFile: () => ({ ...file }), release() {}, releasePicker() {} } },
+      'expo-clipboard': { getStringAsync: async () => recoveryLink(named) },
       '@/lib/layout': { useWide: () => false },
       '@/data/context': { useWorkspace: () => ({ connection: {} }) },
       '@/features/bots/phone-context': { usePhoneBots: () => null },
@@ -34,7 +38,7 @@ function screen(path: string, device: Record<string, any>, name?: string) {
     await settle()
     page.render()
   }
-  return { ...page, went, answer }
+  return { ...page, went, answer, asked }
 }
 
 test('the devices page removes another device only after confirming', async () => {
@@ -115,4 +119,77 @@ test('a device without management sees none of these controls', () => {
   const { device } = governanceDevice(false, true)
   assert.equal(screen('app/devices.tsx', device).find('SettingsGroup'), undefined)
   assert.equal(screen('app/settings.tsx', device).find('SettingsGroup'), undefined)
+})
+
+/** Opens the system picker and holds it open until `finish`. */
+async function openPicker(path: string, device: Record<string, any>, name?: string) {
+  let finish: (result: unknown) => void = () => {}, fail: (cause: Error) => void = () => {}
+  const held = new Promise((resolve, reject) => { finish = resolve; fail = reject })
+  const page = screen(path, device, name, () => held)
+  await page.press('Button', '选择恢复文件')
+  return { page, async finish(result: unknown = chosen) { finish(result); await settle(); page.render() }, async fail(cause: Error) { fail(cause); await settle(); page.render() } }
+}
+const forms = [['app/recovery.tsx', undefined], ['src/features/recovery/recovery.tsx', 'RecoveryRestore']] as const
+
+for (const [path, name] of forms) test(`a recovery file chosen while the connection reconnects is kept in ${path}`, async () => {
+  const { device } = governanceDevice()
+  let generation = 1
+  device.connectionGeneration = () => generation
+  const { page, finish } = await openPicker(path, device, name)
+  const ready = device.ready
+  generation++; device.phase = 'reconnecting'; device.ready = null
+  page.render()
+  generation++; device.phase = 'ready'; device.ready = { ...ready, generation }
+  page.render()
+  generation++
+  await finish()
+  assert.deepEqual(page.asked, [])
+  assert.ok(page.find('Button', file.name))
+})
+
+test('a recovery file that cannot be used says so', async () => {
+  const { device } = governanceDevice()
+  const moved = await openPicker('app/recovery.tsx', device)
+  device.ready = { ...device.ready, principal: { ...device.ready.principal, network_id: '9'.repeat(64) } }
+  moved.page.render()
+  await moved.finish()
+  assert.equal(moved.page.asked[0]?.title, '未能读取恢复文件')
+  assert.match(moved.page.asked[0].message, /重新选择/)
+  assert.ok(moved.page.find('Button', '选择恢复文件'))
+
+  const empty = await openPicker('app/recovery.tsx', device)
+  await empty.finish({ canceled: false, assets: null })
+  assert.match(empty.page.asked[0]?.message ?? '', /重新选择/)
+
+  const failed = await openPicker('app/recovery.tsx', device)
+  device.review = { kind: 'recovery' }
+  failed.page.render()
+  await failed.fail(new Error('picker failed'))
+  assert.equal(failed.page.asked[0]?.title, '未能读取恢复文件')
+
+  device.review = null
+  const cancelled = await openPicker('app/recovery.tsx', device)
+  await cancelled.finish({ canceled: true, assets: null })
+  assert.deepEqual(cancelled.page.asked, [])
+})
+
+test('a new phone starts recovery from the file alone, or through a Node it names', async () => {
+  const { device, calls } = governanceDevice()
+  device.ready = null
+  const page = screen('src/features/recovery/recovery.tsx', device, 'RecoveryRestore')
+  assert.ok(page.page().includes(recoveryCopy.autoTarget))
+  const submit = async () => {
+    await page.press('Button', '选择恢复文件')
+    page.get('Input', '恢复密码').onChangeText('test-passphrase')
+    page.render()
+    await page.press('Button', '下一步')
+  }
+  await submit()
+  await page.press('Button', recoveryCopy.pickTarget)
+  await page.press('Button', '粘贴')
+  assert.ok(page.page().includes(named.address))
+  await submit()
+  await page.press('Button', recoveryCopy.useAutoTarget)
+  await submit()
+  assert.equal(JSON.stringify(calls.map(([, input]) => (input as { entry: unknown }).entry)), JSON.stringify([null, named, null]))
 })

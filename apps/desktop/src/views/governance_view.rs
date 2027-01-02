@@ -481,6 +481,28 @@ impl Desktop {
                 format!("识别码 {}", recovery_code(&view.recovery_key)),
                 palette.muted,
             )));
+        if let Some(link) = view.recovery_link.clone() {
+            group = group.child(
+                row()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .child(div().text_sm().child(BY_PHONE))
+                            .child(note(BY_PHONE_HINT, palette.muted)),
+                    )
+                    .child(self.governance_button(
+                        "copy-recovery-link",
+                        COPY_LINK,
+                        cx,
+                        move |this, cx| {
+                            platform::copy_text(cx, link.clone());
+                            this.notice = Some("已复制找回链接到剪贴板。".into());
+                            this.notice_is_error = false;
+                        },
+                    )),
+            );
+        }
         let open = self.governance.rotating || view.unfinished;
         group = group.child(
             row().child(div().text_sm().child(PASSWORD)).child(
@@ -630,6 +652,12 @@ impl Desktop {
             let picked = picker.await;
             let _ = this.update(cx, |this, cx| {
                 if this.state.network_generation != generation {
+                    if matches!(&picked, Ok(Some(paths)) if !paths.is_empty()) {
+                        this.notice =
+                            Some("个人网络已切换，所选恢复文件没有用上。请重新选择。".into());
+                        this.notice_is_error = true;
+                        cx.notify();
+                    }
                     return;
                 }
                 match picked {

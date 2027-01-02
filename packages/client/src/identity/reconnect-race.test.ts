@@ -141,7 +141,7 @@ function mountReconnectHarness(options: {
               view,
             }),
             verifyAddress: () => true,
-            verifyRemoval: () => false,
+            verifyRemoval: () => null,
             verifyState: () => { throw new Error('unused') },
             sealPackage: () => new Uint8Array(),
             openPackage: async () => { throw new Error('unused') },

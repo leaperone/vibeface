@@ -28,13 +28,18 @@ import { useSelectionOwner } from '@/lib/use-selection-owner'
 
 type PickedFile = { name: string; file: OwnedPickedFile }
 
-/** Picks the recovery file from Files; the picked copy reads as the `RecoveryFile` the shared provider opens. */
-function FilePick({ picked, onPick, disabled }: { picked: PickedFile | null; onPick(file: PickedFile): void; disabled?: boolean }) {
-  const device = useDevice()
-  const connectionGeneration = device.connectionGeneration()
-  const latest = useRef({ picked, onPick, disabled, device, connectionGeneration, generation: 0, mounted: true })
-  if (latest.current.picked !== picked || latest.current.disabled !== disabled || latest.current.connectionGeneration !== connectionGeneration) latest.current.generation++
-  latest.current = { ...latest.current, picked, onPick, disabled, device, connectionGeneration }
+type Selection = ReturnType<typeof useSelectionOwner<OwnedPickedFile>>
+const dropped = () => new Error('选择文件期间页面或所连的设备已变化，这个文件没有用上。请重新选择。')
+
+/**
+ * Picks the recovery file from Files; the picked copy reads as the `RecoveryFile` the shared provider opens.
+ * The system picker can put the app in the background and drop its connection, so the choice belongs to the
+ * selection owner, which outlives a reconnect and ends with its page or network.
+ */
+function FilePick({ picked, selection, onPick, disabled }: { picked: PickedFile | null; selection: Selection; onPick(file: PickedFile): void; disabled?: boolean }) {
+  const latest = useRef({ picked, onPick, disabled, generation: 0, mounted: true })
+  if (latest.current.picked !== picked || latest.current.disabled !== disabled) latest.current.generation++
+  latest.current = { ...latest.current, picked, onPick, disabled }
   const picking = useRef(false)
   useEffect(() => {
     latest.current.mounted = true
@@ -43,26 +48,27 @@ function FilePick({ picked, onPick, disabled }: { picked: PickedFile | null; onP
   const choose = async () => {
     if (picking.current || !latest.current.mounted || latest.current.disabled) return
     picking.current = true
-    const previous = latest.current.picked, request = ++latest.current.generation, connection = latest.current.device.connectionGeneration()
-    const current = () => latest.current.mounted && !latest.current.disabled && latest.current.picked === previous && latest.current.generation === request && latest.current.device.connectionGeneration() === connection
-    let fileCurrent = () => false
+    const owner = selection.current, previous = latest.current.picked, request = ++latest.current.generation
+    const check = (active: () => boolean) => {
+      if (!active() || !owner || selection.current !== owner || !latest.current.mounted || latest.current.disabled || latest.current.picked !== previous || latest.current.generation !== request) throw dropped()
+      return owner
+    }
     try { await privateFiles.run(async (active) => {
-      fileCurrent = active
       const result = await DocumentPicker.getDocumentAsync({ type: ['application/json', 'public.json', '*/*'], copyToCacheDirectory: true })
       const asset = result.assets?.[0]
-      if (result.canceled || !asset) return
+      if (result.canceled) return
+      if (!asset) throw new Error('系统没有返回所选文件。请重新选择。')
       let candidate: OwnedPickedFile | undefined, handedOff = false
       let retained: Awaited<ReturnType<typeof privateFiles.retain>> | undefined
       const errors: unknown[] = []
       try {
-        if (!current() || !fileCurrent()) return
+        check(active)
         retained = await privateFiles.retain(asset.uri)
-        if (!current() || !fileCurrent()) return
+        const held = check(active)
         candidate = privateFiles.ownedFile(retained)
-        const replacement = { name: asset.name, file: candidate }
-        if (!current() || !fileCurrent()) return
-        latest.current.onPick(replacement)
-        handedOff = true
+        handedOff = held.replace([candidate])
+        if (!handedOff) throw dropped()
+        latest.current.onPick({ name: asset.name, file: candidate })
       } catch (cause) { errors.push(cause) }
       finally {
         if (retained && !handedOff) {
@@ -71,7 +77,7 @@ function FilePick({ picked, onPick, disabled }: { picked: PickedFile | null; onP
         try { privateFiles.releasePicker(asset.uri) } catch (cause) { errors.push(cause) }
         if (errors.length) throw errors.length === 1 ? errors[0] : new AggregateError(errors, '未能读取恢复文件或清理选择副本。')
       }
-    }) } catch (cause) { if (current() && fileCurrent()) Alert.alert('未能读取恢复文件', messageOf(cause)) }
+    }) } catch (cause) { Alert.alert('未能读取恢复文件', messageOf(cause)) }
     finally { picking.current = false }
   }
   return <Button variant="secondary" className="self-start" disabled={disabled} onPress={() => void choose()}>
@@ -83,20 +89,19 @@ function FilePick({ picked, onPick, disabled }: { picked: PickedFile | null; onP
 const passwordProps = { secureTextEntry: true, autoCapitalize: 'none', autoCorrect: false } as const
 const hint = (icon: LucideIcon, text: string, tone = 'text-muted') => <View className="flex-row items-center gap-2"><Icon as={icon} className={`size-4 ${tone}`} /><Text className={`min-w-0 flex-1 text-sm ${tone}`}>{text}</Text></View>
 
-/** Find devices again with the recovery file: the computer to go through from its QR code or link, then the file and its password. */
+/** Find devices again with the recovery file and its password, through a Node the file lists or one named by a QR code or link. */
 export function RecoveryRestore({ link }: { link?: string | null }) {
   const device = useDevice()
-  const known = [device.entry, ...device.entries].flatMap(item => item && item.kind !== 'lan' ? [item] : [])[0] ?? null
   const { busy, error, run } = useRun()
-  const [target, setTarget] = useState<ConnectionEntry | null>(() => (link && recoveryTarget(link)) || known)
+  const [target, setTarget] = useState<ConnectionEntry | null>(() => (link && recoveryTarget(link)) || null)
+  const [choosing, setChoosing] = useState(false)
   // Every recovery link the camera opens again fills in its computer.
-  useEffect(() => { const found = link ? recoveryTarget(link) : null; if (found) setTarget(found) }, [link])
+  useEffect(() => { const found = link ? recoveryTarget(link) : null; if (found) { setTarget(found); setChoosing(false) } }, [link])
   const [picked, setPicked] = useState<PickedFile | null>(null)
   const pickedRef = useRef(picked)
   const [cleanupError, setCleanupError] = useState('')
   const selection = useSelectionOwner<OwnedPickedFile>('recovery-input', () => { pickedRef.current = null; setPicked(null) }, (cause) => setCleanupError(messageOf(cause)))
   const pickFile = (next: PickedFile) => {
-    if (!selection.current?.replace([next.file])) return
     pickedRef.current = next
     setPicked(next)
   }
@@ -104,7 +109,7 @@ export function RecoveryRestore({ link }: { link?: string | null }) {
   const [name, setName] = useState(defaultName)
   const submit = () => void run('restore', async ({ current, rebind }) => {
     const submitted = pickedRef.current, owner = selection.current
-    if (!submitted || !target || !owner) throw new Error(recoveryCopy.pickFile)
+    if (!submitted || !owner) throw new Error(recoveryCopy.pickFile)
     const typed = password
     // A failed try keeps the chosen file and name; only the typed password leaves the screen.
     setPassword('')
@@ -114,29 +119,29 @@ export function RecoveryRestore({ link }: { link?: string | null }) {
     })
   })
   const locked = busy !== null || Boolean(device.review)
-  if (!target) return <PickTarget onPicked={setTarget} />
   return <View className="gap-4">
     <Text className="text-sm text-muted">{recoveryCopy.scope}</Text>
-    <View className="min-h-11 flex-row items-center gap-2 rounded-control bg-surface-muted/60 ps-3">
+    <FilePick picked={picked} selection={selection} onPick={pickFile} disabled={locked} />
+    <Input {...passwordProps} accessibilityLabel="恢复密码" placeholder="恢复密码" value={password} onChangeText={setPassword} editable={!locked} />
+    <Input accessibilityLabel={`${self}叫什么？`} placeholder={`${self}叫什么？`} value={name} onChangeText={setName} maxLength={128} editable={!locked} />
+    {choosing ? <PickTarget onPicked={(entry) => { setTarget(entry); setChoosing(false) }} /> : <View className="min-h-11 flex-row items-center gap-2 rounded-control bg-surface-muted/60 ps-3">
       <Icon as={Laptop} className="size-4 text-muted" />
       <View className="min-w-0 flex-1 py-1.5">
         <Text className="text-sm text-muted">{recoveryCopy.target}</Text>
-        <Text numberOfLines={1} ellipsizeMode="middle">{entryAddress(target)}</Text>
+        <Text numberOfLines={1} ellipsizeMode="middle">{target ? entryAddress(target) : recoveryCopy.autoTarget}</Text>
       </View>
-      <Button variant="ghost" iconOnly accessibilityLabel="换一个节点" disabled={locked} onPress={() => setTarget(null)}><Icon as={X} /></Button>
-    </View>
-    <FilePick picked={picked} onPick={pickFile} disabled={locked} />
-    <Input {...passwordProps} accessibilityLabel="恢复密码" placeholder="恢复密码" value={password} onChangeText={setPassword} editable={!locked} />
-    <Input accessibilityLabel={`${self}叫什么？`} placeholder={`${self}叫什么？`} value={name} onChangeText={setName} maxLength={128} editable={!locked} />
+      {target ? <Button variant="ghost" iconOnly accessibilityLabel={recoveryCopy.useAutoTarget} disabled={locked} onPress={() => setTarget(null)}><Icon as={X} /></Button>
+        : <Button variant="ghost" disabled={locked} onPress={() => setChoosing(true)}><Text>{recoveryCopy.pickTarget}</Text></Button>}
+    </View>}
     <ErrorText error={error || cleanupError} />
-    <Button disabled={locked || !picked || !password || !name.trim()} onPress={submit}>
+    <Button disabled={locked || choosing || !picked || !password || !name.trim()} onPress={submit}>
       <Text>{busy ? '打开中' : '下一步'}</Text>
     </Button>
   </View>
 }
 
 /** Which computer to recover through: scanned from the QR code its web page shows under 在手机上完成找回, or pasted as that link. */
-function PickTarget({ onPicked }: { onPicked(entry: ConnectionEntry): void }) {
+function PickTarget({ onPicked }: { onPicked(entry: ConnectionEntry | null): void }) {
   const [scanning, setScanning] = useState(false)
   const [text, setText] = useState('')
   const [wrong, setWrong] = useState(false)
@@ -147,7 +152,7 @@ function PickTarget({ onPicked }: { onPicked(entry: ConnectionEntry): void }) {
   }
   if (scanning) return <Scanner title={recoveryCopy.scan} onCancel={() => setScanning(false)} onScanned={(value) => { setScanning(false); take(value) }} />
   return <View className="gap-4">
-    <Text className="text-sm text-muted">{recoveryCopy.scope}</Text>
+    <Text className="text-sm text-muted">{recoveryCopy.scanWhere}</Text>
     <Button onPress={() => setScanning(true)}><Icon as={QrCode} /><Text>{recoveryCopy.scan}</Text></Button>
     <View className="gap-2">
       <Textarea accessibilityLabel={recoveryCopy.pasteLabel} placeholder={recoveryCopy.paste} autoCapitalize="none" autoCorrect={false} numberOfLines={3}
@@ -159,6 +164,7 @@ function PickTarget({ onPicked }: { onPicked(entry: ConnectionEntry): void }) {
       </Button>
     </View>
     {wrong ? <ErrorText error={recoveryCopy.notRecoveryLink} /> : null}
+    <Button variant="ghost" className="-ms-3 self-start" onPress={() => onPicked(null)}><Text>{recoveryCopy.useAutoTarget}</Text></Button>
   </View>
 }
 
@@ -385,7 +391,6 @@ export function ReplaceRecovery() {
   const [cleanupError, setCleanupError] = useState('')
   const selection = useSelectionOwner<OwnedPickedFile>(device.ready?.principal.network_id, () => { pickedRef.current = null; setPicked(null) }, (cause) => setCleanupError(messageOf(cause)))
   const pickFile = (next: PickedFile) => {
-    if (!selection.current?.replace([next.file])) return
     pickedRef.current = next
     setPicked(next)
   }
@@ -409,7 +414,7 @@ export function ReplaceRecovery() {
   const locked = busy !== null || Boolean(device.review)
   return <View className="gap-4">
     <Text className="text-sm text-muted">{recoveryCopy.replaceHint}</Text>
-    <FilePick picked={picked} onPick={change(pickFile)} disabled={locked} />
+    <FilePick picked={picked} selection={selection} onPick={change(pickFile)} disabled={locked} />
     <View className="gap-1.5">
       <Text className="text-sm font-medium">{recoveryCopy.oldPassword}</Text>
       <Input {...passwordProps} accessibilityLabel={recoveryCopy.oldPassword} value={oldPassword} onChangeText={change(setOldPassword)} editable={!locked} />

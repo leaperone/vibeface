@@ -89,6 +89,10 @@ async fn finish(key: &mut ClientKey, mut plan: IdentityPlan) -> Result<String> {
 impl Backend {
     /// Reads the directory over the open channel. A failed read keeps what was shown.
     pub(super) async fn refresh_governance(&mut self) {
+        self.read_governance(false).await;
+    }
+
+    pub(super) async fn read_governance(&mut self, entrances: bool) {
         let (Some(client), Some(key)) = (&self.client, &self.identity) else {
             return;
         };
@@ -100,11 +104,15 @@ impl Backend {
         let Ok(directory) = session.directory().await else {
             return;
         };
+        let _ = key
+            .remember_entrances(client.connection(), &directory, entrances)
+            .await;
         let scope = self.state.network_scope_key();
         let mut reminders = read_reminders(&self.profile_dir)
             .remove(&scope)
             .unwrap_or_default();
         reminders.hidden = self.hidden_recoveries.get(&scope).cloned();
+        let recovery_link = key.recovery_link();
         self.state.governance = Governance::from_directory(
             directory,
             key.device_id(),
@@ -112,7 +120,11 @@ impl Backend {
             now_ms(),
             reminders,
             IdentityPlan::exists(key),
-        );
+        )
+        .map(|view| Governance {
+            recovery_link,
+            ..view
+        });
     }
 
     fn save_reminders(&self, change: impl FnOnce(&mut Reminders)) -> Result<()> {

@@ -34,6 +34,9 @@ pub const ROTATE: &str = "换恢复密码";
 pub const REPLACE_HINT: &str = "要用现在的恢复文件和它的密码，换后旧文件作废";
 pub const REPLACED: &str = "已换密码，旧恢复文件已失效";
 pub const FILE: &str = "恢复文件";
+pub const BY_PHONE: &str = "在手机上完成找回";
+pub const BY_PHONE_HINT: &str = "在手机 App 的“用恢复文件找回”里点“指定节点”再粘贴链接";
+pub const COPY_LINK: &str = "复制链接";
 pub const PICK_FILE: &str = "选一个恢复文件。";
 pub const OLD_PASSWORD: &str = "旧密码";
 pub const NEW_PASSWORD: &str = "新密码";
@@ -61,6 +64,8 @@ pub struct Governance {
     pub reminders: Reminders,
     /// A saved identity operation, usually a rotation whose outcome is unknown.
     pub unfinished: bool,
+    /// Where a phone can reach this network to recover.
+    pub recovery_link: Option<String>,
 }
 
 /// Reminders this computer put away or keeps, per network and device.
@@ -118,6 +123,7 @@ impl Governance {
             recovery_since_ms: directory.recovery_since_ms.map(|at| at as i64),
             reminders,
             unfinished,
+            recovery_link: None,
         })
     }
 

@@ -16,7 +16,7 @@ import { Checkbox } from "@vibeface/uiarc/checkbox/checkbox.tsx"
 import { Input } from '@vibeface/uiarc/input/input.tsx'
 import { Switch } from "@vibeface/uiarc/switch/switch.tsx"
 import { Textarea } from '@vibeface/uiarc/textarea/textarea.tsx'
-import { ArchiveRestore,BellRing,CalendarClock,ChevronRight,CircleCheck,CircleMinus,CirclePlus,Copy,Download,FileKey,FileWarning,Hand,Hourglass,KeyRound,Laptop,LifeBuoy,ScanLine,Shield,ShieldAlert,ShieldCheck,ShieldX,Smartphone,WifiOff,type LucideIcon } from 'lucide-react'
+import { ArchiveRestore,BellRing,CalendarClock,ChevronRight,CircleCheck,CircleMinus,CirclePlus,Copy,Download,FileKey,FileWarning,Hand,Hourglass,KeyRound,Laptop,LifeBuoy,ScanLine,Shield,ShieldAlert,ShieldCheck,ShieldX,Smartphone,type LucideIcon } from 'lucide-react'
 import { useEffect,useMemo,useRef,useState,type ReactNode } from 'react'
 
 const PASSWORD_FORM = 'recovery-password'
@@ -54,10 +54,10 @@ export function PhoneRecovery() {
   const link = entry ? recoveryLink(entry) : null
   const qr = useMemo(() => encodeQrCode(link ?? ''), [link])
   const { copied, copy } = useClipboard(link)
+  if (!link) return null
   return <SettingsDisclosure icon={Smartphone} label={recoveryCopy.byPhone}>
-    {link ? <>
       {qr.kind === 'encoded' ? <>
-        <img src={qr.image} alt={recoveryCopy.qr} className="size-48 rounded-control bg-white p-2  " />
+        <img src={qr.image} alt={recoveryCopy.qr} className="size-48 rounded-control bg-white p-2" />
         <p className="flex items-center gap-2 text-sm text-secondary"><ScanLine aria-hidden="true" className="size-4 shrink-0" />{recoveryCopy.scanHint}</p>
       </> : <>
         <InlineError error="无法生成二维码，请复制链接。" />
@@ -66,7 +66,6 @@ export function PhoneRecovery() {
       <Button type="button" variant="secondary" size="sm" className="w-fit" onClick={() => { void copy(link) }}>
         {copied ? <CircleCheck aria-hidden="true" className="text-success" /> : <Copy aria-hidden="true" />}{copied ? '已复制' : '复制链接'}
       </Button>
-    </> : <p className="flex items-center gap-2 text-sm text-secondary"><WifiOff aria-hidden="true" className="size-4 shrink-0" />{recoveryCopy.unreachable}</p>}
   </SettingsDisclosure>
 }
 
@@ -296,8 +295,10 @@ export function RecoveryControls({ only, asked = 0 }: { only?: 'restore' | 'pass
         void run('restore', async ({ rebind }) => {
           let work: Promise<void>
           try {
-            if (!field(form, 'address').trim() || !field(form, 'device_id').trim()) throw new Error(`还没填要连的节点。在“${target ? recoveryCopy.connectTo : recoveryCopy.manual}”里填好。`)
-            work = device.beginRecovery({ file: fileOf(form), password: field(form, 'password'), name: field(form, 'name'), entry: parseEntry({ address: field(form, 'address'), device_id: field(form, 'device_id') }) }, rebind)
+            const address = field(form, 'address').trim(), device_id = field(form, 'device_id').trim()
+            const auto = !target && !address && !device_id
+            if (!auto && (!address || !device_id)) throw new Error(`还没填完要连的节点。在“${target ? recoveryCopy.connectTo : recoveryCopy.manual}”里填好。`)
+            work = device.beginRecovery({ file: fileOf(form), password: field(form, 'password'), name: field(form, 'name'), entry: auto ? null : parseEntry({ address, device_id }) }, rebind)
           }
           finally { clearPasswords(form) }
           await work
@@ -306,11 +307,11 @@ export function RecoveryControls({ only, asked = 0 }: { only?: 'restore' | 'pass
         <div className="grid gap-1.5 text-sm font-medium">恢复文件<FilePicker name="bundle" accept="application/json,.json" required /></div>
         <div ><PasswordInput label="恢复密码" name="password" autoComplete="off" required /></div>
         <div ><Input label="这个浏览器叫什么？" name="name" required maxLength={128} defaultValue={defaultBrowserName()} /></div>
-        {/* With no address yet, opening this computer's own page fills it in; typing it is the fallback. */}
-        {target ? null : <p className="flex items-center gap-2 text-sm text-secondary"><Laptop aria-hidden="true" className="size-4 shrink-0" />打开要连的节点的本机页面再找回</p>}
+        {/* With no address yet, the Nodes the file lists are tried; typing one is the fallback. */}
+        {target ? null : <p className="text-sm text-secondary">{recoveryCopy.autoTargetHint}</p>}
         <Details label={target ? recoveryCopy.connectTo : recoveryCopy.manual}>
-          <div ><Input label="访问地址" type="url" name="address" required defaultValue={target ? entryAddress(target) : ''} /></div>
-          <div ><Input label="设备编号" className="font-mono" name="device_id" required pattern="[a-f0-9]{64}" defaultValue={target?.device_id || ''} autoComplete="off" spellCheck={false} /></div>
+          <div ><Input label="访问地址" type="url" name="address" required={!!target} defaultValue={target ? entryAddress(target) : ''} /></div>
+          <div ><Input label="设备编号" className="font-mono" name="device_id" required={!!target} pattern="[a-f0-9]{64}" defaultValue={target?.device_id || ''} autoComplete="off" spellCheck={false} /></div>
         </Details>
         <InlineError error={error || null} />
         <div className="flex flex-wrap justify-end gap-2"><Button type="submit" aria-busy={busy || undefined}><BusyIcon busy={busy} />下一步</Button></div>

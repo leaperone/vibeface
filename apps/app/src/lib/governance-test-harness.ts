@@ -32,13 +32,13 @@ export function governanceDevice(canManage = true, waiting = false) {
     recovered: false, unsavedRecovery: null, review: null, joins: [], entries: [], entrances: [],
     refreshDirectory: async () => {}, disconnect() {}, dismissRotateHint() {},
     dismissPendingRecovery() { device.pendingRecovery = null },
-    revoke: record('revoke'), vetoRecovery: record('veto'), approveRecovery: record('approve'), replaceRecoveryFile: record('replace'),
+    revoke: record('revoke'), vetoRecovery: record('veto'), approveRecovery: record('approve'), replaceRecoveryFile: record('replace'), beginRecovery: async (input: unknown) => { calls.push(['begin', input]) },
   }
   return { device, calls }
 }
 
 export function governanceScreen(root: string, file: string, device: Record<string, any>, options: {
-  live: string[]; modules?: Record<string, Record<string, unknown>>; globals?: Record<string, unknown>; name?: string
+  live: string[]; props?: Record<string, unknown>; modules?: Record<string, Record<string, unknown>>; globals?: Record<string, unknown>; name?: string
 }) {
   const source = resolve(root, 'src')
   const harnesses = new Map<string, ReturnType<typeof hookHarness>>()
@@ -90,9 +90,9 @@ export function governanceScreen(root: string, file: string, device: Record<stri
 
   let tree: unknown
   const render = () => {
-    tree = expand(jsx(Root, {}), 'root')
+    tree = expand(jsx(Root, options.props ?? {}), 'root')
     for (const harness of harnesses.values()) harness.afterRender.splice(0).forEach(run => run())
-    tree = expand(jsx(Root, {}), 'root')
+    tree = expand(jsx(Root, options.props ?? {}), 'root')
   }
   render()
   const find = (type: string, label?: string) => all(tree).find(item => item.type === type

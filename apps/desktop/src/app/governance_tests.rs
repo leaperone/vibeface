@@ -284,3 +284,16 @@ fn changing_the_password_checks_the_form_and_resumes(cx: &mut TestAppContext) {
         assert!(view.governance.new.read(cx).value().is_empty());
     });
 }
+
+#[gpui_kit::test]
+fn settings_copy_the_recovery_link_for_a_phone(cx: &mut TestAppContext) {
+    let mut view = governance();
+    view.pending = None;
+    view.recovery_link = Some("vibeface://join?recover=entry".into());
+    let h = Harness::open(cx, Route::Node, Some(view));
+    h.click(cx, "copy-recovery-link");
+    assert_eq!(
+        cx.read_from_clipboard().and_then(|item| item.text()),
+        Some("vibeface://join?recover=entry".into())
+    );
+}
