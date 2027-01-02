@@ -41,6 +41,7 @@ import {
   type RpcCaller,
   type TicketSummary,
 } from '@vibeface/client/tickets.ts'
+import { useDispatchSettling, useLiveProposalRpc } from '@vibeface/client/proposal-card-state.ts'
 import { router, usePreventRemove } from 'expo-router'
 import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
 import { Alert, View } from 'react-native'
@@ -82,7 +83,7 @@ export function MobileProposalCard({
   nodesLoading = false,
   nodesError = null,
   decisionState,
-  rpc,
+  rpc: connection,
   onDispatch,
   onDismiss,
   onRefresh,
@@ -90,6 +91,7 @@ export function MobileProposalCard({
   onRefreshNodes,
 }: MobileProposalCardProps) {
   const { ready, displayScope } = useDevice()
+  const rpc = useLiveProposalRpc(proposal, connection)
   const networkId = ready?.principal.network_id ?? null
   const activeNetworkId = networkId ?? displayScope?.network_id ?? null
   const linkedTicketId = proposal.state === 'linked' && proposal.ticket ? proposal.ticket.ticket_id : null
@@ -166,6 +168,7 @@ export function MobileProposalCard({
     [],
   )
   const resolvedTarget = useMemo(() => resolveTargetNode(draft.target_node, nodes), [draft.target_node, nodes])
+  const settling = useDispatchSettling(proposal, decisionState)
 
   if (proposal.state === 'dismissed') {
     return (
@@ -173,6 +176,20 @@ export function MobileProposalCard({
         <Text className="min-w-0 flex-1 text-sm text-secondary">{proposal.draft.title || '未命名任务提议'}</Text>
         <Text className="text-xs text-muted">已忽略</Text>
       </View>
+    )
+  }
+
+  if (settling && rpc) {
+    return (
+      <AlertPanel role="status">
+        <View className="flex-row items-center justify-between gap-2">
+          <Text className="min-w-0 flex-1 text-sm font-medium text-foreground">
+            {proposal.draft.title || '任务工单'}
+          </Text>
+          <Text className="text-xs font-medium text-info">{ticketCopy.dispatching}</Text>
+        </View>
+        <Text className="text-xs text-secondary">{ticketCopy.syncingDispatch}</Text>
+      </AlertPanel>
     )
   }
 
@@ -191,7 +208,7 @@ export function MobileProposalCard({
             : '正在派发并等待同步确认，请勿重复派发。'}
         </Text>
         <View className="flex-row flex-wrap gap-2">
-          <Button variant="secondary" size="sm" onPress={onRefresh}>
+          <Button variant="secondary" size="sm" onPress={onRefresh} disabled={!rpc}>
             <Text>{ticketCopy.refreshStatus}</Text>
           </Button>
           {proposal.decision_ref ? (
@@ -385,6 +402,7 @@ export function MobileProposalCard({
           <Button
             variant="secondary"
             size="sm"
+            disabled={!rpc}
             onPress={() => router.push(`/ticket/${ticket.ticket_id}` as never)}
           >
             <Text>查看结果与日志</Text>
@@ -486,6 +504,28 @@ export function MobileProposalCard({
           </View>
         ) : null}
       </Card>
+    )
+  }
+
+  if (!rpc) {
+    return (
+      <ApprovalPanel>
+        <View className="flex-row items-center justify-between gap-2">
+          <Text className="text-sm font-medium text-foreground">工单草稿</Text>
+          <Text className="text-xs font-medium text-info">待确认</Text>
+        </View>
+        <View className="gap-1">
+          <Text className="font-medium">{draft.title || '未填写标题'}</Text>
+          <Text selectable className="text-sm">{draft.prompt || '未填写任务说明'}</Text>
+        </View>
+        <View className="gap-1 rounded-control border border-border bg-surface-muted p-3">
+          <Text className="text-xs text-secondary">
+            代理：{draft.agent || '未选择'} · 模型：{draft.model || '节点默认'}
+          </Text>
+          <Text className="font-mono text-xs text-secondary">目录：{draft.cwd || '未填写'}</Text>
+        </View>
+        <Text className="text-xs text-secondary">重新连接后可以处理这张草稿。</Text>
+      </ApprovalPanel>
     )
   }
 

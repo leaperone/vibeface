@@ -103,6 +103,28 @@ export async function getTicket(rpc: RpcCaller, ticketId: string): Promise<Ticke
   return (await rpc('ticket_get', { ticket_id: ticketId })) as TicketDetail
 }
 
+/** How long a just-dispatched ticket may take to reach the connected node before it counts as missing. */
+export const TICKET_SYNC_GRACE_MS = 30_000
+
+/** Reads a ticket for display, waiting out the gap before a new remote ticket syncs to this node. */
+export async function awaitTicket(
+  rpc: RpcCaller,
+  ticketId: string,
+  wait: { until: number; current: () => boolean; onWait: () => void; intervalMs?: number },
+): Promise<TicketDetail> {
+  for (;;) {
+    try {
+      return await getTicket(rpc, ticketId)
+    } catch (error) {
+      const missing = error instanceof Error && /ticket not found|unknown ticket/i.test(error.message)
+      if (!missing || Date.now() >= wait.until || !wait.current()) throw error
+      wait.onWait()
+      await new Promise((resolve) => setTimeout(resolve, wait.intervalMs ?? 2000))
+      if (!wait.current()) throw error
+    }
+  }
+}
+
 export async function createTicket(rpc: RpcCaller, input: TicketCreateInput): Promise<TicketDetail> {
   const params: Record<string, unknown> = {
     title: input.title,

@@ -36,6 +36,7 @@ import {
   type RpcCaller,
   type TicketSummary,
 } from '@vibeface/client/tickets.ts'
+import { useDispatchSettling, useLiveProposalRpc } from '@vibeface/client/proposal-card-state.ts'
 import { Alert } from '@vibeface/uiarc/alert/alert.tsx'
 import { Badge } from '@vibeface/uiarc/badge/badge.tsx'
 import { Button } from '@vibeface/uiarc/button/button.tsx'
@@ -70,7 +71,7 @@ export function ProposalCard({
   nodesLoading = false,
   nodesError = null,
   decisionState,
-  rpc,
+  rpc: connection,
   onDispatch,
   onDismiss,
   onRefresh,
@@ -79,6 +80,7 @@ export function ProposalCard({
   onClearError,
 }: ProposalCardProps) {
   const { ready, displayScope } = useDevice()
+  const rpc = useLiveProposalRpc(proposal, connection)
   const networkId = ready?.principal.network_id ?? null
   const activeNetworkId = networkId ?? displayScope?.network_id ?? null
   const linkedTicketId = proposal.state === 'linked' && proposal.ticket ? proposal.ticket.ticket_id : null
@@ -149,6 +151,7 @@ export function ProposalCard({
 
   const agentOptions = useMemo(() => ticketAgentSelectOptions(draft.agent), [draft.agent])
   const nodeOptions = useMemo(() => ticketNodeSelectOptions(nodes, draft.target_node), [nodes, draft.target_node])
+  const settling = useDispatchSettling(proposal, decisionState)
 
   if (proposal.state === 'dismissed') {
     return (
@@ -156,6 +159,20 @@ export function ProposalCard({
         <span className="min-w-0 break-words">{proposal.draft.title || '未命名任务提议'}</span>
         <Badge tone="neutral" size="sm">
           已忽略
+        </Badge>
+      </div>
+    )
+  }
+
+  if (settling && rpc) {
+    return (
+      <div role="status" className="flex flex-wrap items-center justify-between gap-2 rounded-panel border border-border bg-surface p-4">
+        <div className="min-w-0">
+          <h4 className="text-sm font-medium text-foreground">{proposal.draft.title || '任务工单'}</h4>
+          <p className="mt-0.5 text-xs text-secondary">{ticketCopy.syncingDispatch}</p>
+        </div>
+        <Badge tone="info" size="sm">
+          {ticketCopy.dispatching}
         </Badge>
       </div>
     )
@@ -178,7 +195,7 @@ export function ProposalCard({
           </Badge>
         </div>
         <div className="flex flex-wrap items-center gap-2">
-          <Button type="button" variant="secondary" size="sm" onClick={onRefresh}>
+          <Button type="button" variant="secondary" size="sm" onClick={onRefresh} disabled={!rpc}>
             <RefreshCw className="h-3.5 w-3.5" />
             {ticketCopy.refreshStatus}
           </Button>
@@ -372,12 +389,19 @@ export function ProposalCard({
         ) : null}
 
         <div className="flex flex-wrap items-center gap-2">
-          <Link to="/tickets/$ticketId" params={{ ticketId: ticket.ticket_id }}>
-            <Button type="button" variant="secondary" size="sm">
+          {rpc ? (
+            <Link to="/tickets/$ticketId" params={{ ticketId: ticket.ticket_id }}>
+              <Button type="button" variant="secondary" size="sm">
+                查看结果与日志
+                <ArrowUpRight className="h-3.5 w-3.5" />
+              </Button>
+            </Link>
+          ) : (
+            <Button type="button" variant="secondary" size="sm" disabled>
               查看结果与日志
               <ArrowUpRight className="h-3.5 w-3.5" />
             </Button>
-          </Link>
+          )}
           {ticket.state === 'open' ? (
             <Button
               type="button"
@@ -505,6 +529,25 @@ export function ProposalCard({
             </div>
           </div>
         ) : null}
+      </div>
+    )
+  }
+
+  if (!rpc) {
+    return (
+      <div className="flex flex-col gap-3 rounded-panel border border-border bg-surface p-4">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <h4 className="text-sm font-medium text-foreground">待确认工单草稿</h4>
+          <Badge tone="info" size="sm">待确认</Badge>
+        </div>
+        <div className="flex flex-col gap-1 text-sm text-foreground">
+          <p className="break-words font-medium">{draft.title || '未填写标题'}</p>
+          <p className="whitespace-pre-wrap break-words">{draft.prompt || '未填写任务说明'}</p>
+        </div>
+        <p className="break-all text-xs text-secondary">
+          代理：{draft.agent || '未选择'} · 模型：{draft.model || '节点默认'} · 目录：{draft.cwd || '未填写'}
+        </p>
+        <p className="text-xs text-secondary">重新连接后可以处理这张草稿。</p>
       </div>
     )
   }

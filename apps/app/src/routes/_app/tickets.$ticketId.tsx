@@ -28,8 +28,9 @@ import {
   toTicketSubmissionConnection,
 } from '@vibeface/client/ticket-submission.ts'
 import {
+  TICKET_SYNC_GRACE_MS,
+  awaitTicket,
   cancelTicket,
-  getTicket,
   getTicketLogs,
   type TicketDetail,
   type TicketLogsResponse,
@@ -59,6 +60,7 @@ function TicketDetailPage() {
   const [nodes, setNodes] = useState<NodeInfo[]>([])
   const [logs, setLogs] = useState<TicketLogsResponse | null>(null)
   const [loading, setLoading] = useState(false)
+  const [syncing, setSyncing] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const [busy, setBusy] = useState(false)
 
@@ -79,6 +81,7 @@ function TicketDetailPage() {
   activeScopeRef.current = scopeKey
   const hasDetailRef = useRef(false)
   hasDetailRef.current = Boolean(detail)
+  const syncUntil = useRef(0)
 
   const submissionScope = useMemo(
     () => (activeNetworkId ? ticketRetryScope(activeNetworkId, ticketId) : null),
@@ -110,7 +113,15 @@ function TicketDetailPage() {
         setError(null)
       }
       try {
-        const [ticket, nodeList] = await Promise.all([getTicket(rpc, ticketId), listNodes(rpc)])
+        if (!syncUntil.current) syncUntil.current = Date.now() + TICKET_SYNC_GRACE_MS
+        const [ticket, nodeList] = await Promise.all([
+          awaitTicket(rpc, ticketId, {
+            until: hasDetailRef.current ? 0 : syncUntil.current,
+            current: () => current === reqSeq.current && ready.isCurrent(),
+            onWait: () => setSyncing(true),
+          }),
+          listNodes(rpc),
+        ])
         if (current !== reqSeq.current || activeScopeRef.current !== startScope || !ready.isCurrent()) return
         setDetail(ticket)
         setNodes(nodeList)
@@ -119,7 +130,10 @@ function TicketDetailPage() {
         if (current !== reqSeq.current || activeScopeRef.current !== startScope || !ready.isCurrent()) return
         setError(botErrorMessage(err, background ? '刷新工单详情' : '读取工单详情'))
       } finally {
-        if (current === reqSeq.current) setLoading(false)
+        if (current === reqSeq.current) {
+          setLoading(false)
+          setSyncing(false)
+        }
       }
     },
     [ready, rpc, ticketId],
@@ -132,6 +146,8 @@ function TicketDetailPage() {
   useEffect(() => {
     reqSeq.current += 1
     actionSeq.current += 1
+    syncUntil.current = 0
+    setSyncing(false)
     setDetail(null)
     setLogs(null)
     setError(null)
@@ -156,6 +172,9 @@ function TicketDetailPage() {
     })
     return () => {
       stop()
+      reqSeq.current += 1
+      setLoading(false)
+      setSyncing(false)
       if (timer) clearTimeout(timer)
     }
   }, [ready, load])
@@ -399,8 +418,11 @@ function TicketDetailPage() {
         </Alert>
       ) : null}
 
-      {loading && !detail ? (
-        <Skeleton label="正在读取工单" lines={4} />
+      {(loading || syncing) && !detail ? (
+        <div className="flex flex-col gap-2">
+          {syncing ? <p role="status" className="text-sm text-secondary">{ticketCopy.syncingTicket}</p> : null}
+          <Skeleton label="正在读取工单" lines={4} />
+        </div>
       ) : detail && status ? (
         <Card
           title={detail.title}
