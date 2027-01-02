@@ -2514,6 +2514,9 @@ mod tests {
             intent: vibeface_client::BotIntent::Ticket,
         });
         let key = send_payload.write_key();
+        let summary = send_payload.summary_lines("node-a").join("\n");
+        assert!(summary.contains("生成工单草稿（ticket，由模型起草）"));
+        assert!(!summary.contains("不调用模型"));
 
         let frozen = begin_new_write(&mut writes, send_payload, "node-a".into(), 1).unwrap();
         // Duplicate submit while in-flight is rejected.

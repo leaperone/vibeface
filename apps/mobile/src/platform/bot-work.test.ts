@@ -1,7 +1,10 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { resolveWork, prerequisiteHint, workCopy } from '@vibeface/client/bot-work.ts'
-import type { BotProfile, BotProposal, BotThread } from '@vibeface/client/bots.ts'
+import { readFileSync } from 'node:fs'
+import { planCommand, planStepPrefix, resolveWork, prerequisiteHint, workCopy } from '@vibeface/client/bot-work.ts'
+import { validateDispatchDraft, type BotProfile, type BotProposal, type BotThread } from '@vibeface/client/bots.ts'
+import type { NodeInfo } from '@vibeface/client/nodes.ts'
+import { draftEditLabel } from '../features/bots/bot-settings-state.ts'
 const bot: BotProfile = { bot_id: 'bot', name: 'A', call_ref: 'create', revision: 'v1', revision_order: '1', updated_at_ms: 1,
   project: '', instructions: '', memory: '', agent: 'codex', cwd: '/test' }
 const first: BotProposal = { proposal_id: 'p1', state: 'pending', draft: { title: 'Build', prompt: 'compile', cwd: '/test', agent: 'codex' } }
@@ -33,7 +36,21 @@ test('an explicit plan command targets one group and pending dependencies disabl
 })
 
 test('work leftover copy stays on workCopy', () => {
-  assert.equal(workCopy.planHint, '按下方顺序编号。发送“确认执行计划”可按依赖派发同项目的全部步骤。')
+  assert.equal(workCopy.planHint, '按依赖顺序派发。同项目的全部步骤可以一起确认，也可以发送“确认执行计划”。')
   assert.equal(workCopy.draftHint, '可回复“确认派发”“修改草稿…”或“取消草稿”。')
   assert.notEqual(workCopy.handoffTitle, workCopy.handoffBody)
+})
+
+test('a complete step waiting on an earlier one offers editing, not completion', () => {
+  const nodes: NodeInfo[] = [{ device_id: 'mac', name: 'Mac', online: true, local: false, revoked: false, head_hash: '', max_seq: 1 }]
+  const ready: BotProposal = { ...second, draft: { ...second.draft, target_node: 'mac' } }
+  assert.match(prerequisiteHint(ready, [first, ready])!, /等待第 1 步/)
+  assert.equal(draftEditLabel(false, validateDispatchDraft(ready.draft, nodes)), '编辑工单')
+  assert.equal(draftEditLabel(false, validateDispatchDraft({ ...ready.draft, cwd: '' }, nodes)), '补全工单')
+  assert.equal(draftEditLabel(true, null), '收起编辑')
+  const card = readFileSync(new URL('../features/bots/proposal-card.tsx', import.meta.url), 'utf8')
+  assert.match(card, /const draftProblem = validateDispatchDraft\(draft, nodes\)/)
+  assert.match(card, /draftEditLabel\(editingDraft, draftProblem\)/)
+  assert.equal(planStepPrefix(1, 2), '第 2 步 / 共 2 步 · ')
+  assert.equal(planCommand(thread([first, second]), [first, second]), '确认执行计划')
 })

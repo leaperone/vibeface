@@ -1,7 +1,10 @@
-import type { BotProposal, BotThread, BotWork } from './bots.ts'
+import type { BotProposal, BotThread, BotWork, TicketDraft } from './bots.ts'
 
 export const workCopy = {
-  planHint: '按下方顺序编号。发送“确认执行计划”可按依赖派发同项目的全部步骤。',
+  planHint: '按依赖顺序派发。同项目的全部步骤可以一起确认，也可以发送“确认执行计划”。',
+  runPlan: '确认执行计划',
+  resumePlan: '继续执行计划',
+  ticketDraftHint: '由模型结合对话起草 · 确认后才会派发',
   draftHint: '可回复“确认派发”“修改草稿…”或“取消草稿”。',
   syncFirst: '请先将手机对话同步到节点。',
   handoffTitle: '交给节点处理工单？',
@@ -33,7 +36,7 @@ export function resolveWork(text: string, live?: BotThread | null, locked: (id: 
   if (pending.some(card => locked(card.proposal_id))) return { problem: '请先在工单卡片上提交修改或检查上次操作的结果。' }
   const group = live.messages.find(m => m.proposals.includes(pending[0]))!.proposals
   if (kind === 'run_plan' ? !pending.every(p => group.includes(p)) : pending.length !== 1) {
-    return { problem: '有多个待办，请在对应卡片上操作。执行同一组所有步骤可发送“确认执行计划”。' }
+    return { problem: '有多个待办，请在对应卡片上操作。执行同一组所有步骤可点“确认执行计划”。' }
   }
   if (kind === 'revise' && group.some(p => p.draft.depends_on?.length)) return { problem: '请在计划中编辑对应步骤，保留原有依赖。' }
   return { action: { kind, proposal_id: pending[0].proposal_id, revision } }
@@ -50,4 +53,21 @@ export function prerequisiteHint(card: BotProposal, group: readonly BotProposal[
     if (parent.ticket?.state !== 'finished') return `等待第 ${step} 步成功后派发。`
   }
   return null
+}
+
+export function planStepPrefix(index: number, total: number): string {
+  return total > 1 ? `第 ${index + 1} 步 / 共 ${total} 步 · ` : ''
+}
+
+// The button sends the same command a user could type, so it appears only where that command applies.
+export function planCommand(live: BotThread | null | undefined, group: readonly BotProposal[]): string | null {
+  if (!live || group.length < 2) return null
+  const pending = live.messages.flatMap(message => message.proposals).filter(card => card.state === 'pending')
+  if (!pending.length || !pending.every(card => group.some(step => step.proposal_id === card.proposal_id))) return null
+  return pending.length < group.length ? workCopy.resumePlan : workCopy.runPlan
+}
+
+export function draftEdited(original: TicketDraft, edited: TicketDraft): boolean {
+  return (['title', 'prompt', 'cwd', 'target_node', 'agent', 'model'] as const)
+    .some(field => (original[field] ?? '') !== (edited[field] ?? ''))
 }
