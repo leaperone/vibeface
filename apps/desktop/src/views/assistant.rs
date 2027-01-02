@@ -1044,7 +1044,7 @@ impl Desktop {
                         .border_color(palette.border)
                         .text_sm()
                         .text_color(palette.text_muted)
-                        .child("暂无对话记录。在下方输入消息即可开始对话，或点击「生成工单草稿」直接生成可审核的任务提案。"),
+                        .child("暂无对话记录。在下方输入消息即可开始对话，或点击「生成工单草稿」，由模型结合对话起草可审核的任务提案。"),
                 );
             } else {
                 for msg in &thread.messages {

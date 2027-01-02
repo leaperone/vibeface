@@ -229,7 +229,7 @@ impl FrozenWritePayload {
             Self::BotSend(req) => {
                 let intent_label = match req.intent {
                     BotIntent::Chat => "普通对话（chat）",
-                    BotIntent::Ticket => "生成工单草稿（ticket，不调用模型）",
+                    BotIntent::Ticket => "生成工单草稿（ticket，由模型起草）",
                 };
                 vec![
                     format!(

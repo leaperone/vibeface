@@ -70,3 +70,8 @@ export function replyModeStatusText(input: {
   if (!input.connected) return '节点离线，可切到手机 API 继续聊'
   return '仅由节点回复，工单需单独确认'
 }
+
+// Only invalid fields ask the user to complete the draft; waiting on an earlier step does not.
+export function draftEditLabel(editing: boolean, draftProblem: string | null): string {
+  return editing ? '收起编辑' : draftProblem ? '补全工单' : '编辑工单'
+}
