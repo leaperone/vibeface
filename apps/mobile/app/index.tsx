@@ -6,6 +6,7 @@ import { BotFace, ScreenFaces } from '@/components/bot-face'
 import { ConnectionMenu, OfflineBar } from '@/components/connection-pill'
 import { useWorkspace } from '@/data/context'
 import { usePhoneBots } from '@/features/bots/phone-context'
+import { RecoveryBanner } from '@/features/recovery/recovery'
 import { listTime } from '@/lib/time'
 import { useBots } from '@vibeface/client/bots-context.tsx'
 import { router, Stack, useFocusEffect } from 'expo-router'
@@ -65,6 +66,7 @@ export default function BotsHomeScreen() {
           refreshing={state.listLoading && state.bots.length > 0}
           onRefresh={state.connected ? () => void store.refreshAll() : undefined}
           ListHeaderComponent={<>
+            <RecoveryBanner className="mx-3 my-2" />
             {!state.connected ? <OfflineBar className="mx-3 my-2" /> : null}
             {state.listError ? (
               <View className="flex-row items-center gap-2 px-4 py-2">

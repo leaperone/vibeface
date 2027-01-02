@@ -7,6 +7,7 @@ import { humanError } from './lib/errors.ts'
 import { isRecord, messageOf } from './lib/node.ts'
 import type { NodeInfo } from './nodes.ts'
 import {
+  expectTicketSync,
   type RpcCaller,
   type TicketCreateInput,
   type TicketDetail,
@@ -489,7 +490,7 @@ export async function sendBotMessage(rpc: RpcCaller, input: BotSendInput): Promi
   }
   if (input.intent) params.intent = input.intent
   if (input.work) params.work = input.work
-  return parseWriteReceipt(await rpc('bot_send', params), parseBotThread)
+  return expectDispatched(parseWriteReceipt(await rpc('bot_send', params), parseBotThread))
 }
 
 export async function decideBotProposal(rpc: RpcCaller, input: BotDecideInput): Promise<BotThread> {
@@ -509,7 +510,14 @@ export async function decideBotProposal(rpc: RpcCaller, input: BotDecideInput): 
   if (input.decision === 'dispatch') {
     params.draft = serializeTicketDraft(input.draft)
   }
-  return parseWriteReceipt(await rpc('bot_decide', params), parseBotThread)
+  return expectDispatched(parseWriteReceipt(await rpc('bot_decide', params), parseBotThread))
+}
+
+function expectDispatched(thread: BotThread): BotThread {
+  for (const message of thread.messages) {
+    for (const proposal of message.proposals) expectTicketSync(proposal.ticket_id ?? proposal.ticket?.ticket_id)
+  }
+  return thread
 }
 
 // --- Domain helpers shared by Web & Mobile ---

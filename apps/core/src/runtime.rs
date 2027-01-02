@@ -516,18 +516,24 @@ impl Runtime {
     ) -> Result<AuthorizationView> {
         let view = incoming.project()?;
         let network_id = incoming.genesis.network_id.clone();
-        self.store
+        let changed = self
+            .store
             .call("membership.install", move |s| {
                 let tx = s
                     .connection
                     .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-                crate::store::install_trust_bundle_in(&tx, &network_id, &incoming)?;
+                let changed = crate::store::install_trust_bundle_in(&tx, &network_id, &incoming)?;
                 tx.commit()?;
-                Ok(())
+                Ok(changed)
             })
             .await?;
         self.store.mark_membership_dirty();
         self.store.refresh_membership().await?;
+        // Clients reread the directory on this notice, so a removal or a waiting recovery
+        // reaches every open page without reconnecting.
+        if changed {
+            self.publish_reread(&view.network_id);
+        }
         Ok(view)
     }
 
@@ -1266,7 +1272,13 @@ mod rpc_auth_tests {
         let peer = LocalIdentity::generate();
         let outsider = LocalIdentity::generate();
         let state = id.sign_network_fixture(1, vec![id.device_id()?, peer.device_id()?])?;
+        let mut events = node.events.subscribe();
+        node.install_membership(state.clone()).await?;
+        let update = events.try_recv()?;
+        assert_eq!(update.network_id, state.genesis.network_id);
+        assert_eq!(update.payload["type"], "changed");
         node.install_membership(state).await?;
+        assert!(events.try_recv().is_err(), "unchanged membership is quiet");
         let ws_path = dir.join("ws");
         node.configure_node(
             NodeSettings {

@@ -364,6 +364,7 @@ fn validate_locations(root: &Path, data: &RegistryData) -> Result<()> {
         for name in [
             "client.json",
             "approvals.json",
+            "entrances.json",
             "identity-operation.json",
             "enrollment.json",
             "delivery-intents.json",

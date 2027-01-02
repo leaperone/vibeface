@@ -2,6 +2,8 @@
 //! `vibeface_client::Client` for persistent Bots, Tickets, and Devices, with per-Bot opt-in
 //! local HTTPS direct fallback (memory-only keys, scoped continuity, and once-only `bot_import_turn`
 //! / `bot_import_status` replication on reconnect).
+mod governance;
+
 use crate::{
     host::DesktopHost,
     ui::{
@@ -10,10 +12,11 @@ use crate::{
     },
     views::bots_state::{
         BotDecideReconcile, BotUpdateReconcile, OlderRefreshTargets, ThreadMergeMode,
-        begin_manual_retry, begin_new_write, begin_reconcile, build_direct_context,
-        build_import_turn_request, discard_write_if_allowed, finish_reconcile_failed,
-        finish_reconcile_not_found, finish_write_err, finish_write_ok, mark_in_flight_uncertain,
-        merge_bot_list, merge_bot_profile, merge_bot_thread_with_mode, next_older_refresh_cursor,
+        TicketSyncGrace, begin_manual_retry, begin_new_write, begin_reconcile,
+        build_direct_context, build_import_turn_request, discard_write_if_allowed,
+        finish_reconcile_failed, finish_reconcile_not_found, finish_write_err, finish_write_ok,
+        mark_in_flight_uncertain, merge_bot_list, merge_bot_profile, merge_bot_thread_with_mode,
+        merge_live_bot_thread, next_older_refresh_cursor, recent_thread_snapshot,
         reconcile_bot_create_match, reconcile_bot_decide_match, reconcile_bot_send_match,
         reconcile_bot_update_match, reconcile_proposal_writes, reconcile_ticket_match, short_id,
         should_poll_active, ticket_rejection_message, turn_ids_in_thread, validate_direct_text,
@@ -27,7 +30,7 @@ use std::{
     collections::{BTreeMap, BTreeSet, HashSet},
     path::PathBuf,
     sync::Arc,
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tokio::{
     runtime::Handle,
@@ -108,6 +111,10 @@ pub enum Command {
         id: String,
         code: String,
         manage: bool,
+    },
+    Govern {
+        network_generation: u64,
+        command: crate::views::governance::GovernanceCommand,
     },
 }
 
@@ -197,6 +204,11 @@ pub enum Event {
         bot_id: String,
     },
     WriteDiscarded(WriteKey),
+    GovernanceDone {
+        generation: u64,
+        text: Option<String>,
+        error: bool,
+    },
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -245,6 +257,12 @@ pub struct Backend {
     bot_thread_seq: BTreeMap<String, u64>,
     ticket_list_seq: u64,
     poll_ticks: u32,
+    sync_grace: TicketSyncGrace,
+    /// Logs asked for while the selected ticket was still syncing.
+    syncing_ticket_logs: Option<bool>,
+    hidden_recoveries: BTreeMap<String, String>,
+    /// The connected Node was removed; keep trying the other member Nodes.
+    moving: bool,
     events: mpsc::UnboundedSender<Event>,
     snapshots: watch::Sender<Arc<DesktopState>>,
 }
@@ -286,6 +304,10 @@ impl Backend {
                 bot_thread_seq: BTreeMap::new(),
                 ticket_list_seq: 0,
                 poll_ticks: 0,
+                sync_grace: TicketSyncGrace::default(),
+                syncing_ticket_logs: None,
+                hidden_recoveries: BTreeMap::new(),
+                moving: false,
                 events: event_tx,
                 snapshots: snap_tx,
             };
@@ -332,7 +354,7 @@ impl Backend {
                         backend.publish();
                     }
                     _ = poll_timer.tick() => {
-                        if !backend.state.connected && backend.state.bot_direct.values().any(|d| !d.pending_turns.is_empty() && !d.unsaved) {
+                        if !backend.state.connected && (backend.moving || backend.state.bot_direct.values().any(|d| !d.pending_turns.is_empty() && !d.unsaved)) {
                             if reconnect_after > 0 {
                                 reconnect_after -= 1;
                             } else {
@@ -340,6 +362,12 @@ impl Backend {
                                     reconnect_after = reconnect_delay;
                                     reconnect_delay = (reconnect_delay * 2).min(30);
                                 } else {
+                                    if std::mem::take(&mut backend.moving)
+                                        && let Some(client) = &backend.client
+                                        && let Ok(nodes) = client.nodes().await
+                                    {
+                                        backend.state.nodes = nodes;
+                                    }
                                     backend.refresh_live_state(true).await;
                                 }
                                 backend.publish();
@@ -352,6 +380,13 @@ impl Backend {
                             backend.poll_ticks += 1;
                             backend.refresh_live_state(true).await;
                             backend.publish();
+                        } else if backend.state.syncing_ticket.is_some() {
+                            if let Some(client) = backend.client.clone() {
+                                backend.refresh_syncing_ticket(&client).await;
+                            }
+                            backend.publish();
+                        } else if backend.sync_grace.update_settling(&mut backend.state, Instant::now()) {
+                            backend.publish();
                         }
                     }
                 }
@@ -362,7 +397,9 @@ impl Backend {
         (cmd_tx, event_rx, snap_rx, stop_tx, task)
     }
 
-    fn publish(&self) {
+    fn publish(&mut self) {
+        self.sync_grace
+            .update_settling(&mut self.state, Instant::now());
         let _ = self.snapshots.send(Arc::new(self.state.clone()));
         let _ = self.events.send(Event::StateUpdated);
     }
@@ -421,6 +458,7 @@ impl Backend {
                 && recent.bot.bot_id == bot_id
             {
                 self.state.bot_threads.insert(bot_id.clone(), recent);
+                self.state.cached_bot_threads.insert(bot_id.clone());
             }
             let key_loaded =
                 self.direct_keys
@@ -463,20 +501,7 @@ impl Backend {
             return;
         };
         let skey = scope_storage_key(&net, &dev);
-        let start = thread.messages.len().saturating_sub(24);
-        let recent = BotThread {
-            bot: thread.bot.clone(),
-            messages: thread.messages[start..]
-                .iter()
-                .map(|m| {
-                    let mut copy = m.clone();
-                    copy.proposals.clear();
-                    copy
-                })
-                .collect(),
-            next_before: None,
-            pending: None,
-        };
+        let recent = recent_thread_snapshot(thread);
         let scoped = self.direct_store.scopes.entry(skey).or_default();
         let entry = scoped.per_bot.entry(bot_id.to_owned()).or_default();
         if entry.recent_thread.as_ref() != Some(&recent) {
@@ -672,12 +697,14 @@ impl Backend {
         self.identity = None;
         self.state.last_invite_link = None;
         self.state.pending_joins.clear();
+        self.state.governance = None;
         self.pushes = None;
         self.state.connected = false;
         self.state.status_label = "已断开".into();
         self.state.refreshing = false;
         self.state.bots_loading = false;
         self.state.tickets_loading = false;
+        self.state.syncing_ticket = None;
         mark_in_flight_uncertain(&mut self.state.writes, "连接已断开，操作结果未确认。");
     }
 
@@ -701,7 +728,7 @@ impl Backend {
                 std::env::var("VIBEFACE_CLIENT_PASSPHRASE").unwrap_or_default(),
             ),
         };
-        let key = ClientKey::open(&key_dir, passphrase.trim_end_matches(['\r', '\n']))
+        let mut key = ClientKey::open(&key_dir, passphrase.trim_end_matches(['\r', '\n']))
             .context("桌面客户端身份尚未解锁；请先通过配对或 CLI 加入个人网络。")?;
         let endpoint = key.remembered_endpoint()?;
         let next_network_id = key.network_id().map(str::to_owned);
@@ -721,6 +748,7 @@ impl Backend {
                 next_node_id.clone(),
             );
             self.recent_bot_writes.clear();
+            self.sync_grace = TicketSyncGrace::default();
             self.bot_thread_seq.clear();
             self.hydrate_direct_scope();
         } else {
@@ -733,7 +761,16 @@ impl Backend {
             }
         }
 
-        let client = Client::connect_endpoint(&endpoint, &key).await?;
+        let (connection, endpoint) = match key.resume().await {
+            Ok(reached) => reached,
+            Err(_) if key.is_moving() => {
+                self.moving = true;
+                anyhow::bail!("所连的节点已被移出，暂时连不上其他节点。稍后会自动重试。");
+            }
+            Err(error) => return Err(error),
+        };
+        self.state.connected_node_id = Some(endpoint.node_id().to_owned());
+        let client = Client::new(connection);
         let _ = client.subscribe(&Vector::default(), None).await;
         self.pushes = Some(client.connection().subscribe());
         self.state.connected = true;
@@ -743,28 +780,48 @@ impl Backend {
         );
         self.identity = Some(key);
         self.client = Some(client.clone());
+        self.read_governance(true).await;
         if !was_connected {
             self.sync_all_pending_direct_turns(&client).await;
         }
         Ok(client)
     }
 
+    /// A channel the Node dropped. When that Node was removed, the next poll moves to another.
+    async fn dropped(&mut self) {
+        let key = self.identity.take();
+        self.handle_disconnect();
+        if let Some(key) = key
+            && key.must_move().await
+        {
+            self.moving = true;
+            self.state.status_label = "正在改连其他节点".into();
+        }
+    }
+
     async fn handle_push(&mut self, push: Result<Value, broadcast::error::RecvError>) {
         match push {
             Ok(payload) => {
                 if payload["type"].as_str() == Some("disconnected") {
-                    self.handle_disconnect();
+                    self.dropped().await;
                     return;
                 }
                 self.poll_ticks = 0;
+                if matches!(
+                    payload["payload"]["type"].as_str(),
+                    Some("changed" | "resync")
+                ) {
+                    self.refresh_governance().await;
+                }
                 self.refresh_live_state(false).await;
             }
             Err(broadcast::error::RecvError::Lagged(_)) => {
                 self.poll_ticks = 0;
+                self.refresh_governance().await;
                 self.refresh_live_state(false).await;
             }
             Err(broadcast::error::RecvError::Closed) => {
-                self.handle_disconnect();
+                self.dropped().await;
             }
         }
     }
@@ -775,7 +832,7 @@ impl Backend {
             return;
         };
         if !client.connection().is_open() {
-            self.handle_disconnect();
+            self.dropped().await;
             return;
         }
         if (self.state.last_invite_link.is_some() || !self.state.pending_joins.is_empty())
@@ -810,7 +867,63 @@ impl Backend {
         self.refresh_selected_ticket(&client).await;
     }
 
+    async fn select_ticket(&mut self, client: &Client, ticket_id: String) -> Result<()> {
+        let detail = match client.ticket_get(&ticket_id).await {
+            Ok(detail) => detail,
+            Err(err)
+                if self.sync_grace.awaits_ticket(
+                    &ticket_id,
+                    &format!("{err:#}"),
+                    Instant::now(),
+                ) =>
+            {
+                self.state.selected_ticket = None;
+                self.state.ticket_logs = None;
+                self.state.syncing_ticket = Some(ticket_id);
+                return Ok(());
+            }
+            Err(err) => {
+                self.state.syncing_ticket = None;
+                return Err(err);
+            }
+        };
+        self.sync_grace.ticket_synced(&ticket_id);
+        let logs = self.syncing_ticket_logs.take();
+        self.state.syncing_ticket = None;
+        self.state
+            .ticket_details
+            .insert(detail.ticket_id.clone(), detail.clone());
+        self.state.selected_ticket = Some(detail);
+        self.state.ticket_logs = None;
+        let _ = self.events.send(Event::TicketDetailLoaded {
+            ticket_id: ticket_id.clone(),
+        });
+        if let Some(tail) = logs {
+            self.state.ticket_logs = Some(
+                client
+                    .ticket_logs(&ticket_id, None, Some(65536), tail)
+                    .await?,
+            );
+        }
+        Ok(())
+    }
+
+    async fn refresh_syncing_ticket(&mut self, client: &Client) {
+        if let Some(ticket_id) = self.state.syncing_ticket.clone()
+            && let Err(err) = self.select_ticket(client, ticket_id).await
+        {
+            self.syncing_ticket_logs = None;
+            let message = format!("{err:#}");
+            self.state.last_error = Some(message.clone());
+            let _ = self.events.send(Event::Notice {
+                text: message,
+                error: true,
+            });
+        }
+    }
+
     async fn refresh_selected_ticket(&mut self, client: &Client) {
+        self.refresh_syncing_ticket(client).await;
         if let Some(ticket_id) = self.state.selected_ticket.as_ref().map(|t| &t.ticket_id)
             && let Ok(detail) = client.ticket_get(ticket_id).await
         {
@@ -864,7 +977,7 @@ impl Backend {
         } else {
             ThreadMergeMode::Latest
         };
-        let merged = merge_bot_thread_with_mode(self.state.bot_threads.get(bot_id), fetched, mode);
+        let merged = merge_live_bot_thread(&mut self.state, bot_id, fetched, mode);
         merge_bot_profile(&mut self.state.bots, merged.bot.clone());
         self.remember_thread_in_direct_store(bot_id, &merged);
         self.state.bot_threads.insert(bot_id.to_owned(), merged);
@@ -1188,8 +1301,10 @@ impl Backend {
                 match client.bot_send(req.clone()).await {
                     Ok(thread) => {
                         finish_write_ok(&mut self.state.writes, &key);
-                        let merged = merge_bot_thread_with_mode(
-                            self.state.bot_threads.get(&bot_id),
+                        self.sync_grace.expect_thread(&thread, Instant::now());
+                        let merged = merge_live_bot_thread(
+                            &mut self.state,
+                            &bot_id,
                             thread,
                             ThreadMergeMode::Latest,
                         );
@@ -1232,6 +1347,7 @@ impl Backend {
                 match client.bot_decide(req.clone()).await {
                     Ok(thread) => {
                         finish_write_ok(&mut self.state.writes, &key);
+                        self.sync_grace.expect_thread(&thread, Instant::now());
                         let covered = turn_ids_in_thread(&thread);
                         let proposal_in_latest = thread
                             .messages
@@ -1242,8 +1358,9 @@ impl Backend {
                         *entry = entry.wrapping_add(1);
                         let seq = *entry;
 
-                        let merged = merge_bot_thread_with_mode(
-                            self.state.bot_threads.get(&bot_id),
+                        let merged = merge_live_bot_thread(
+                            &mut self.state,
+                            &bot_id,
                             thread,
                             ThreadMergeMode::Latest,
                         );
@@ -1300,6 +1417,8 @@ impl Backend {
                             .ticket_details
                             .insert(new_id.clone(), detail.clone());
                         self.state.selected_ticket = Some(detail);
+                        self.state.syncing_ticket = None;
+                        self.sync_grace.expect_ticket(&new_id, Instant::now());
                         self.state.ticket_logs = None;
                         let _ = self.refresh_tickets_read_only(client).await;
                         let _ = self.events.send(Event::TicketCreated {
@@ -1344,6 +1463,8 @@ impl Backend {
                             .ticket_details
                             .insert(new_id.clone(), detail.clone());
                         self.state.selected_ticket = Some(detail);
+                        self.state.syncing_ticket = None;
+                        self.sync_grace.expect_ticket(&new_id, Instant::now());
                         self.state.ticket_logs = None;
                         let _ = self.refresh_tickets_read_only(client).await;
                         let _ = self.events.send(Event::TicketRetried {
@@ -1666,12 +1787,11 @@ impl Backend {
                 match client.ticket_receipt(target, reference).await {
                     Ok(Some(ticket)) => {
                         finish_write_ok(&mut self.state.writes, &key);
-                        if let Ok(detail) = client.ticket_get(&ticket.ticket_id).await {
-                            self.state
-                                .ticket_details
-                                .insert(detail.ticket_id.clone(), detail.clone());
-                            self.state.selected_ticket = Some(detail);
-                        }
+                        self.sync_grace
+                            .expect_ticket(&ticket.ticket_id, Instant::now());
+                        self.syncing_ticket_logs = None;
+                        self.state.syncing_ticket = None;
+                        let _ = self.select_ticket(&client, ticket.ticket_id.clone()).await;
                         let event = if let FrozenWritePayload::TicketRetry {
                             source_ticket_id,
                             ..
@@ -1756,7 +1876,14 @@ impl Backend {
                 self.state.tickets_loading = true;
                 self.publish();
                 let res: Result<()> = async {
+                    let was_open = self
+                        .client
+                        .as_ref()
+                        .is_some_and(|c| c.connection().is_open());
                     let client = self.ensure_client().await?;
+                    if was_open {
+                        self.refresh_governance().await;
+                    }
                     self.state.nodes = client.nodes().await?;
                     if let Err(err) = self.refresh_bots_read_only(&client).await {
                         self.state.bots_error = Some(format!("{err:#}"));
@@ -1943,15 +2070,14 @@ impl Backend {
             }
             Command::SelectTicket(ticket_id) => {
                 let client = self.ensure_client().await?;
-                let detail = client.ticket_get(&ticket_id).await?;
-                self.state
-                    .ticket_details
-                    .insert(detail.ticket_id.clone(), detail.clone());
-                self.state.selected_ticket = Some(detail);
-                self.state.ticket_logs = None;
-                let _ = self.events.send(Event::TicketDetailLoaded { ticket_id });
+                self.syncing_ticket_logs = None;
+                self.select_ticket(&client, ticket_id).await?;
             }
             Command::LoadTicketLogs { ticket_id, tail } => {
+                if self.state.syncing_ticket.as_ref() == Some(&ticket_id) {
+                    self.syncing_ticket_logs = Some(tail);
+                    return Ok(());
+                }
                 self.state.ticket_logs_loading = true;
                 self.publish();
                 let result = async {
@@ -2289,6 +2415,10 @@ impl Backend {
                 }
                 self.state.pending_joins = read_join_reviews(&mut session).await?;
             }
+            Command::Govern {
+                network_generation,
+                command,
+            } => self.govern(network_generation, command).await,
         }
         Ok(())
     }

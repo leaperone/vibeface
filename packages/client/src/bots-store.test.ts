@@ -1962,6 +1962,65 @@ test('a late reply and its proposal arrive on an older user turn with no prior p
   }
 })
 
+test('a button command keeps the composer draft through success, rejection and reconciliation', async () => {
+  let next = 0
+  const store = createBotsStore({ callRefFactory: () => `plan-${++next}` })
+  const bot = makeBot('bot-plan')
+  const work = { kind: 'run_plan', proposal_id: 'p1', revision: 'r1' } as const
+  let failure: Error | null = null
+  let messages: BotThread['messages'] = []
+  const fake = createFakeTransport('network', async (method, params) => {
+    if (method === 'nodes') return { nodes: [] }
+    if (method === 'bot_list') return { bots: [bot] }
+    if (method === 'bot_send') {
+      if (failure) throw failure
+      messages = [...messages, { message_id: String(params.call_ref), call_ref: String(params.call_ref), role: 'user', content: String(params.content), created_at_ms: next, proposals: [] }]
+    } else assert.equal(method, 'bot_get')
+    return { bot, messages, next_before: null, pending: null }
+  })
+  const composer = () => store.getState().composers[bot.bot_id]!
+  const sends = () => fake.calls.filter(c => c.method === 'bot_send').map(c => c.params)
+  const run = () => store.sendMessage(bot.bot_id, work, '确认执行计划')
+  try {
+    store.setTransport(fake.transport)
+    await flush()
+    assert.ok(await run())
+    assert.deepEqual(sends()[0], { bot_id: bot.bot_id, content: '确认执行计划', call_ref: 'plan-1', intent: 'chat', work })
+
+    store.setDraftIntent(bot.bot_id, 'ticket')
+    store.setDraftText(bot.bot_id, 'unsent')
+    failure = new Error('rejected')
+    assert.equal(await run(), null)
+    assert.ok(composer().error)
+    assert.equal(composer().text, 'unsent')
+
+    failure = Object.assign(new Error('unknown'), { code: 'outcome_unknown' })
+    assert.equal(await run(), null)
+    failure = null
+    assert.equal(await store.reconcileSend(bot.bot_id), 'not_found')
+    assert.equal(await run(), null)
+    assert.equal(sends().length, 3)
+    assert.ok(await store.sendMessage(bot.bot_id))
+    assert.deepEqual(sends()[3], sends()[2])
+    assert.equal(sends()[3]!.intent, 'chat')
+    assert.equal(composer().text, 'unsent')
+    assert.equal(composer().intent, 'ticket')
+
+    failure = Object.assign(new Error('unknown'), { code: 'outcome_unknown' })
+    assert.equal(await run(), null)
+    messages = [...messages, { message_id: 'plan-4', call_ref: 'plan-4', role: 'user', content: '确认执行计划', created_at_ms: 9, proposals: [] }]
+    assert.equal(await store.reconcileSend(bot.bot_id), 'applied')
+    assert.equal(composer().text, 'unsent')
+
+    failure = null
+    assert.ok(await store.sendMessage(bot.bot_id))
+    assert.equal(sends().at(-1)!.content, 'unsent')
+    assert.equal(composer().text, '')
+  } finally {
+    store.dispose()
+  }
+})
+
 test('a report stays with its proposal when that turn slides out of the latest page', async () => {
   const store = createBotsStore({ pollIntervalMs: 5000, subscribeDebounceMs: 10 })
   const bot = makeBot('bot-1')

@@ -84,10 +84,10 @@ function JoinCard({ request, auto, onAllowed }: { request: JoinRequest; auto: bo
     {elsewhere ? null : request.code ? <SafetyCode code={request.code} /> : !asking || busy === 'start' ? <Skeleton className="h-8 w-40" /> : null}
     {request.kind === 'client' && !asking && !elsewhere ? <View className="flex-row items-center gap-3">
       <View className="min-w-0 flex-1">
-        <Text>设为管理设备</Text>
+        <Text>{deviceCopy.manage}</Text>
         <Text className="text-sm text-muted">{deviceCopy.manageHint}</Text>
       </View>
-      <Switch accessibilityLabel="设为管理设备" accessibilityHint={deviceCopy.manageHint} value={manage} disabled={busy !== null} onValueChange={setManage} />
+      <Switch accessibilityLabel={deviceCopy.manage} accessibilityHint={deviceCopy.manageHint} value={manage} disabled={busy !== null} onValueChange={setManage} />
     </View> : null}
     <ErrorText error={error} />
   </ActionCard>

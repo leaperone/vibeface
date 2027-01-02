@@ -7,7 +7,6 @@ import { enqueue, settle, OutboxCorruptError, type OutboxItem } from '../../../.
 import { writeBody, writeKeySuffix, ownerBody, type WriteOperation } from '../../../../packages/client/src/workspace/write-request.ts'
 import { requestKey } from '../../../../packages/client/src/lib/secure.ts'
 import { storageOf } from '../../../../packages/client/src/workspace/storage.ts'
-import { decodeLastSeen, displayLastSeen } from '../data/last-seen.ts'
 
 const network = 'a'.repeat(64), client = 'b'.repeat(64), entry = 'c'.repeat(64)
 const prefix = `${network}.${client}:`
@@ -225,15 +224,8 @@ test('message receipt, mandatory delivery and uploaded bytes are checked before 
   for (const value of variants) { const f = fixture(); f.raw.set('outbox:' + good.key, JSON.stringify(value)); await assert.rejects(f.store.all(), OutboxCorruptError); assert.deepEqual(f.mutations, []) }
 })
 
-test('required storage preserves present null; display cache rejects a whole bad snapshot', () => {
+test('required storage preserves present null', () => {
   const raw = new Map<string, string>(), storage = storageOf({ getItem: key => raw.get(key) ?? null, setItem: (key, value) => { raw.set(key, value) } })
   assert.deepEqual(storage.readStorage('sequences', {}, true), {})
   raw.set('vibeface.sequences', 'null'); assert.equal(storage.readStorage('sequences', {}, true), null)
-  const scope = { network_id: network, device_id: client, entry_device_id: entry }
-  const cached = { ...scope, entry_label: '电脑', bots: [], primary: null, members: [{ device_id: client, name: '手机', kind: 'client', manage: false, bot: null }, { device_id: entry, name: '电脑', kind: 'node', manage: false, bot: 'ready' }] }
-  const parsed = decodeLastSeen(cached, scope); assert.ok(parsed)
-  assert.equal(displayLastSeen(parsed).members[0].current, true)
-  for (const value of [null, [], { ...cached, network_id: entry }, { ...cached, primary: undefined }, { ...cached, members: [cached.members[0], { ...cached.members[1], manage: true }] }, { ...cached, members: [{ ...cached.members[0], manage: undefined }, cached.members[1]] }]) assert.equal(decodeLastSeen(value, scope), null)
-  const polluted = JSON.parse(JSON.stringify(cached)); Object.assign(polluted.members[0], JSON.parse('{"admin":true,"current":false,"online":true,"__proto__":{"polluted":true}}'))
-  const clean = decodeLastSeen(polluted, scope); assert.ok(clean); assert.equal(displayLastSeen(clean).members[0].admin, false); assert.equal(displayLastSeen(clean).members[0].online, undefined)
 })

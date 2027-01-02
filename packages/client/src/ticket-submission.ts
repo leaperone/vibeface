@@ -192,6 +192,8 @@ export const ticketCopy = {
   refreshStatus: '刷新状态',
   lockedNeedRefresh: '内容和目标节点已锁定，请先刷新状态。',
   dispatching: '派发中…',
+  syncingDispatch: '正在派发并同步工单，稍后会自动更新。',
+  syncingTicket: '正在同步这张工单…',
   retryDispatch: '重试派发',
   createLocked: '正在向目标节点派发工单，内容和目标节点已锁定。',
   retryLocked: '正在向目标节点派发新工单，内容和目标节点已锁定。',
