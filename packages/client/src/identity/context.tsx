@@ -16,7 +16,7 @@ import { linkTarget } from './switch-network.ts'
 import { hideRecovery, recoveryHidden } from './recovery-notice.ts'
 import { approvalMatches, joinMatches, parseApprovalPins, parsePendingJoin, parseWaitRecord, pendingJoinJson, readIdentityRecord, recoveryCheckpointHash, waitRecordJson } from './persistence.ts'
 import type { Joining, PendingJoin, WaitRecord } from './persistence.ts'
-import { spentInvite, spentInviteText } from '../lib/errors.ts'
+import { knownDevice, knownDeviceText, spentInvite, spentInviteText } from '../lib/errors.ts'
 import { parseChanged } from '../lib/progress.ts'
 import type { ChangedEvent } from '../lib/progress.ts'
 import { recoveryCode, recoveryFileName, secureKit } from '../lib/secure.ts'
@@ -102,6 +102,8 @@ type DeviceContextValue = RotationControls & {
   removedLocally: boolean; rejoined: boolean; nodeJoining: NodeJoining | null
   rejoin(onGenerationChanged?: GenerationChanged): Promise<void>; joinThisComputer(link: string, name: string, onGenerationChanged?: GenerationChanged): Promise<'joined' | 'cancelled'>; cancelNodeJoin(): Promise<void>
   connect(entry: ConnectionEntry, onGenerationChanged?: GenerationChanged): Promise<void>
+  /** After 断开, goes back to the saved network the way a launch does: through any of its ways in. */
+  resume(): void
   /** The name this browser last saw a device listed under, kept past its removal. */
   entryName(entry: ConnectionEntry): string; disconnect(): void; leave(): Promise<void>; factoryReset(): Promise<void>; retryNow(): void; saveEntry(entry: ConnectionEntry): void; removeEntry(entry: ConnectionEntry): void
   replaceLostKey(): Promise<void>; join(link: string, name: string, onGenerationChanged?: GenerationChanged): Promise<void>; checkJoin(): Promise<void>; cancelJoin(): void
@@ -192,6 +194,8 @@ function deviceStore(storage: KeyValue, self: string) {
   return { load, store, savedEntries, loadAuthenticated, resumeTargets, loadJoining, loadApprovalPins, loadEntrances, loadGateways }
 }
 function publicIdentity({ deviceId }: { deviceId: string }): PublicIdentity { return { deviceId } }
+/** Whether an `authenticate` answer says this key is in the Node's network; a local session is not. */
+const isMember = (auth: Record<string, unknown>) => isRecord(auth.principal) && auth.principal.source === 'membership'
 function isResponseError(error: unknown): error is Error & { responded: true } {
   return error instanceof Error && 'responded' in error && error.responded === true
 }
@@ -543,6 +547,18 @@ export function DeviceProvider({ platform, children, restart }: { platform: Plat
       step({ type: 'lost', reason: target.entry.kind === 'local' ? unreachableText : '所有访问地址都连不上。' })
       setPhase('reconnecting'); scheduleReconnect()
     }, delay)
+  }
+  function resume() {
+    if (reconnect.current || joiningRef.current) return
+    try {
+      store('stay-disconnected', null)
+      const [first, ...rest] = resumeTargets()
+      if (!first) { setError(`${self}没有保存可重新连接的网络。用加入链接连接。`); return }
+      resetConnection()
+      reconnect.current = first; showResume(first); resumeQueue.current = rest
+      pendingEntrance.current = switching.current ? first : null
+      step({ type: 'ready', joined: true }); setPhase('reconnecting'); scheduleReconnect(true)
+    } catch (cause) { setError(messageOf(cause)) }
   }
   /** Skips the wait before the next reconnect attempt. */
   function retryNow() {
@@ -1270,9 +1286,17 @@ export function DeviceProvider({ platform, children, restart }: { platform: Plat
       if (!active) throw new Error('连不上这个节点。')
       if (!owner.current()) throw changed()
       // A browser removed from this network joins again as a new device; its old key stays revoked.
-      const revoked = record(await scoped(active)('authenticate')).revoked === true
+      const auth = record(await scoped(active)('authenticate'))
+      const revoked = auth.revoked === true
       if (!owner.current() || session.current !== active) throw changed()
       if (loadJoining().kind !== 'empty') throw joinRecordError()
+      // Still a member there, as after 断开: the Node would refuse a second join, so this goes straight back in.
+      if (isMember(auth)) {
+        link.secret = ''
+        spend(linkText)
+        await authenticate(auth, active)
+        return
+      }
       if (revoked) {
         const entry = active.entry
         resetForAction(owner.rebind); setPhase('connecting'); setEntry(entry)
@@ -1304,11 +1328,12 @@ export function DeviceProvider({ platform, children, restart }: { platform: Plat
         const submitted = scoped(active)('join', { secret: link.secret, public_key: me, kind: 'client', name, commit })
         spend(linkText)
         const response = parseJoinRequest(await submitted.catch((cause: unknown) => {
-          if (!isResponseError(cause) || !spentInvite.test(cause.message)) throw cause
+          const known = isResponseError(cause) && knownDevice.test(cause.message)
+          if (!isResponseError(cause) || !known && !spentInvite.test(cause.message)) throw cause
           if (!owner.current() || session.current !== active || joiningRef.current !== pending) throw changed()
           requirePendingJoin(pending)
           setJoin(null)
-          throw new Error(spentInviteText)
+          throw new Error(known ? knownDeviceText : spentInviteText)
         }))
         if (!owner.current() || session.current !== active) throw changed()
         requirePendingJoin(pending)
@@ -1363,7 +1388,22 @@ export function DeviceProvider({ platform, children, restart }: { platform: Plat
         stopJoinCheck(new Error('连接的设备改动了加入请求，已停止。请查看原来的加入请求。'))
       }
     }
-    let status = parseJoinRequest(await request('join_status', { join_id: pending.join_id }))
+    const answer = await request('join_status', { join_id: pending.join_id }).catch(async (cause: unknown) => {
+      // The Node holds no request of this key for the invite (untaken or taken by another device, or gone) and this
+      // key is already a member: the intent left over from a refused second join. A join the Node once took stays.
+      if (!isResponseError(cause) || !/join request (belongs to another device|not found)/i.test(cause.message)) throw cause
+      if (pending.pinned || pending.status !== 'checking') throw cause
+      const auth = record(await request('authenticate'))
+      if (!isMember(auth)) throw cause
+      if (joiningRef.current !== pending) throw changed()
+      requirePendingJoin(pending)
+      await authenticate(auth, active)
+      requirePendingJoin(pending)
+      setJoin(null)
+      return null
+    })
+    if (answer === null) return
+    let status = parseJoinRequest(answer)
     if (joiningRef.current !== pending) return
     requirePendingJoin(pending)
     checkBinding(status, pending)
@@ -2170,7 +2210,7 @@ export function DeviceProvider({ platform, children, restart }: { platform: Plat
     identity, ready, entries, phase, error, entry, info, directory, recoverySince, joins, joining, review, initialInvitation, localSetup, localAutoAccess, setLocalAutoAccess,
     removedLocally: phase === 'removed' && removedFrom?.kind === 'local', rejoined, nodeJoining, rejoin: onGenerationChanged => rejoin(removedFrom, onGenerationChanged), joinThisComputer, cancelNodeJoin,
     connect: async (item, onGenerationChanged) => { await connect(item, onGenerationChanged) }, entryName: (item) => { const name = load(`name-for.${item.device_id}`); return typeof name === 'string' ? name : '' }, disconnect, leave, factoryReset, retryNow, saveEntry, removeEntry, replaceLostKey, join, checkJoin, cancelJoin, checkInvite, createLocalNetwork, openLocalAccess: onGenerationChanged => openLocalAccess(false, onGenerationChanged), refreshDirectory, createInvitation,
-    startApproval, approveJoin, rejectJoin, revoke, setManage, renameDevice, beginRecovery, replaceRecoveryFile,
+    resume, startApproval, approveJoin, rejectJoin, revoke, setManage, renameDevice, beginRecovery, replaceRecoveryFile,
     linkTarget(link) {
       const networkId = ready?.principal.network_id ?? loadAuthenticated()?.networkId
       const known = [...directory?.members ?? [], ...networkId ? [...savedEntries().filter(item => load(`network-for.${item.device_id}`) === networkId), ...loadEntrances(networkId)] : []]

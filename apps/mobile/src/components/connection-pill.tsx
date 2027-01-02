@@ -8,6 +8,7 @@ import { Alert, Modal, Pressable, useWindowDimensions, View, type HostInstance }
 import { useDevice } from '@vibeface/client/identity/context.tsx'
 import { connectionCapsuleLabels, warmReconnectBanner } from '@vibeface/client/lib/link.ts'
 import { offlineCopy } from '@vibeface/client/identity/copy.ts'
+import { connectionHops, type ConnectionHop } from '@vibeface/client/node-settings.ts'
 import { unreachable } from '@vibeface/client/workspace/home.ts'
 import { Button } from '@/components/arc/button'
 import { Icon } from '@/components/arc/icon'
@@ -18,6 +19,7 @@ import type { Connection } from '@/data/types'
 import { diagnosticSummary, prepareConnectionDiagnosis } from '@/features/bots/connection-diagnostics'
 import { usePhoneBots } from '@/features/bots/phone-context'
 import { cn } from '@/lib/utils'
+import { self } from '@/platform'
 
 const looks: Record<Connection['state'], { label: string; icon: LucideIcon; tone: Tone }> = {
   connecting: { label: connectionCapsuleLabels.connecting, icon: ArrowRightLeft, tone: 'info' },
@@ -100,15 +102,13 @@ function useConnectionDiagnosis(connection: Connection) {
 
 /** The connection as a header icon tinted by state; tapping drops the full pill below it. */
 export function ConnectionMenu({ connection }: { connection: Connection }) {
-  const router = useRouter()
-  const device = useDevice()
+  const { ready } = useDevice()
   const { canDiagnose, startDiagnosis } = useConnectionDiagnosis(connection)
-  const entryId = device.ready?.entry.device_id ?? device.displayScope?.entry_device_id
-  const entry = device.directory?.members.find(member => member.device_id === entryId && member.kind === 'node')
   const look = looks[connection.state]
   const button = useRef<HostInstance>(null)
   const window = useWindowDimensions()
   const [open, setOpen] = useState(false)
+  const [tracing, setTracing] = useState(false)
   const reducedMotion = useReducedMotion()
   // Kept after closing, so the card fades out with the modal instead of vanishing under its still-present backdrop.
   const [at, setAt] = useState<{ x: number; y: number } | null>(null)
@@ -117,7 +117,7 @@ export function ConnectionMenu({ connection }: { connection: Connection }) {
   // A little left of and, by its padding, below the large title's first glyph, so no stroke shows past the rounded corner.
   const left = at ? Math.max(8, at.x - 8) : 0
   return <>
-    <Button variant="ghost" iconOnly ref={button} onPress={() => button.current?.measureInWindow((x, y, _width, height) => { setAt({ x, y: y + height }); setOpen(true) })}
+    <Button variant="ghost" iconOnly ref={button} onPress={() => button.current?.measureInWindow((x, y, _width, height) => { setAt({ x, y: y + height }); setTracing(false); setOpen(true) })}
       accessibilityRole="button" accessibilityLabel={`连接：${describe(connection, null)}`} className="size-11 items-center justify-center rounded-pill active:bg-surface-muted">
       <Icon as={look.icon} className={cn('size-5', toneText[look.tone])} />
     </Button>
@@ -125,15 +125,39 @@ export function ConnectionMenu({ connection }: { connection: Connection }) {
       <Pressable className="absolute inset-0" onPress={() => setOpen(false)} accessibilityRole="button" accessibilityLabel="关闭" />
       {at ? <PopoverPanel style={{ position: 'absolute', left, top: at.y + 4, width: Math.min(320, window.width - left - 8) }} className="py-2">
         <ConnectionPill connection={connection} />
-        {entry ? <Button variant="ghost" onPress={() => { setOpen(false); router.push(`/device/${entry.device_id}`) }}>
+        {!ready ? null : tracing ? <ConnectionTrace key={ready.generation} name={connection.entry} /> : <Button variant="ghost" onPress={() => setTracing(true)}>
           <Icon as={Route} /><Text>查看连接路径</Text>
-        </Button> : null}
+        </Button>}
         {canDiagnose ? <Button variant="ghost" onPress={() => { setOpen(false); startDiagnosis() }}>
           <Icon as={LifeBuoy} /><Text>排查连接</Text>
         </Button> : null}
       </PopoverPanel> : null}
     </Modal>
   </>
+}
+
+/** Each stop between this phone and the Node it is connected to. */
+function ConnectionTrace({ name }: { name: string }) {
+  const { ready, directory } = useDevice()
+  const [hops, setHops] = useState<ConnectionHop[] | null>(null)
+  const [failed, setFailed] = useState(false)
+  useEffect(() => {
+    if (!ready) return
+    let live = true
+    connectionHops((method, params) => ready.rpc(method, params), {
+      entry: ready.entry, client: self, node: name || ready.info.name,
+      nameFor: id => directory?.members.find(member => member.device_id === id)?.name,
+    }).then(next => { if (live) setHops(next) }, () => { if (live) setFailed(true) })
+    return () => { live = false }
+  }, [ready])
+  return <View className="gap-2 border-t border-border px-2 pb-2 pt-3" accessibilityLiveRegion="polite">
+    <Text role="heading" className="text-sm font-medium">连接路径</Text>
+    {hops ? hops.map((hop, index) => <View key={index} className="gap-1">
+      {hop.via ? <Text className="text-xs text-muted">↓ {hop.via}</Text> : index ? <Text className="text-xs text-muted">↓</Text> : null}
+      <Text className="text-sm">{hop.name}</Text>
+      {hop.address ? <Text selectable className="font-mono text-xs text-muted">{hop.address}</Text> : null}
+    </View>) : <Text role="status" className={cn('text-sm', failed ? 'text-danger' : 'text-muted')}>{failed ? '没能读取连接路径。关掉后再试一次。' : '正在读取连接路径…'}</Text>}
+  </View>
 }
 
 /**

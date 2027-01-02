@@ -15,6 +15,9 @@ const malformed = /invalid|is required|must be|missing/i
 export const spentInviteText = '这条加入链接已用过或已过期。在已有设备上点“添加设备”重新生成。'
 /** A join link the Node will not take again: already answered, or past its time, in the Node's words or ours. */
 export const spentInvite = new RegExp(`ticket has already been used|ticket is unknown or already expired|ticket has expired|^(${[spentInviteText, nodeJoinCopy.used, nodeJoinCopy.expired].join('|')})$`, 'i')
+/** The Node refuses a join from a key it already holds as a member or has removed. */
+export const knownDevice = /already a member or was revoked/i
+export const knownDeviceText = '这台设备的身份已在这个网络里，或已被移出，不能用这条链接再次加入。'
 const patterns: [RegExp, string][] = [
   [/could not read local AI service settings/i, '读取这台电脑的 AI 服务设置失败。重试或手动设置。'],
   [/face changed since you saw it/i, 'Bot 的长相刚在别处改过，这次没有改，已显示最新的长相。'],
@@ -42,7 +45,7 @@ const patterns: [RegExp, string][] = [
   [/network has not started|maintenance lease|another maintenance/i, '这个节点正在启动或维护。稍后重试。'],
   [/another personal network|wrong personal network|wrong membership network|unknown network|network mismatch/i, '这个节点属于另一组设备。'],
   [/not a member of (the|this) personal network|client identity missing/i, '这台设备还不在我的设备里。'],
-  [/already a member or was revoked/i, '这台设备已经加入过或被移除过，这个链接用不了。'],
+  [/already a member or was revoked/i, knownDeviceText],
   [/too many devices are joining|too many pending invites/i, '同时加入的设备太多。稍后重试。'],
   [/has not confirmed its short code/i, '新设备还没显示安全码，等它显示后再比对。'],
   [/only the manager that started the confirmation/i, '这里批准不了。到发出加入链接的那台设备上批准。'],
