@@ -75,6 +75,7 @@ function harness(os = 'android', modules: Record<string, unknown> = {}) {
     '@vibeface/client/bots-context.tsx': { useBots: () => ({ state: app.state, store }) },
     './bots-context.tsx': { useBotsState: () => app.state },
     '@/lib/utils': { cn: (...parts: unknown[]) => parts.filter(Boolean).join(' ') },
+    './bot-settings-state': settings,
     '@/platform/storage': { storage },
     ...modules,
   }

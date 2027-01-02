@@ -187,7 +187,7 @@ export function MobileProposalCard({
       <AlertPanel role="status">
         <View className="flex-row items-center justify-between gap-2">
           <Text className="min-w-0 flex-1 text-sm font-medium text-foreground">
-            {proposal.draft.title || '任务工单'}
+            {stepPrefix}{proposal.draft.title || '任务工单'}
           </Text>
           <Text className="text-xs font-medium text-info">{ticketCopy.dispatching}</Text>
         </View>
@@ -514,7 +514,7 @@ export function MobileProposalCard({
     return (
       <ApprovalPanel>
         <View className="flex-row items-center justify-between gap-2">
-          <Text className="text-sm font-medium text-foreground">工单草稿</Text>
+          <Text className="text-sm font-medium text-foreground">{stepPrefix}工单草稿</Text>
           <Text className="text-xs font-medium text-info">待确认</Text>
         </View>
         <View className="gap-1">

@@ -184,7 +184,7 @@ export function ProposalCard({
     return (
       <div role="status" className="flex flex-wrap items-center justify-between gap-2 rounded-panel border border-border bg-surface p-4">
         <div className="min-w-0">
-          <h4 className="text-sm font-medium text-foreground">{proposal.draft.title || '任务工单'}</h4>
+          <h4 className="text-sm font-medium text-foreground">{stepPrefix}{proposal.draft.title || '任务工单'}</h4>
           <p className="mt-0.5 text-xs text-secondary">{ticketCopy.syncingDispatch}</p>
         </div>
         <Badge tone="info" size="sm">
@@ -553,7 +553,7 @@ export function ProposalCard({
     return (
       <div className="flex flex-col gap-3 rounded-panel border border-border bg-surface p-4">
         <div className="flex flex-wrap items-center justify-between gap-2">
-          <h4 className="text-sm font-medium text-foreground">待确认工单草稿</h4>
+          <h4 className="text-sm font-medium text-foreground">{stepPrefix}待确认工单草稿</h4>
           <Badge tone="info" size="sm">待确认</Badge>
         </div>
         <div className="flex flex-col gap-1 text-sm text-foreground">
