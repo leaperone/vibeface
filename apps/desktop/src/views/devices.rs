@@ -12,12 +12,10 @@ use gpui_kit::{
     component::{
         Disableable, Selectable, Sizable,
         button::{Button, ButtonVariants},
-        input::Input,
         scroll::ScrollableElement,
     },
     *,
 };
-use std::path::PathBuf;
 
 impl Desktop {
     pub(crate) fn render_devices_view(
@@ -114,8 +112,6 @@ impl Desktop {
 
         for node in &self.state.nodes {
             let id_settings = node.device_id.clone();
-            let id_probe = node.device_id.clone();
-            let id_roots = node.device_id.clone();
             let is_editing_roots =
                 self.node_roots_target.as_deref() == Some(node.device_id.as_str());
             let status_color = if node.online {
@@ -161,149 +157,50 @@ impl Desktop {
                                 ))),
                         )
                         .child(
-                            div()
-                                .flex()
-                                .flex_wrap()
-                                .gap_2()
-                                .child(
-                                    Button::new(SharedString::from(format!(
-                                        "node-settings-{}",
-                                        node.device_id
-                                    )))
-                                    .label("查看设置")
-                                    .small()
-                                    .w_auto()
-                                    .disabled(!self.state.connected)
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.send(
-                                            Command::LoadNodeSettings(Some(id_settings.clone())),
-                                            cx,
-                                        );
-                                    })),
-                                )
-                                .child(
-                                    Button::new(SharedString::from(format!(
-                                        "node-probe-{}",
-                                        node.device_id
-                                    )))
-                                    .label("探测代理")
-                                    .small()
-                                    .w_auto()
-                                    .disabled(!self.state.connected)
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.send(
-                                            Command::ProbeProviders {
-                                                target_node: Some(id_probe.clone()),
-                                                provider: None,
-                                            },
-                                            cx,
-                                        );
-                                    })),
-                                )
-                                .child(
-                                    Button::new(SharedString::from(format!(
-                                        "node-roots-{}",
-                                        node.device_id
-                                    )))
-                                    .label(if is_editing_roots {
-                                        "收起目录"
-                                    } else {
-                                        "配置目录"
-                                    })
-                                    .ghost()
-                                    .small()
-                                    .w_auto()
-                                    .disabled(!self.state.connected)
-                                    .on_click(cx.listener(move |this, _, _, cx| {
+                            div().flex().flex_wrap().gap_2().child(
+                                Button::new(SharedString::from(format!(
+                                    "node-settings-{}",
+                                    node.device_id
+                                )))
+                                .label(if is_editing_roots {
+                                    "收起设置"
+                                } else {
+                                    "查看设置"
+                                })
+                                .small()
+                                .w_auto()
+                                .disabled(!self.state.connected)
+                                .on_click(cx.listener(
+                                    move |this, _, window, cx| {
                                         if this.node_roots_target.as_deref()
-                                            == Some(id_roots.as_str())
+                                            == Some(id_settings.as_str())
                                         {
                                             this.node_roots_target = None;
+                                            cx.notify();
                                         } else {
-                                            this.node_roots_target = Some(id_roots.clone());
+                                            this.open_node_settings(
+                                                id_settings.clone(),
+                                                window,
+                                                cx,
+                                            );
                                         }
-                                        cx.notify();
-                                    })),
-                                ),
+                                    },
+                                )),
+                            ),
                         ),
                 );
 
             if is_editing_roots {
-                let save_target = node.device_id.clone();
-                card =
-                    card.child(
-                        div()
-                            .p_2()
-                            .rounded_md()
-                            .bg(palette.surface_muted)
-                            .border_1()
-                            .border_color(palette.border)
-                            .flex()
-                            .flex_col()
-                            .gap_2()
-                            .child(
-                                self.labeled_field(
-                                    "允许执行根目录（逗号或换行分隔绝对路径）",
-                                    Input::new(&self.node_roots_input)
-                                        .aria_label("允许执行根目录")
-                                        .into_any_element(),
-                                    palette,
-                                ),
-                            )
-                            .child(
-                                div().flex().justify_end().child(
-                                    Button::new(SharedString::from(format!(
-                                        "save-roots-{}",
-                                        node.device_id
-                                    )))
-                                    .label("保存目录")
-                                    .primary()
-                                    .small()
-                                    .w_auto()
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        let raw =
-                                            this.node_roots_input.read(cx).value().to_string();
-                                        let roots = parse_roots(&raw);
-                                        this.send(
-                                            Command::ConfigureNodeRoots {
-                                                target_node: Some(save_target.clone()),
-                                                roots,
-                                            },
-                                            cx,
-                                        );
-                                        this.node_roots_target = None;
-                                        cx.notify();
-                                    })),
-                                ),
-                            ),
-                    );
-            }
-
-            if let Some(json_str) = self.state.node_settings_json.get(&node.device_id) {
-                card = card.child(
+                let panel = &self.state.node_settings;
+                card = card.child(if panel.node == node.device_id {
+                    self.render_node_settings_panel(panel, palette, cx)
+                } else {
                     div()
-                        .p_2()
-                        .rounded_md()
-                        .bg(palette.sidebar)
-                        .border_1()
-                        .border_color(palette.border)
                         .text_xs()
-                        .text_color(palette.muted)
-                        .child(json_str.clone()),
-                );
-            }
-            if let Some(json_str) = self.state.probe_results_json.get(&node.device_id) {
-                card = card.child(
-                    div()
-                        .p_2()
-                        .rounded_md()
-                        .bg(palette.sidebar)
-                        .border_1()
-                        .border_color(palette.border)
-                        .text_xs()
-                        .text_color(palette.muted)
-                        .child(json_str.clone()),
-                );
+                        .text_color(palette.text_muted)
+                        .child("正在读取节点设置…")
+                        .into_any_element()
+                });
             }
             rows = rows.child(card);
         }
@@ -488,24 +385,10 @@ impl Desktop {
                             .small()
                             .w_auto()
                             .disabled(!self.state.connected)
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.send(Command::LoadNodeSettings(None), cx);
-                            })),
-                    )
-                    .child(
-                        Button::new("node-settings-probe-local")
-                            .label("探测当前节点代理")
-                            .small()
-                            .w_auto()
-                            .disabled(!self.state.connected)
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.send(
-                                    Command::ProbeProviders {
-                                        target_node: None,
-                                        provider: None,
-                                    },
-                                    cx,
-                                );
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                if let Some(node) = this.state.connected_node_id.clone() {
+                                    this.open_node_settings(node, window, cx);
+                                }
                             })),
                     )
                     .child(
@@ -570,58 +453,25 @@ impl Desktop {
             );
         }
 
-        if let Some(json_str) = self.state.node_settings_json.get("local") {
-            body = body.child(
-                div()
-                    .p_3()
-                    .rounded_md()
-                    .bg(palette.surface)
-                    .border_1()
-                    .border_color(palette.border)
-                    .flex()
-                    .flex_col()
-                    .gap_1()
-                    .child(
-                        div()
-                            .text_xs()
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(palette.muted)
-                            .child("当前节点设置"),
-                    )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(palette.foreground)
-                            .child(json_str.clone()),
-                    ),
-            );
-        }
-
-        if let Some(json_str) = self.state.probe_results_json.get("local") {
-            body = body.child(
-                div()
-                    .p_3()
-                    .rounded_md()
-                    .bg(palette.surface)
-                    .border_1()
-                    .border_color(palette.border)
-                    .flex()
-                    .flex_col()
-                    .gap_1()
-                    .child(
-                        div()
-                            .text_xs()
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(palette.muted)
-                            .child("当前节点代理探测"),
-                    )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(palette.foreground)
-                            .child(json_str.clone()),
-                    ),
-            );
+        if let Some(node) = self.state.connected_node_id.as_ref()
+            && self.node_roots_target.as_ref() == Some(node)
+            && &self.state.node_settings.node == node
+        {
+            let name = self
+                .state
+                .nodes
+                .iter()
+                .find(|item| &item.device_id == node)
+                .map_or_else(|| "节点设置".to_owned(), display_node_name);
+            body = body
+                .child(
+                    div()
+                        .text_sm()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(palette.foreground)
+                        .child(name),
+                )
+                .child(self.render_node_settings_panel(&self.state.node_settings, palette, cx));
         }
 
         div()
@@ -635,19 +485,8 @@ impl Desktop {
     }
 }
 
-pub(crate) fn parse_roots(raw: &str) -> Vec<PathBuf> {
-    raw.split([',', '，', '\n'])
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(PathBuf::from)
-        .collect()
-}
-
 #[cfg(test)]
 mod tests {
-    use super::parse_roots;
-    use std::path::PathBuf;
-
     #[test]
     fn only_the_explicitly_selected_client_and_challenge_can_grant_management() {
         let mut client = crate::ui::JoinReview {
@@ -668,19 +507,5 @@ mod tests {
         client.code = Some("123456".into());
         client.id = "different".into();
         assert!(!client.management_selected(Some(&choice)));
-    }
-
-    #[test]
-    fn parses_comma_and_newline_roots() {
-        let parsed = parse_roots("/a/b, /c/d\n/e/f，/g/h\n  ");
-        assert_eq!(
-            parsed,
-            vec![
-                PathBuf::from("/a/b"),
-                PathBuf::from("/c/d"),
-                PathBuf::from("/e/f"),
-                PathBuf::from("/g/h"),
-            ]
-        );
     }
 }

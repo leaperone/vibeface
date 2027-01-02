@@ -90,14 +90,9 @@ pub enum Command {
     SyncBotDirectTurns {
         bot_id: String,
     },
-    LoadNodeSettings(Option<String>),
-    ConfigureNodeRoots {
-        target_node: Option<String>,
-        roots: Vec<PathBuf>,
-    },
-    ProbeProviders {
-        target_node: Option<String>,
-        provider: Option<String>,
+    NodeSettings {
+        node: String,
+        action: crate::views::node_settings::SettingsAction,
     },
     CreateInvite,
     RefreshJoins,
@@ -2216,38 +2211,43 @@ impl Backend {
                 let client = self.ensure_client().await?;
                 self.sync_bot_direct_turns(&client, &bot_id).await;
             }
-            Command::LoadNodeSettings(target) => {
-                let client = self.ensure_client().await?;
-                let key = target.clone().unwrap_or_else(|| "local".into());
-                let settings = client.node_settings(target.as_deref()).await?;
-                self.state
-                    .node_settings_json
-                    .insert(key, serde_json::to_string_pretty(&settings)?);
-            }
-            Command::ConfigureNodeRoots { target_node, roots } => {
-                let client = self.ensure_client().await?;
-                let key = target_node.clone().unwrap_or_else(|| "local".into());
-                let settings = client.configure_node(target_node.as_deref(), roots).await?;
-                self.state
-                    .node_settings_json
-                    .insert(key, serde_json::to_string_pretty(&settings)?);
-                let _ = self.events.send(Event::Notice {
-                    text: "节点允许目录已更新。".into(),
-                    error: false,
-                });
-            }
-            Command::ProbeProviders {
-                target_node,
-                provider,
-            } => {
-                let client = self.ensure_client().await?;
-                let key = target_node.clone().unwrap_or_else(|| "local".into());
-                let res = client
-                    .probe_providers(target_node.as_deref(), provider.as_deref())
-                    .await?;
-                self.state
-                    .probe_results_json
-                    .insert(key, serde_json::to_string_pretty(&res)?);
+            Command::NodeSettings { node, action } => {
+                use crate::views::node_settings::SettingsAction;
+                let client = self.ensure_client().await;
+                self.state.node_settings.begin(&node, &action);
+                let client = match client {
+                    Ok(client) => client,
+                    Err(err) => {
+                        self.state.node_settings.finish(&action, Err(err));
+                        return Ok(());
+                    }
+                };
+                self.publish();
+                let target = Some(node.as_str());
+                let result = match &action {
+                    SettingsAction::Load => client.node_settings(target).await,
+                    SettingsAction::SaveRoots(roots) => {
+                        client.configure_node(target, roots.clone()).await
+                    }
+                    SettingsAction::SetProvider { provider, enabled } => {
+                        client
+                            .configure_provider(vibeface_client::ProviderConfigureRequest {
+                                provider: provider.clone(),
+                                target_node: Some(node.clone()),
+                                execution: Some(*enabled),
+                                ..Default::default()
+                            })
+                            .await
+                    }
+                    SettingsAction::Probe => client.probe_providers(target, None).await,
+                };
+                match result {
+                    Err(err) if action.is_write() && err.downcast_ref::<Refused>().is_none() => {
+                        let current = client.node_settings(target).await.ok();
+                        self.state.node_settings.unconfirmed(current);
+                    }
+                    result => self.state.node_settings.finish(&action, result),
+                }
             }
             action @ (Command::CreateInvite
             | Command::RefreshJoins

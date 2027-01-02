@@ -506,8 +506,7 @@ pub struct DesktopState {
     pub writes: BTreeMap<WriteKey, WriteStatus>,
     pub direct_defaults: BotDirectEndpoint,
     pub bot_direct: BTreeMap<String, BotDirectState>,
-    pub node_settings_json: BTreeMap<String, String>,
-    pub probe_results_json: BTreeMap<String, String>,
+    pub node_settings: crate::views::node_settings::NodeSettingsPanel,
     pub last_invite_link: Option<String>,
     pub pending_joins: Vec<JoinReview>,
 }
@@ -581,8 +580,7 @@ impl DesktopState {
         self.ticket_logs_loading = false;
         self.writes.clear();
         self.bot_direct.clear();
-        self.node_settings_json.clear();
-        self.probe_results_json.clear();
+        self.node_settings = Default::default();
         self.last_invite_link = None;
         self.pending_joins.clear();
         self.last_error = None;

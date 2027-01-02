@@ -1,17 +1,16 @@
 import { Button } from '@/components/arc/button'
+import { Skeleton } from '@/components/arc/feedback'
 import { Input } from '@/components/arc/input'
 import { AlertPanel, Card } from '@/components/arc/surface'
+import { Switch } from '@/components/arc/switch'
 import { Text } from '@/components/arc/text'
+import { toneText } from '@/components/kit'
 import { useDevice } from '@vibeface/client/identity/context.tsx'
-import {
-  configureNodeRoots,
-  configureProvider,
-  getNodeSettings,
-  probeProviders,
-} from '@vibeface/client/nodes.ts'
+import { nodeSettingsCopy as copy } from '@vibeface/client/node-settings.ts'
+import { useNodeSettings } from '@vibeface/client/use-node-settings.ts'
 import { useLocalSearchParams } from 'expo-router'
-import { useCallback, useEffect, useState } from 'react'
-import { ScrollView, View } from 'react-native'
+import { View } from 'react-native'
+import { KeyboardAwareScrollView } from 'react-native-keyboard-controller'
 import { SafeAreaView } from 'react-native-safe-area-context'
 
 export default function DeviceDetailScreen() {
@@ -27,117 +26,81 @@ export default function DeviceDetailScreen() {
 }
 
 function NodeSettings({ deviceId }: { deviceId: string }) {
-  const { ready } = useDevice()
-  const [settings, setSettings] = useState<Record<string, unknown> | null>(null)
-  const [probes, setProbes] = useState<Record<string, unknown> | null>(null)
-  const [rootsInput, setRootsInput] = useState('')
-  const [providerName, setProviderName] = useState('codex')
-  const [error, setError] = useState<string | null>(null)
-
-  const rpc = useCallback(
-    (method: string, params: Record<string, unknown>) => ready!.rpc(method, params),
-    [ready],
-  )
-
-  const load = useCallback(async () => {
-    if (!ready || !deviceId) return
-    try {
-      const data = await getNodeSettings(rpc, deviceId)
-      setSettings(data)
-      const nestedRoots = (data.settings as { roots?: unknown } | undefined)?.roots
-      const rawRoots = Array.isArray(nestedRoots) ? nestedRoots : data.roots
-      setRootsInput(Array.isArray(rawRoots) ? rawRoots.join(', ') : '')
-    } catch (err) {
-      setError(err instanceof Error ? err.message : String(err))
-    }
-  }, [ready, rpc, deviceId])
-
-  useEffect(() => {
-    void load()
-  }, [load])
+  const { ready, directory } = useDevice()
+  const page = useNodeSettings(ready, directory, deviceId)
+  const { settings, busy } = page
+  const locked = busy !== null
 
   return (
     <SafeAreaView edges={['left', 'right', 'bottom']} style={{ flex: 1 }}>
-      <ScrollView contentInsetAdjustmentBehavior="automatic" className="flex-1 px-4" contentContainerClassName="gap-4 pb-8 pt-3">
-        <Text role="heading" className="text-lg font-medium">
-          节点 {deviceId?.slice(0, 12)}
-        </Text>
+      <KeyboardAwareScrollView bottomOffset={24} keyboardShouldPersistTaps="handled" contentInsetAdjustmentBehavior="automatic" contentContainerClassName="gap-4 px-4 pb-8 pt-3">
+        <View className="flex-row items-center justify-between gap-2">
+          <Text role="heading" className="min-w-0 flex-1 text-lg font-medium">{page.name}</Text>
+          <Button variant="ghost" size="sm" disabled={locked} onPress={() => void page.refresh()}><Text>{copy.refresh}</Text></Button>
+        </View>
 
-        {error ? (
-          <AlertPanel>
-            <Text className="text-sm text-danger">{error}</Text>
+        {page.error ? (
+          <AlertPanel accessibilityLiveRegion="polite">
+            <Text className="text-sm text-danger">{page.error}</Text>
           </AlertPanel>
         ) : null}
+        {page.notice ? <Text role="status" accessibilityLiveRegion="polite" className="text-sm text-secondary">{page.notice}</Text> : null}
+        {page.loading ? <View accessible accessibilityLabel={copy.loading} className="gap-4">
+          <Text className="text-sm text-secondary">{copy.loading}</Text>
+          <Skeleton className="h-32 rounded-panel" />
+          <Skeleton className="h-48 rounded-panel" />
+        </View> : null}
 
-        <Card>
-          <Text className="text-sm font-medium">允许的工作根目录</Text>
-          <Input value={rootsInput} onChangeText={setRootsInput} placeholder="/home/harry/projects" />
-          <View className="flex-row gap-2">
-            <Button
-              size="sm"
-              onPress={() =>
-                void configureNodeRoots(
-                  rpc,
-                  rootsInput.split(',').map((s) => s.trim()).filter(Boolean),
-                  deviceId,
-                ).then(setSettings)
-              }
-            >
-              <Text>保存根目录</Text>
-            </Button>
-            <Button
-              variant="secondary"
-              size="sm"
-              onPress={() => void probeProviders(rpc, { target_node: deviceId }).then(setProbes)}
-            >
-              <Text>探测代理</Text>
-            </Button>
-          </View>
-        </Card>
-
-        <Card>
-          <Text className="text-sm font-medium">执行代理</Text>
-          <Input value={providerName} onChangeText={setProviderName} placeholder="codex" />
-          <View className="flex-row gap-2">
-            <Button
-              size="sm"
-              onPress={() =>
-                void configureProvider(rpc, {
-                  provider: providerName,
-                  target_node: deviceId,
-                  execution: true,
-                }).then(setSettings)
-              }
-            >
-              <Text>启用</Text>
-            </Button>
-            <Button
-              variant="secondary"
-              size="sm"
-              onPress={() =>
-                void configureProvider(rpc, {
-                  provider: providerName,
-                  target_node: deviceId,
-                  execution: false,
-                }).then(setSettings)
-              }
-            >
-              <Text>禁用</Text>
-            </Button>
-          </View>
-        </Card>
-
-        {settings ? (
+        {settings ? <>
           <Card>
-            <Text className="text-xs font-mono text-secondary">{JSON.stringify(settings, null, 2)}</Text>
+            <View className="gap-1">
+              <Text role="heading" className="text-sm font-medium">{copy.roots}</Text>
+              <Text className="text-xs text-secondary">{copy.rootsHint}</Text>
+            </View>
+            {settings.roots.length ? <View>
+              {settings.roots.map(root => <View key={root} className="flex-row items-center justify-between gap-2">
+                <Text selectable className="min-w-0 flex-1 font-mono text-sm">{page.shown(root)}</Text>
+                <Button variant="ghost" size="sm" accessibilityLabel={`${copy.remove} ${page.shown(root)}`} disabled={locked} onPress={() => void page.removeRoot(root)}><Text>{copy.remove}</Text></Button>
+              </View>)}
+            </View> : <Text className="text-sm text-secondary">{copy.noRoots}</Text>}
+            <View className="gap-2">
+              <Input accessibilityLabel={copy.rootInput} value={page.draft} onChangeText={page.setDraft} placeholder={copy.rootPlaceholder} autoCapitalize="none" autoCorrect={false} />
+              <Button className="self-end" disabled={locked || !page.draft.trim()} onPress={() => void page.addRoot(page.draft)}>
+                <Text>{busy === 'roots' ? '正在保存…' : copy.add}</Text>
+              </Button>
+            </View>
+            {settings.suggested.length ? <View className="gap-2">
+              <Text className="text-xs text-secondary">{copy.suggested}</Text>
+              <View className="flex-row flex-wrap gap-2">
+                {settings.suggested.map(root => <Button key={root} variant="secondary" size="sm" disabled={locked} onPress={() => void page.addRoot(root)}><Text>{page.shown(root)}</Text></Button>)}
+              </View>
+            </View> : null}
           </Card>
-        ) : null}
-        {probes ? (
+
           <Card>
-            <Text className="text-xs font-mono text-secondary">{JSON.stringify(probes, null, 2)}</Text>
+            <View className="gap-1">
+              <Text role="heading" className="text-sm font-medium">{copy.providers}</Text>
+              <Text className="text-xs text-secondary">{copy.providersHint}</Text>
+            </View>
+            <View>
+              {settings.providers.map((item, index) => <View key={item.provider} className={`flex-row items-center justify-between gap-3 py-2 ${index ? 'border-t border-border' : ''}`}>
+                <View className="min-w-0 flex-1 gap-1">
+                  <View className="flex-row flex-wrap items-center gap-2">
+                    <Text className="text-sm font-medium">{item.label}</Text>
+                    <Text className={`text-xs ${toneText[item.tone]}`}>{busy === item.provider ? '正在保存…' : item.status}</Text>
+                  </View>
+                  {item.detail ? <Text className="text-xs text-secondary">{item.detail}</Text> : null}
+                  {item.model ? <Text className="text-xs text-secondary">模型：{item.model}</Text> : null}
+                </View>
+                <Switch accessibilityLabel={`启用 ${item.label}`} value={item.enabled} disabled={locked} onValueChange={next => void page.setEnabled(item.provider, next)} />
+              </View>)}
+            </View>
+            <Button variant="secondary" className="self-end" disabled={locked} onPress={() => void page.probe()}>
+              <Text>{busy === 'probe' ? copy.probing : copy.probe}</Text>
+            </Button>
           </Card>
-        ) : null}
-      </ScrollView>
+        </> : null}
+      </KeyboardAwareScrollView>
     </SafeAreaView>
   )
 }
