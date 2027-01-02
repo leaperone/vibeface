@@ -1,3 +1,4 @@
+import { RecoveryAlert } from '@/features/identity/recovery-controls'
 import { Link, useRouterState } from '@tanstack/react-router'
 import { useBotsStore } from '@vibeface/client/bots-context.tsx'
 import { useDevice } from '@vibeface/client/identity/context.tsx'
@@ -78,6 +79,7 @@ export function TicketsShell({ children }: { children: ReactNode }) {
         </aside>
 
         <div className="flex min-h-0 min-w-0 flex-1 flex-col">
+          {pathname === '/settings' ? null : <RecoveryAlert />}
           <main
             className={`mx-auto w-full flex-1 ${
               isHome ? 'min-h-0 max-w-6xl overflow-hidden p-3 md:p-5' : 'min-h-0 max-w-5xl overflow-y-auto p-4 md:p-6'
