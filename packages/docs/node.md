@@ -147,7 +147,7 @@ iOS 第一次在局域网里查找或连接电脑时，会询问是否允许 Vib
 - **开放 relay**：`http://node.vibeface.dev:3340`，显式开放，不要求令牌；每个连接每秒最多上行 4 MiB，突发桶约 400 KiB，同时最多 128 个连接，同一来源地址（IPv6 按 /56 计）最多 8 个；整台 relay 的总出口可按需在宿主侧另设限速，部署时单独核对。
 - **浏览器接入**：`https://node.vibeface.dev:4792`，即 `config/public-bootstrap.json` 的 `gateway_url`。`https://app.vibeface.dev` 只提供静态网页，网页里的 `/api/client`、`/api/info` 和 `/api/decision` 直接连这个地址，它的 `allowed_origins` 包含 App 的 origin。这个端口只接受 TLS，证书是 Let's Encrypt 签给这个域名的证书，由宿主续期后写进数据目录，Node 不重启就换用新证书。浏览器直连，限额按 TCP 对端地址计。它把浏览器会话转发给任何设备，同时转发 32 个，另有 192 个排队，同一浏览器地址最多保持 8 个连接，每个会话每秒最多 256 KiB。
 
-默认初始化会在新数据目录中设置官方引导节点。启用发现后，Node 交换签名地址记录。可用 `--no-mesh` 关闭发现，或用 `--mesh-network` 和 `--bootstrap` 指定自己的发现网络。当前版本不会从发现列表中自动选用开放中继。需要指定中继时，在初始化参数中显式添加 `--relay`。
+默认初始化会在新数据目录中设置官方引导节点。启用发现后，Node 交换签名地址记录。可用 `--no-mesh` 关闭发现，或用 `--mesh-network` 和 `--bootstrap` 指定自己的发现网络。当前版本不会从发现列表中自动选用开放中继。需要指定中继时，在初始化参数中显式添加 `--relay`。默认配置的 Node 会主动连到官方网关，UDP 不能直连时经它完成入网和成员间通信，见[经网关入网](node-protocol.md#经网关入网)。
 
 `vibeface status` 的 `Mesh` 一行显示全网是否开启、记录数和邻居数，`vibeface mesh status` 显示详情。入网失败不影响本机使用和局域网内同步，只是外网设备暂时找不到它。
 
@@ -331,7 +331,7 @@ vibeface init \
 vibeface join '<管理设备给出的加入链接>' --name '<设备显示名称>'
 ```
 
-个人设备上的 Node 用 `--relay https://relay.example` 初始化，无需入站端口。邀请票据含入口 NodeLink；直连不通时，加入者还可在全网表查入口 Node 的 home relay，查不到时用已配置的 relay。这台 relay 不开放时只认本 Node 登记的邀请，所以只能经 relay 连通的新 Node 要用运行 relay 的那台 Node 发出的邀请加入。
+个人设备上的 Node 用 `--relay https://relay.example` 初始化，无需入站端口。邀请票据含入口 NodeLink；直连不通时，加入者还可在全网表查入口 Node 的 home relay，查不到时用已配置的 relay。这台 relay 不开放时只认本 Node 登记的邀请，所以没有可用网关、只能经 relay 连通的新 Node 要用运行 relay 的那台 Node 发出的邀请加入。
 
 公网 Node 也是普通成员，可同时运行调度或执行。relay 不读取会话内容，也不给其他设备增加任何权限。不想让公网机器保存个人网络数据时，改用 [自建公共节点](#从外网访问)。
 
