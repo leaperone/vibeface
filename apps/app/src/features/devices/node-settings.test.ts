@@ -45,11 +45,11 @@ test('a refused write says why and an unknown one is read back without resending
   await release()
   state.fail = new Error('project root does not exist')
   await page.press('Button', '/srv')
-  assert.match(page.page(), /文件夹不存在/)
+  assert.match(page.page(), /添加.*~\/work.*\/srv操作没有完成文件夹不存在.*执行代理/, 'the outcome shows below the folder controls')
 
   calls.length = 0
   state.fail = Object.assign(new Error('remote configure_provider outcome unknown'), { code: 'outcome_unknown' })
   await page.act(() => page.get('Switch', '启用 Codex').onCheckedChange(true))
   assert.deepEqual(calls.map(([method]) => method), ['configure_provider', 'node_settings'])
-  assert.match(page.page(), /结果还没确认/)
+  assert.match(page.page(), /检查可用性.*结果还没确认/)
 })

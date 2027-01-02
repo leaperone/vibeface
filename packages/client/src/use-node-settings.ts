@@ -9,13 +9,14 @@ export function useNodeSettings(ready: ReadyConnection | null, directory: Member
   const [busy, setBusy] = useState<string | null>(null)
   const [error, setError] = useState('')
   const [notice, setNotice] = useState('')
+  const [inRoots, setInRoots] = useState(false)
   const [draft, setDraft] = useState('')
   const running = useRef<ReadyConnection | null>(null)
 
   const run = useCallback(async (action: string, work: (rpc: RpcCaller) => Promise<string>) => {
     if (!ready || running.current === ready) return
     running.current = ready
-    setBusy(action); setError(''); setNotice('')
+    setBusy(action); setError(''); setNotice(''); setInRoots(action === 'roots')
     const rpc: RpcCaller = (method, params) => ready.rpc(method, params)
     try {
       const done = await work(rpc)
@@ -49,7 +50,9 @@ export function useNodeSettings(ready: ReadyConnection | null, directory: Member
 
   return {
     name: directory?.members.find(member => member.device_id === deviceId)?.name || copy.fallbackName,
-    settings, busy, error, notice, draft, setDraft, refresh,
+    settings, busy, error, notice,
+    // Each outcome shows below the controls it answers, so they stay put.
+    inRoots, draft, setDraft, refresh,
     loading: !settings && !error && Boolean(ready),
     dismiss: () => setError(''),
     shown: (path: string) => settings?.displayPaths[path] ?? path,

@@ -23,6 +23,14 @@ function NodeSettingsPage({ deviceId }: { deviceId: string }) {
   const page = useNodeSettings(ready, directory, deviceId)
   const { settings, busy } = page
   const locked = busy !== null || !ready
+  const outcome = <>
+    {page.error ? (
+      <Alert tone="danger" title="操作没有完成" onDismiss={settings ? page.dismiss : undefined}>
+        {page.error}
+      </Alert>
+    ) : null}
+      {page.notice ? <p role="status" className="text-sm text-secondary">{page.notice}</p> : null}
+  </>
 
   return (
     <div className="flex flex-col gap-4">
@@ -38,34 +46,30 @@ function NodeSettingsPage({ deviceId }: { deviceId: string }) {
         </Button>
       </div>
 
-      {page.error ? (
-        <Alert tone="danger" title="操作没有完成" onDismiss={settings ? page.dismiss : undefined}>
-          {page.error}
-        </Alert>
-      ) : null}
-      {page.notice ? <p role="status" className="text-sm text-secondary">{page.notice}</p> : null}
+      {settings ? null : outcome}
       {!ready && !settings ? <p className="text-sm text-secondary">连接恢复后会读取节点设置。</p> : null}
       {page.loading ? <Skeleton label={copy.loading} lines={5} /> : null}
 
       {settings ? <>
         <Card title={copy.roots} description={copy.rootsHint}>
           <div className="flex flex-col gap-3">
-            {settings.roots.length ? <ul className="flex flex-col gap-1">
-              {settings.roots.map(root => <li key={root} className="flex items-center justify-between gap-2">
-                <span className="min-w-0 break-all font-mono text-sm">{page.shown(root)}</span>
-                <Button variant="ghost" size="sm" aria-label={`${copy.remove} ${page.shown(root)}`} disabled={locked} onClick={() => void page.removeRoot(root)}>{copy.remove}</Button>
-              </li>)}
-            </ul> : <p className="text-sm text-secondary">{copy.noRoots}</p>}
             <form className="flex flex-wrap items-end gap-2" onSubmit={event => { event.preventDefault(); if (page.draft.trim()) void page.addRoot(page.draft) }}>
               <div className="min-w-48 flex-1">
                 <Input label={copy.rootInput} placeholder={copy.rootPlaceholder} value={page.draft} spellCheck={false} autoComplete="off" onChange={event => page.setDraft(event.target.value)} />
               </div>
               <Button type="submit" disabled={locked || !page.draft.trim()} loading={busy === 'roots'}>{copy.add}</Button>
             </form>
+            {settings.roots.length ? <ul className="flex flex-col gap-1">
+              {settings.roots.map(root => <li key={root} className="flex items-center justify-between gap-2">
+                <span className="min-w-0 break-all font-mono text-sm">{page.shown(root)}</span>
+                <Button variant="ghost" size="sm" aria-label={`${copy.remove} ${page.shown(root)}`} disabled={locked} onClick={() => void page.removeRoot(root)}>{copy.remove}</Button>
+              </li>)}
+            </ul> : <p className="text-sm text-secondary">{copy.noRoots}</p>}
             {settings.suggested.length ? <div className="flex flex-wrap items-center gap-2">
               <span className="text-sm text-secondary">{copy.suggested}</span>
               {settings.suggested.map(root => <Button key={root} variant="secondary" size="sm" disabled={locked} onClick={() => void page.addRoot(root)}>{page.shown(root)}</Button>)}
             </div> : null}
+            {page.inRoots ? outcome : null}
           </div>
         </Card>
 
@@ -89,6 +93,7 @@ function NodeSettingsPage({ deviceId }: { deviceId: string }) {
                 {busy === 'probe' ? copy.probing : copy.probe}
               </Button>
             </div>
+            {page.inRoots ? null : outcome}
           </div>
         </Card>
       </> : null}

@@ -119,14 +119,14 @@ test('node settings show the name, loading, per-agent switches and failures', as
 
   state.fail = new Error('management permission or local operator access required')
   await page.act(() => page.get('Switch', '启用 Codex').onValueChange(true))
-  assert.match(page.page(), /只有管理设备能做这个操作/)
+  assert.match(page.page(), /检查可用性只有管理设备能做这个操作/)
   await page.act(() => page.get('Switch', '启用 Codex').onValueChange(true))
   assert.equal(page.get('Switch', '启用 Codex').value, true)
   assert.doesNotMatch(page.page(), /只有管理设备/)
 
   state.fail = new Error('project root does not exist')
   await page.press('Button', '/srv')
-  assert.match(page.page(), /文件夹不存在/)
+  assert.match(page.page(), /添加~\/work.*\/srv文件夹不存在.*执行代理/, 'the outcome shows below the folder controls')
   await page.press('Button', '/srv')
   assert.deepEqual(calls.at(-1), ['configure_node', { roots: ['/home/me/work', '/srv'], target_node: nodeId }])
   await page.press('Button', copy.probe)

@@ -143,6 +143,8 @@ pub struct NodeSettingsPanel {
     busy: Option<&'static str>,
     error: Option<String>,
     notice: Option<&'static str>,
+    /// Whether the latest action was about folders, so its outcome shows under them.
+    in_roots: bool,
 }
 
 impl NodeSettingsPanel {
@@ -154,6 +156,7 @@ impl NodeSettingsPanel {
             };
         }
         self.busy = Some(action.progress());
+        self.in_roots = matches!(action, SettingsAction::SaveRoots(_));
         self.error = None;
         self.notice = None;
     }
@@ -222,6 +225,7 @@ impl Desktop {
     ) -> AnyElement {
         let locked = panel.busy.is_some() || !self.state.connected;
         let button = |id: String, label: String, action: SettingsAction| {
+            // Above the list, so a folder added or removed never moves 移除 to where 添加 was.
             let node = panel.node.clone();
             Button::new(SharedString::from(id))
                 .label(label)
@@ -258,21 +262,21 @@ impl Desktop {
             .flex()
             .flex_col()
             .gap_2();
-        if let Some(progress) = panel.busy {
-            body = body.child(hint(progress.into()));
-        }
-        if let Some(error) = &panel.error {
-            body = body.child(
+        // Shown below the controls it answers, so they stay put under the pointer.
+        let outcome = if let Some(progress) = panel.busy {
+            Some(hint(progress.into()))
+        } else if let Some(error) = &panel.error {
+            Some(
                 div()
                     .text_sm()
                     .text_color(palette.danger)
                     .child(error.clone()),
-            );
-        }
-        if let Some(notice) = panel.notice {
-            body = body.child(hint(notice.into()));
-        }
+            )
+        } else {
+            panel.notice.map(|notice| hint(notice.into()))
+        };
         let Some(settings) = &panel.settings else {
+            body = body.children(outcome);
             if panel.busy.is_none() {
                 body = body.child(div().flex().child(button(
                     "node-settings-retry".into(),
@@ -286,29 +290,6 @@ impl Desktop {
         body = body
             .child(heading("允许的工作目录"))
             .child(hint("执行代理只能在这些目录里工作。".into()));
-        if settings.settings.roots.is_empty() {
-            body = body.child(hint("还没有允许的工作目录。".into()));
-        }
-        for (index, root) in settings.settings.roots.iter().enumerate() {
-            body = body.child(
-                row()
-                    .child(
-                        div()
-                            .min_w_0()
-                            .flex_1()
-                            .text_sm()
-                            .child(settings.shown(root).to_owned()),
-                    )
-                    .child(
-                        button(
-                            format!("node-root-remove-{index}"),
-                            "移除".into(),
-                            SettingsAction::SaveRoots(settings.roots_without(root)),
-                        )
-                        .ghost(),
-                    ),
-            );
-        }
         let node = panel.node.clone();
         let current = settings.clone();
         body = body.child(
@@ -340,6 +321,29 @@ impl Desktop {
                         })),
                 ),
         );
+        if settings.settings.roots.is_empty() {
+            body = body.child(hint("还没有允许的工作目录。".into()));
+        }
+        for (index, root) in settings.settings.roots.iter().enumerate() {
+            body = body.child(
+                row()
+                    .child(
+                        div()
+                            .min_w_0()
+                            .flex_1()
+                            .text_sm()
+                            .child(settings.shown(root).to_owned()),
+                    )
+                    .child(
+                        button(
+                            format!("node-root-remove-{index}"),
+                            "移除".into(),
+                            SettingsAction::SaveRoots(settings.roots_without(root)),
+                        )
+                        .ghost(),
+                    ),
+            );
+        }
         if !settings.suggested_roots.is_empty() {
             let mut suggested = div()
                 .flex()
@@ -357,7 +361,13 @@ impl Desktop {
             body = body.child(suggested);
         }
 
+        let (roots_outcome, outcome) = if panel.in_roots {
+            (outcome, None)
+        } else {
+            (None, outcome)
+        };
         body = body
+            .children(roots_outcome)
             .child(row().pt_2().child(heading("执行代理")).child(button(
                 "node-settings-probe".into(),
                 "检查可用性".into(),
@@ -410,7 +420,7 @@ impl Desktop {
                 )),
             );
         }
-        body.into_any_element()
+        body.children(outcome).into_any_element()
     }
 
     pub(crate) fn open_node_settings(
@@ -503,5 +513,101 @@ mod tests {
         assert!(panel.error.is_none());
         panel.finish(&SettingsAction::Load, Ok(json!({})));
         assert_eq!(panel.error.as_deref(), Some("节点返回的设置格式不对。"));
+    }
+}
+
+#[cfg(all(test, feature = "native-ui-tests"))]
+mod layout_tests {
+    use super::{NodeSettingsPanel, SettingsAction};
+    use crate::{
+        app::Desktop,
+        ui::{DesktopState, Route},
+        views::backend::Command,
+    };
+    use gpui_kit::{
+        AppContext, Bounds, Pixels, SharedString, TestAppContext, WindowOptions, px, size,
+        test::TestWindowExt,
+    };
+    use serde_json::json;
+    use std::{path::PathBuf, sync::Arc};
+    use tokio::sync::{mpsc, watch};
+
+    #[gpui_kit::test]
+    fn outcomes_leave_the_folder_buttons_in_place(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let (tx, mut commands) = mpsc::unbounded_channel();
+        let (_events, event_rx) = mpsc::unbounded_channel();
+        let reply = |roots: &[&str]| {
+            json!({
+                "settings": {"roots": roots}, "suggested_roots": [],
+                "providers": [{"provider": "codex", "label": "Codex", "execution": false,
+                    "execution_model": null, "readiness": {"state": "ready", "issue": null}}],
+            })
+        };
+        let mut panel = NodeSettingsPanel::default();
+        panel.begin("n1", &SettingsAction::Load);
+        panel.finish(&SettingsAction::Load, Ok(reply(&["/srv"])));
+        let state = |panel: &NodeSettingsPanel| {
+            Arc::new(DesktopState {
+                connected: true,
+                connected_node_id: Some("n1".into()),
+                node_settings: panel.clone(),
+                ..Default::default()
+            })
+        };
+        let (_snapshots, snapshot_rx) = watch::channel(state(&panel));
+        let (window, view) = cx.update(|cx| {
+            gpui_kit::open_window(WindowOptions::default(), cx, move |window, cx| {
+                cx.new(|cx| Desktop::new(tx, event_rx, snapshot_rx, window, cx))
+            })
+            .unwrap()
+        });
+        cx.simulate_window_resize(window, size(px(1200.), px(1600.)));
+        window
+            .update(cx, |_, window, cx| {
+                view.update(cx, |view, cx| {
+                    view.navigate(Route::Node, cx);
+                    view.open_node_settings("n1".into(), window, cx);
+                    view.node_roots_input
+                        .update(cx, |input, cx| input.set_value("/missing", window, cx));
+                });
+            })
+            .unwrap();
+        let show = |cx: &mut TestAppContext, panel: &NodeSettingsPanel| -> Vec<Bounds<Pixels>> {
+            view.update(cx, |view, _| view.state = state(panel));
+            window
+                .update(cx, |_, window, cx| {
+                    window.render_frame(cx);
+                    ["node-root-add", "node-root-remove-0", "node-provider-codex"]
+                        .map(|id| window.find(SharedString::from(id)).bounds())
+                        .to_vec()
+                })
+                .unwrap()
+        };
+
+        let before = show(cx, &panel);
+        let save = SettingsAction::SaveRoots(vec![]);
+        panel.begin("n1", &save);
+        assert_eq!(show(cx, &panel)[..2], before[..2]);
+        panel.finish(&save, Err(anyhow::anyhow!("project root does not exist")));
+        assert_eq!(show(cx, &panel)[..2], before[..2]);
+
+        while commands.try_recv().is_ok() {}
+        window
+            .update(cx, |_, window, cx| window.click("node-root-add", cx))
+            .unwrap();
+        assert!(matches!(
+            commands.try_recv(),
+            Ok(Command::NodeSettings { action: SettingsAction::SaveRoots(roots), .. })
+                if roots == [PathBuf::from("/srv"), PathBuf::from("/missing")]
+        ));
+
+        panel.begin("n1", &SettingsAction::Probe);
+        panel.finish(&SettingsAction::Probe, Err(anyhow::anyhow!("down")));
+        assert_eq!(show(cx, &panel), before);
+
+        panel.begin("n1", &save);
+        panel.finish(&save, Ok(reply(&["/srv", "/more"])));
+        assert_eq!(show(cx, &panel)[0], before[0]);
     }
 }
