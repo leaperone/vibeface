@@ -103,7 +103,7 @@ Core 数据目录必须已经初始化，权限为 0700，UID/GID 与配置一�
 - 已有容器部署（`deploy_dir` 里有 `current.json`）：旧容器的维护租约成功后才停它。Core 角色只要求旧容器在记录的镜像上运行，不要求健康检查通过，因为新版的配置格式可能在激活前已经写入，旧程序的健康检查会重读配置而失败；租约回应核对运行中 Core 的设备编号。这时自动回滚的旧容器也读不了新配置，需要手动恢复激活前在本地留档的配置。
 - 没有 `current.json`，即首次容器安装：要求本项目没有正在运行的容器，并且宿主 systemd unit 文件和 drop-in（`/etc`、`/run`、`/usr/local/lib`、`/usr/lib`、`/lib` 下的 `systemd/system`）的任何字段都没有引用 `data_dir`；有引用就拒绝激活，要求维护者明确完成迁移。不停任何宿主进程。
 
-然后取 `node.lock` 离线备份到私有 `deploy_dir`，再用 Compose 启动新容器并检查健康。容器的 bind mount 禁止自动创建源目录。整个过程不执行 init、不修改配置、不迁移 epoch、不重置数据。
+然后取 `node.lock` 离线备份到私有 `deploy_dir`（gzip 使用最快的压缩级别，缩短停机时间），再用 Compose 启动新容器并检查健康。容器的 bind mount 禁止自动创建源目录。整个过程不执行 init、不修改配置、不迁移 epoch、不重置数据。
 
 激活日志和 Compose 文件留在私有 `deploy_dir`。普通激活确认后删除旧 Nginx 文件、离线备份、其他旧 release 目录和上一版镜像。获批的 Node 新表升级会校验离线备份，保留它直到下一次成功切换。只有离线核对通过且新表仍为空时才会自动撤销新增对象，遇到新数据先对账。详见[服务部署说明](../packages/docs/service-deployments.md)。镜像健康需同时满足容器 running/healthy 与 Core inspect 的 running、版本和 device ID。失败时先停新容器，再恢复旧容器，并恢复 Nginx；全新安装没有旧服务，只停新容器；不会自动覆盖现有数据。中断后的非终态日志会先回滚并退出，检查旧服务后可重跑原命令。新容器无法确认停止时拒绝启动旧进程。确认后的同一请求会再次核对实际容器健康。
 

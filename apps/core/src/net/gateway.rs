@@ -36,6 +36,9 @@ use tokio_tungstenite::tungstenite::{Message as TungMessage, protocol::WebSocket
 use vibeface_protocol::client_frame::{FrameKind, HEADER_BYTES, decode_header, encode_header};
 use vibeface_secure::{Channel, Handshake};
 
+mod join;
+pub(crate) use join::JoinAttach;
+
 const ATTACH_DOMAIN: &[u8] = b"vibeface:gateway-attach:v1";
 const PEER_NOISE_PROLOGUE_PREFIX: &[u8] = b"vibeface:gateway-peer:v1:";
 
@@ -55,6 +58,8 @@ const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(25);
 const IDLE_TIMEOUT: Duration = Duration::from_secs(75);
 const WS_SEND_TIMEOUT: Duration = Duration::from_secs(30);
 const DISCOVER_INTERVAL: Duration = Duration::from_secs(60);
+const RECONNECT_MIN: Duration = Duration::from_millis(500);
+const RECONNECT_MAX: Duration = Duration::from_secs(8);
 const DISCOVER_MIN_GAP: Duration = Duration::from_secs(2);
 const CLOCK_SKEW_MS: u64 = 300_000;
 const HEADER_LEN: usize = 5;
@@ -163,6 +168,8 @@ fn decode_open_peer(payload: &[u8]) -> Result<(String, &'static [u8])> {
         net::SYNC
     } else if raw_alpn == net::RPC {
         net::RPC
+    } else if raw_alpn == net::JOIN {
+        net::JOIN
     } else {
         bail!("unsupported gateway peer ALPN");
     };
@@ -317,11 +324,13 @@ enum HubRoute {
         peer_stream_id: u32,
         #[allow(dead_code)]
         permit: tokio::sync::OwnedSemaphorePermit,
+        join: Option<join::JoinBudget>,
     },
 }
 
 struct AttachedPeer {
     conn_id: u64,
+    ip: IpAddr,
     tx: mpsc::Sender<Vec<u8>>,
     next_stream_id: AtomicU32,
     pending_mcp: Mutex<HashMap<u32, oneshot::Sender<Result<Value>>>>,
@@ -331,9 +340,15 @@ struct AttachedPeer {
 }
 
 impl AttachedPeer {
-    fn new(conn_id: u64, tx: mpsc::Sender<Vec<u8>>, shutdown: oneshot::Sender<()>) -> Self {
+    fn new(
+        conn_id: u64,
+        tx: mpsc::Sender<Vec<u8>>,
+        shutdown: oneshot::Sender<()>,
+        ip: IpAddr,
+    ) -> Self {
         Self {
             conn_id,
+            ip,
             tx,
             // Gateway-allocated stream IDs are odd (1, 3, 5, ...).
             next_stream_id: AtomicU32::new(1),
@@ -395,6 +410,7 @@ pub struct GatewayHub {
     per_ip: Mutex<HashMap<IpAddr, usize>>,
     next_conn_id: AtomicU64,
     active_streams: Arc<Semaphore>,
+    joins: join::JoinGate,
 }
 
 impl Default for GatewayHub {
@@ -404,6 +420,7 @@ impl Default for GatewayHub {
             per_ip: Mutex::new(HashMap::new()),
             next_conn_id: AtomicU64::new(1),
             active_streams: Arc::new(Semaphore::new(MAX_GATEWAY_STREAMS)),
+            joins: Default::default(),
         }
     }
 }
@@ -661,7 +678,7 @@ impl GatewayHub {
         let conn_id = self.next_conn_id.fetch_add(1, Ordering::Relaxed);
         let (out_tx, mut out_rx) = mpsc::channel::<Vec<u8>>(128);
         let (shutdown_tx, mut shutdown_rx) = oneshot::channel();
-        let peer = Arc::new(AttachedPeer::new(conn_id, out_tx, shutdown_tx));
+        let peer = Arc::new(AttachedPeer::new(conn_id, out_tx, shutdown_tx, ip));
 
         let evicted = {
             let mut attached = self.attached.write().expect("attached");
@@ -782,16 +799,21 @@ impl GatewayHub {
                 }
             }
             KIND_DATA => {
+                let mut within_budget = true;
                 let route = {
-                    let streams = source.streams.lock().expect("streams");
-                    match streams.get(&stream_id) {
+                    let mut streams = source.streams.lock().expect("streams");
+                    match streams.get_mut(&stream_id) {
                         Some(HubRoute::LocalClient { tx, .. }) => Some((Some(tx.clone()), None)),
                         Some(HubRoute::Peer {
                             peer,
                             peer_tx,
                             peer_stream_id,
+                            join,
                             ..
-                        }) => Some((None, Some((peer.clone(), peer_tx.clone(), *peer_stream_id)))),
+                        }) => {
+                            within_budget = join.as_mut().is_none_or(|b| b.charge(payload.len()));
+                            Some((None, Some((peer.clone(), peer_tx.clone(), *peer_stream_id))))
+                        }
                         None => None,
                     }
                 };
@@ -804,8 +826,16 @@ impl GatewayHub {
                         }
                     }
                 } else if let Some((_, Some((other_weak, peer_tx, peer_stream_id)))) = route {
-                    let frame = encode_frame(KIND_DATA, peer_stream_id, payload)?;
-                    if peer_tx.try_send(frame).is_err() {
+                    let reason: &[u8] = if within_budget {
+                        b"backpressure"
+                    } else {
+                        b"join_too_large"
+                    };
+                    if !within_budget
+                        || peer_tx
+                            .try_send(encode_frame(KIND_DATA, peer_stream_id, payload)?)
+                            .is_err()
+                    {
                         source.streams.lock().expect("streams").remove(&stream_id);
                         if let Some(other) = other_weak.upgrade() {
                             other
@@ -814,11 +844,10 @@ impl GatewayHub {
                                 .expect("streams")
                                 .remove(&peer_stream_id);
                         }
-                        if let Ok(close) = encode_frame(KIND_CLOSE, stream_id, b"backpressure") {
+                        if let Ok(close) = encode_frame(KIND_CLOSE, stream_id, reason) {
                             let _ = source.tx.try_send(close);
                         }
-                        if let Ok(close) = encode_frame(KIND_CLOSE, peer_stream_id, b"backpressure")
-                        {
+                        if let Ok(close) = encode_frame(KIND_CLOSE, peer_stream_id, reason) {
                             let _ = peer_tx.try_send(close);
                         }
                     }
@@ -878,6 +907,14 @@ impl GatewayHub {
                             .try_send(encode_frame(KIND_CLOSE, stream_id, b"self_target")?);
                     return Ok(());
                 }
+                let joining = alpn == net::JOIN;
+                if joining && !self.joins.admit_address(source.ip, Instant::now()) {
+                    let _ =
+                        source
+                            .tx
+                            .try_send(encode_frame(KIND_CLOSE, stream_id, b"join_limited")?);
+                    return Ok(());
+                }
                 let target = self
                     .attached
                     .read()
@@ -901,6 +938,19 @@ impl GatewayHub {
                             .try_send(encode_frame(KIND_CLOSE, stream_id, b"gateway_busy")?);
                     return Ok(());
                 };
+                let budgets = if joining {
+                    match self.joins.open(&target_id, Instant::now()) {
+                        Ok(budgets) => Some(budgets),
+                        Err(reason) => {
+                            let _ = source
+                                .tx
+                                .try_send(encode_frame(KIND_CLOSE, stream_id, reason)?);
+                            return Ok(());
+                        }
+                    }
+                } else {
+                    None
+                };
                 let target_stream_id = target.alloc_stream_id();
                 // Lock in ascending conn_id order to prevent AB/BA deadlock on concurrent A<->B opens.
                 let inserted = if source.conn_id < target.conn_id {
@@ -915,6 +965,7 @@ impl GatewayHub {
                         &target,
                         permit_a,
                         permit_b,
+                        budgets,
                     )
                 } else {
                     let mut dst_streams = target.streams.lock().expect("streams");
@@ -928,6 +979,7 @@ impl GatewayHub {
                         &target,
                         permit_a,
                         permit_b,
+                        budgets,
                     )
                 };
                 if let Err(reason) = inserted {
@@ -958,6 +1010,8 @@ impl GatewayHub {
                         source
                             .tx
                             .try_send(encode_frame(KIND_CLOSE, stream_id, b"target_offline")?);
+                } else if joining {
+                    join::expire(source, stream_id, &target, target_stream_id);
                 }
             }
             KIND_DISCOVER_REQ => {
@@ -1004,6 +1058,7 @@ fn insert_peer_pair(
     target: &Arc<AttachedPeer>,
     permit_a: tokio::sync::OwnedSemaphorePermit,
     permit_b: tokio::sync::OwnedSemaphorePermit,
+    budgets: Option<(join::JoinBudget, join::JoinBudget)>,
 ) -> std::result::Result<(), &'static [u8]> {
     if src_streams.contains_key(&src_stream_id) || dst_streams.contains_key(&dst_stream_id) {
         return Err(b"duplicate_stream_id");
@@ -1011,6 +1066,13 @@ fn insert_peer_pair(
     if src_streams.len() >= MAX_STREAMS_PER_NODE || dst_streams.len() >= MAX_STREAMS_PER_NODE {
         return Err(b"stream_limit");
     }
+    if budgets.is_some()
+        && (join::join_streams(src_streams) >= join::MAX_JOIN_STREAMS_PER_NODE
+            || join::join_streams(dst_streams) >= join::MAX_JOIN_STREAMS_PER_NODE)
+    {
+        return Err(b"join_busy");
+    }
+    let (src_join, dst_join) = budgets.unzip();
     src_streams.insert(
         src_stream_id,
         HubRoute::Peer {
@@ -1018,6 +1080,7 @@ fn insert_peer_pair(
             peer_tx: target.tx.clone(),
             peer_stream_id: dst_stream_id,
             permit: permit_a,
+            join: src_join,
         },
     );
     dst_streams.insert(
@@ -1027,6 +1090,7 @@ fn insert_peer_pair(
             peer_tx: source.tx.clone(),
             peer_stream_id: src_stream_id,
             permit: permit_b,
+            join: dst_join,
         },
     );
     Ok(())
@@ -1038,6 +1102,8 @@ struct ClientConn {
     pending_discover: Mutex<HashMap<u32, oneshot::Sender<Result<DiscoverReply>>>>,
     streams: Mutex<HashMap<u32, mpsc::Sender<Option<Vec<u8>>>>>,
     inbound_peer_counts: Mutex<HashMap<String, usize>>,
+    /// Inbound join streams and the device each came from.
+    inbound_joins: Mutex<HashMap<u32, String>>,
 }
 
 impl ClientConn {
@@ -1049,6 +1115,7 @@ impl ClientConn {
             pending_discover: Mutex::new(HashMap::new()),
             streams: Mutex::new(HashMap::new()),
             inbound_peer_counts: Mutex::new(HashMap::new()),
+            inbound_joins: Mutex::new(HashMap::new()),
         }
     }
 
@@ -1082,6 +1149,11 @@ impl Drop for ClientStreamGuard {
             .expect("streams")
             .remove(&self.stream_id);
         if let Some(source_id) = &self.source_id {
+            self.conn
+                .inbound_joins
+                .lock()
+                .expect("inbound_joins")
+                .remove(&self.stream_id);
             let mut counts = self
                 .conn
                 .inbound_peer_counts
@@ -1171,7 +1243,7 @@ impl GatewayClient {
             .context("gateway disconnected")?
     }
 
-    /// Sends one end-to-end encrypted (`Noise_XX`) `SYNC` or `RPC` request through the gateway.
+    /// Sends one end-to-end encrypted (`Noise_XX`) `SYNC`, `RPC` or `JOIN` request through the gateway.
     ///
     /// Returns `(result, sent)` so callers only fall back to another transport when `sent == false`.
     pub async fn peer_request(
@@ -1277,23 +1349,26 @@ impl GatewayClient {
             }
         };
         *self.gateway_url.write().expect("gateway_url") = Some(gateway_origin);
-        let mut backoff = Duration::from_secs(1);
+        let mut delay = None;
         loop {
-            match self.run_once(&node, &ws_url).await {
-                Ok(()) => {
-                    backoff = Duration::from_secs(1);
-                }
-                Err(error) => {
-                    tracing::debug!(event = "gateway.attach_retry", url = %ws_url, %error, "outbound gateway attach retrying");
-                }
+            let mut attached = None;
+            if let Err(error) = self.run_once(&node, &ws_url, &mut attached).await {
+                tracing::debug!(event = "gateway.attach_retry", url = %ws_url, %error, "outbound gateway attach retrying");
             }
             *self.conn.write().expect("conn") = None;
-            tokio::time::sleep(backoff).await;
-            backoff = (backoff * 2).min(Duration::from_secs(30));
+            let wait = reconnect_delay(delay, attached.map(|at: Instant| at.elapsed()));
+            delay = Some(wait);
+            tokio::time::sleep(wait).await;
         }
     }
 
-    async fn run_once(&self, node: &Arc<Runtime>, ws_url: &str) -> Result<()> {
+    /// `attached` is set once the gateway registered this Node.
+    async fn run_once(
+        &self,
+        node: &Arc<Runtime>,
+        ws_url: &str,
+        attached: &mut Option<Instant>,
+    ) -> Result<()> {
         let ws_config = WebSocketConfig::default()
             .max_frame_size(Some(MAX_FRAME_BYTES + 16))
             .max_message_size(Some(MAX_FRAME_BYTES + 16));
@@ -1352,6 +1427,7 @@ impl GatewayClient {
         let (out_tx, mut out_rx) = mpsc::channel::<Vec<u8>>(128);
         let conn = Arc::new(ClientConn::new(out_tx.clone()));
         *self.conn.write().expect("conn") = Some(conn.clone());
+        *attached = Some(Instant::now());
         tracing::info!(event = "gateway.attached", url = %ws_url, gateway = %challenge.gateway_id);
         node.wake_sync_all();
 
@@ -1440,6 +1516,18 @@ impl GatewayClient {
         conn.fail_all();
         *self.conn.write().expect("conn") = None;
         result
+    }
+}
+
+/// How long to wait before attaching again. A restarted gateway drops its connections without
+/// closing them, so whether an attach held decides, however it ended. One that ended sooner than
+/// the longest wait keeps backing off, so two processes of one identity do not trade places fast.
+fn reconnect_delay(previous: Option<Duration>, held: Option<Duration>) -> Duration {
+    match previous {
+        Some(previous) if held.is_none_or(|held| held < RECONNECT_MAX) => {
+            (previous * 2).min(RECONNECT_MAX)
+        }
+        _ => RECONNECT_MIN,
     }
 }
 
@@ -1608,12 +1696,29 @@ fn handle_client_inbound(node: &Arc<Runtime>, conn: &Arc<ClientConn>, bytes: &[u
                         .try_send(encode_frame(KIND_CLOSE, stream_id, b"node_busy")?);
                     return Ok(());
                 }
+                if alpn == net::JOIN {
+                    let mut joins = conn.inbound_joins.lock().expect("inbound_joins");
+                    if joins.len() >= join::MAX_INBOUND_JOIN_STREAMS
+                        || joins.values().filter(|id| **id == source_id).count()
+                            >= join::MAX_INBOUND_JOIN_STREAMS_PER_SOURCE
+                    {
+                        let _ =
+                            conn.tx
+                                .try_send(encode_frame(KIND_CLOSE, stream_id, b"join_busy")?);
+                        return Ok(());
+                    }
+                    joins.insert(stream_id, source_id.clone());
+                }
                 let mut counts = conn
                     .inbound_peer_counts
                     .lock()
                     .expect("inbound_peer_counts");
                 let count = counts.entry(source_id.clone()).or_default();
                 if *count >= MAX_INBOUND_PEER_STREAMS_PER_SOURCE {
+                    conn.inbound_joins
+                        .lock()
+                        .expect("inbound_joins")
+                        .remove(&stream_id);
                     let _ = conn
                         .tx
                         .try_send(encode_frame(KIND_CLOSE, stream_id, b"source_busy")?);
@@ -1645,8 +1750,14 @@ fn handle_client_inbound(node: &Arc<Runtime>, conn: &Arc<ClientConn>, bytes: &[u
                 .expect("streams")
                 .get(&stream_id)
                 .cloned();
+            let oversized = payload.len() > join::MAX_JOIN_REQUEST_BYTES
+                && conn
+                    .inbound_joins
+                    .lock()
+                    .expect("inbound_joins")
+                    .contains_key(&stream_id);
             if let Some(tx) = tx
-                && tx.try_send(Some(payload.to_vec())).is_err()
+                && (oversized || tx.try_send(Some(payload.to_vec())).is_err())
             {
                 conn.streams.lock().expect("streams").remove(&stream_id);
                 let _ = tx.try_send(None);
@@ -1683,6 +1794,23 @@ async fn serve_inbound_peer(
     stream_id: u32,
     source_id: &str,
     alpn: &'static [u8],
+    in_rx: mpsc::Receiver<Option<Vec<u8>>>,
+) -> Result<()> {
+    let answer = answer_inbound_peer(node, out_tx, stream_id, source_id, alpn, in_rx);
+    if alpn == net::JOIN {
+        return tokio::time::timeout(join::JOIN_STREAM_LIFETIME, answer)
+            .await
+            .context("inbound gateway join timed out")?;
+    }
+    answer.await
+}
+
+async fn answer_inbound_peer(
+    node: &Arc<Runtime>,
+    out_tx: &mpsc::Sender<Vec<u8>>,
+    stream_id: u32,
+    source_id: &str,
+    alpn: &'static [u8],
     mut in_rx: mpsc::Receiver<Option<Vec<u8>>>,
 ) -> Result<()> {
     let prologue = peer_noise_prologue(alpn);
@@ -1706,17 +1834,31 @@ async fn serve_inbound_peer(
     .context("inbound gateway peer handshake timed out")??;
 
     tokio::time::timeout(INBOUND_PEER_TIMEOUT, async {
-        let req_bytes = read_noise_message(&mut channel, &mut in_rx).await?;
+        let joining = alpn == net::JOIN;
+        let req_bytes = if joining {
+            read_join_request(&mut channel, &mut in_rx).await?
+        } else {
+            read_noise_message(&mut channel, &mut in_rx).await?
+        };
         let request: Value =
             serde_json::from_slice(&req_bytes).context("invalid peer JSON request")?;
-        let envelope = match node
-            .handle_gateway_peer_request(alpn, source_id, &request)
-            .await
-        {
+        let answer = if joining {
+            crate::client::answer_join(node, source_id, request).await
+        } else {
+            node.handle_gateway_peer_request(alpn, source_id, &request)
+                .await
+        };
+        let envelope = match answer {
             Ok(result) => json!({ "result": result }),
             Err(error) => net::peer_failure(error),
         };
-        let resp_bytes = serde_json::to_vec(&envelope)?;
+        let mut resp_bytes = serde_json::to_vec(&envelope)?;
+        // Leave room for the handshake and record overhead inside the gateway's budget.
+        if joining && resp_bytes.len() > join::MAX_JOIN_REPLY_BYTES - 64 * 1024 {
+            resp_bytes = serde_json::to_vec(&net::peer_failure(anyhow!(
+                "join reply too large for the gateway"
+            )))?;
+        }
         for rec in channel
             .seal_message(&resp_bytes)
             .map_err(|e| anyhow!("{e}"))?
@@ -1749,6 +1891,22 @@ async fn read_noise_message(
             return Ok(plaintext);
         }
     }
+}
+
+/// A join request fits one record, so a stranger cannot make this Node buffer more.
+async fn read_join_request(
+    channel: &mut Channel,
+    rx: &mut mpsc::Receiver<Option<Vec<u8>>>,
+) -> Result<Vec<u8>> {
+    let rec = recv_stream_bytes(rx, "peer closed before message completed").await?;
+    ensure!(
+        rec.len() <= join::MAX_JOIN_REQUEST_BYTES,
+        "join request too large"
+    );
+    channel
+        .open_record(&rec)
+        .map_err(|e| anyhow!("{e}"))?
+        .context("join request too large")
 }
 
 #[cfg(test)]
@@ -1863,6 +2021,9 @@ mod tests {
         assert_eq!(decode_open_peer(&sync_open)?, (id.clone(), net::SYNC));
         let rpc_open = encode_open_peer(&id, net::RPC)?;
         assert_eq!(decode_open_peer(&rpc_open)?, (id.clone(), net::RPC));
+
+        let join_open = encode_open_peer(&id, net::JOIN)?;
+        assert_eq!(decode_open_peer(&join_open)?, (id.clone(), net::JOIN));
 
         let bad_alpn = encode_open_peer(&id, net::MCP)?;
         assert!(decode_open_peer(&bad_alpn).is_err());
@@ -2075,6 +2236,66 @@ mod tests {
         task_b.abort();
         gw_handle.abort();
         Ok(())
+    }
+
+    #[test]
+    fn reconnect_starts_over_after_an_attach_that_held() {
+        let mut delay = reconnect_delay(None, None);
+        assert_eq!(delay, RECONNECT_MIN);
+        for _ in 0..10 {
+            delay = reconnect_delay(Some(delay), None);
+        }
+        assert_eq!(delay, RECONNECT_MAX);
+        // Every later restart of the gateway is retried as soon as the first.
+        for _ in 0..5 {
+            delay = reconnect_delay(Some(delay), Some(RECONNECT_MAX));
+            assert_eq!(delay, RECONNECT_MIN);
+            delay = reconnect_delay(Some(delay), None);
+            assert_eq!(delay, RECONNECT_MIN * 2);
+        }
+        assert_eq!(
+            reconnect_delay(Some(RECONNECT_MIN), Some(Duration::ZERO)),
+            RECONNECT_MIN * 2
+        );
+    }
+
+    #[tokio::test]
+    async fn an_attach_counts_even_when_the_gateway_drops_it() -> Result<()> {
+        let (node, _dir, _) = spawn_test_node("node-drop", false, None).await?;
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let url = build_ws_url(&format!("http://{}", listener.local_addr()?))?;
+        let gateway_id = LocalIdentity::generate().device_id()?;
+        let device_id = node.identity.device_id()?;
+        let client = node.gateway_client.clone();
+        let server = tokio::spawn(async move {
+            drop(listener.accept().await?);
+            let (socket, _) = listener.accept().await?;
+            let mut ws = tokio_tungstenite::accept_async(socket).await?;
+            let challenge = json!({"type":"challenge","gateway_id":gateway_id,"nonce":"n"});
+            ws.send(TungMessage::Text(challenge.to_string().into()))
+                .await?;
+            ws.next().await.context("no registration")??;
+            let ack = json!({"type":"registered","device_id":device_id});
+            ws.send(TungMessage::Text(ack.to_string().into())).await?;
+            ensure!(client.wait_connected(Duration::from_secs(5)).await);
+            anyhow::Ok(())
+        });
+        let mut attached = None;
+        assert!(
+            node.gateway_client
+                .run_once(&node, &url, &mut attached)
+                .await
+                .is_err()
+        );
+        assert!(attached.is_none());
+        assert!(
+            node.gateway_client
+                .run_once(&node, &url, &mut attached)
+                .await
+                .is_err()
+        );
+        assert!(attached.is_some());
+        server.await?
     }
 
     #[tokio::test]
