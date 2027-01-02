@@ -3,6 +3,8 @@ import { extname } from 'node:path'
 import { Script, type Context } from 'node:vm'
 import { JsxEmit, ModuleKind, transpileModule } from 'typescript'
 
+const compiledModules = new Map<string, { text: string; output: string }>()
+
 export function moduleLoader(
   sandbox: Context,
   require: (specifier: string, filename: string) => unknown,
@@ -17,10 +19,13 @@ export function moduleLoader(
     if (cached) return cached.exports
     const module = { exports: {} }
     modules.set(filename, module)
-    const compiled = transpileModule(source(filename), {
-      compilerOptions: { module: ModuleKind.CommonJS, jsx: JsxEmit.ReactJSX },
-    }).outputText
-    new Script(`(function (exports, require, module) {\n${compiled}\n})`, { filename }).runInContext(sandbox)(
+    const text = source(filename)
+    let compiled = compiledModules.get(filename)
+    if (compiled?.text !== text) {
+      compiled = { text, output: transpileModule(text, { compilerOptions: { module: ModuleKind.CommonJS, jsx: JsxEmit.ReactJSX } }).outputText }
+      compiledModules.set(filename, compiled)
+    }
+    new Script(`(function (exports, require, module) {\n${compiled.output}\n})`, { filename }).runInContext(sandbox)(
       module.exports,
       (specifier: string) => require(specifier, filename),
       module,

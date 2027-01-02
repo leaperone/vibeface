@@ -34,7 +34,7 @@ import { storage } from '@/platform/storage'
 import type { Mood } from '@vibeface/client/avatar/face.ts'
 import { moodOf } from '@vibeface/client/avatar/mood.ts'
 import { activeDraftTarget, draftNeedsConfirmation, nodeCanReply, phoneReplies, sameDraftTarget, type DraftTarget } from '@vibeface/client/bot-history.ts'
-import { prerequisiteHint, resolveWork, workCopy } from '@vibeface/client/bot-work.ts'
+import { planCommand, planStepPrefix, prerequisiteHint, resolveWork, workCopy } from '@vibeface/client/bot-work.ts'
 import { executionTarget } from '@vibeface/client/execution-target.ts'
 import { BOT_AGENT_LABELS, isBotAgent, type BotMessage, type BotWork, type TicketDraft } from '@vibeface/client/bots.ts'
 import { useBots } from '@vibeface/client/bots-context.tsx'
@@ -284,7 +284,7 @@ function BotConversation({ botId, scopeKey, pinScope }: { botId: string; scopeKe
         timeline.send()
         const sent = await store.sendMessage(botId, work)
         if (sent) {
-          store.setDraftIntent(botId, 'chat')
+          if (!nodeDraft.keepDraft) store.setDraftIntent(botId, 'chat')
         } else if (store.getState().composers[botId]?.text === composer.text && !store.getState().composers[botId]?.uncertain) {
           phone?.history.saveTicketDraft(botId, composer.text)
         }
@@ -307,6 +307,26 @@ function BotConversation({ botId, scopeKey, pinScope }: { botId: string; scopeKe
     }
   }
 
+  function proposalLocked(id: string) {
+    const key = botId + ':' + id
+    const decision = store.getState().proposalDecisions[key]
+    return !!(phone?.proposals.has(key) || decision?.busy || decision?.uncertain || decision?.reconciling)
+  }
+
+  async function handleRunPlan(command: string) {
+    if (!botId || !canRunPlan || sendInFlightRef.current) return
+    const resolved = resolveWork(command, thread, proposalLocked)
+    if (!resolved) return
+    if ('problem' in resolved) return Alert.alert('工单操作', resolved.problem)
+    sendInFlightRef.current = true
+    try {
+      timeline.send()
+      await store.sendMessage(botId, resolved.action, command)
+    } finally {
+      sendInFlightRef.current = false
+    }
+  }
+
   async function handleSend() {
     if (local?.unsaved || !botId || sendInFlightRef.current || composer.sending || composer.reconciling) return
     if (composer.uncertain && !composer.reconciled) return
@@ -316,11 +336,7 @@ function BotConversation({ botId, scopeKey, pinScope }: { botId: string; scopeKe
       return
     }
     if (!composer.uncertain && !ticketMode) {
-      const resolved = resolveWork(composer.text, state.connected ? thread : null, id => {
-        const key = botId + ':' + id
-        const decision = state.proposalDecisions[key]
-        return !!(phone?.proposals.has(key) || decision?.busy || decision?.uncertain || decision?.reconciling)
-      })
+      const resolved = resolveWork(composer.text, state.connected ? thread : null, proposalLocked)
       if (resolved) {
         if ('problem' in resolved) return Alert.alert('工单操作', resolved.problem)
         if (local?.pending) return Alert.alert('工单操作', workCopy.syncFirst)
@@ -565,6 +581,7 @@ function BotConversation({ botId, scopeKey, pinScope }: { botId: string; scopeKe
     !composer.sending &&
     !composer.reconciling &&
     (composer.uncertain ? composer.reconciled : Boolean(composer.text.trim()))
+  const canRunPlan = state.connected && !composerLocked && !local?.pending && !thread?.pending
 
   const hasPendingProposal = messages.some((message) =>
     message.proposals.some((proposal) => proposal.state === 'pending'),
@@ -781,6 +798,7 @@ function BotConversation({ botId, scopeKey, pinScope }: { botId: string; scopeKe
                 ) : (
                   messages.map((message, index) => {
                     const pinned = pinnedIds.has(message.message_id)
+                    const runPlan = planCommand(thread, message.proposals)
                     const canPinThis = canPin && !isEphemeralMessageId(message.message_id)
                     const rowTime = showMessageTime(messages, index)
                       ? listTime(message.created_at_ms, now)
@@ -822,7 +840,7 @@ function BotConversation({ botId, scopeKey, pinScope }: { botId: string; scopeKe
                             {message.proposals.length > 1 ? workCopy.planHint : workCopy.draftHint}
                           </Text>
                         ) : null}
-                        {message.proposals.map((proposal) => {
+                        {message.proposals.map((proposal, step) => {
                           const key = `${botId}:${proposal.proposal_id}`
                           const decisionState =
                             state.proposalDecisions[key] ?? emptyProposalDecisionState()
@@ -831,6 +849,7 @@ function BotConversation({ botId, scopeKey, pinScope }: { botId: string; scopeKe
                               key={`${state.networkId ?? 'offline'}:${botId}:${proposal.proposal_id}`}
                               proposal={proposal}
                               prerequisite={prerequisiteHint(proposal, message.proposals)}
+                              stepPrefix={planStepPrefix(step, message.proposals.length)}
                               edits={phone?.proposals}
                               editKey={key}
                               botDefaultNode={activeBot?.target_node}
@@ -855,6 +874,13 @@ function BotConversation({ botId, scopeKey, pinScope }: { botId: string; scopeKe
                             />
                           )
                         })}
+                        {runPlan ? (
+                          <View className="flex-row justify-end">
+                            <Button size="sm" disabled={!canRunPlan} onPress={() => void handleRunPlan(runPlan)}>
+                              <Text>{runPlan}</Text>
+                            </Button>
+                          </View>
+                        ) : null}
                       </View>
                     )
                   })

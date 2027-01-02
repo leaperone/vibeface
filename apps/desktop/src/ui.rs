@@ -229,7 +229,7 @@ impl FrozenWritePayload {
             Self::BotSend(req) => {
                 let intent_label = match req.intent {
                     BotIntent::Chat => "普通对话（chat）",
-                    BotIntent::Ticket => "生成工单草稿（ticket，不调用模型）",
+                    BotIntent::Ticket => "生成工单草稿（ticket，由模型起草）",
                 };
                 vec![
                     format!(
@@ -516,6 +516,7 @@ pub struct DesktopState {
     pub probe_results_json: BTreeMap<String, String>,
     pub last_invite_link: Option<String>,
     pub pending_joins: Vec<JoinReview>,
+    pub governance: Option<crate::views::governance::Governance>,
 }
 
 impl DesktopState {
@@ -594,6 +595,7 @@ impl DesktopState {
         self.probe_results_json.clear();
         self.last_invite_link = None;
         self.pending_joins.clear();
+        self.governance = None;
         self.last_error = None;
     }
 

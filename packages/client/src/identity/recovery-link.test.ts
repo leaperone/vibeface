@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import type { Entrance } from '../lib/entrances.ts'
+import { PUBLIC_GATEWAY, type Entrance } from '../lib/entrances.ts'
 import type { ConnectionEntry } from '../lib/node.ts'
 import { joinTicket } from '../lib/transport.ts'
 import { recoveryEntry, recoveryLink, recoveryTarget } from './recovery-link.ts'
@@ -43,6 +43,8 @@ test('with no public entrance a LAN web address, then where the computer listens
   assert.deepEqual(recoveryEntry([], lanWeb), lanWeb)
   const local: ConnectionEntry = { kind: 'local', address: 'http://localhost:4790', device_id: mac }
   assert.deepEqual(recoveryEntry([entrance(mac, 'http://localhost:4790', { direct: ['192.168.1.4:7001'] })], local), { kind: 'lan', addrs: ['192.168.1.4:7001'], device_id: mac })
-  assert.equal(recoveryEntry([entrance(mac, 'http://localhost:4790')], local), null, 'nothing a phone can reach gives no QR code')
-  assert.equal(recoveryEntry([entrance(mac, 'http://0.0.0.0:4790'), entrance(pi, 'http://[::]:4790')], local), null, 'an any-address listener is no address either')
+  const forwarded = { kind: 'gateway', address: PUBLIC_GATEWAY, device_id: mac }
+  assert.deepEqual(recoveryEntry([entrance(mac, 'http://localhost:4790')], local), forwarded, 'with nothing else the public Gateway forwards to it')
+  assert.deepEqual(recoveryEntry([entrance(mac, 'http://0.0.0.0:4790'), entrance(pi, 'http://[::]:4790')], local), forwarded, 'an any-address listener is no address either')
+  assert.equal(recoveryEntry([], null), null)
 })

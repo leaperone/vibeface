@@ -45,7 +45,7 @@ auth=(--json --client-dir "$CLIENT" --passphrase-file "$CLIENT_PASS")
 
 ## 审阅工单草稿
 
-普通对话可以产生建议。已明确需要工单时，用 `--intent ticket` 直接起草，不调用模型，也不执行任务。
+普通对话可以产生建议。已明确需要工单时，用 `--intent ticket` 起草。节点会调用模型，结合近期对话整理草稿，确认前不执行任务。信息不足时，回复会说明还没有生成工单。
 
 ```bash
 "$VF" bot "${auth[@]}" send "$BOT" --intent ticket \
