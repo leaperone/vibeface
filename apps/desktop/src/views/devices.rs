@@ -6,6 +6,7 @@ use crate::{
     views::{
         backend::Command,
         bots_state::{display_node_name, short_id},
+        governance::{MANAGE, MANAGE_HINT},
     },
 };
 use gpui_kit::{
@@ -14,6 +15,7 @@ use gpui_kit::{
         button::{Button, ButtonVariants},
         scroll::ScrollableElement,
     },
+    prelude::FluentBuilder,
     *,
 };
 
@@ -110,7 +112,13 @@ impl Desktop {
             );
         }
 
-        for node in &self.state.nodes {
+        let revoked = |id: &String| {
+            self.state
+                .governance
+                .as_ref()
+                .is_some_and(|governance| governance.revoked.contains(id))
+        };
+        for node in self.state.nodes.iter().filter(|n| !revoked(&n.device_id)) {
             let id_settings = node.device_id.clone();
             let is_editing_roots =
                 self.node_roots_target.as_deref() == Some(node.device_id.as_str());
@@ -254,6 +262,7 @@ impl Desktop {
                         this.send(Command::RejectJoin(reject_id.clone()), cx)
                     })),
             );
+            let mut offers_management = false;
             let description = if request.pending {
                 actions = actions.child(
                     Button::new(SharedString::from(format!("compare-{id}")))
@@ -268,13 +277,14 @@ impl Desktop {
                 let text = format!("请在新设备上核对安全码  {code}");
                 let manage = request.management_selected(self.manage_join.as_ref());
                 if !request.is_node {
+                    offers_management = true;
                     let selection = (id.clone(), code.clone());
                     actions = actions.child(
                         Button::new(SharedString::from(format!("manage-{id}")))
                             .label(if manage {
-                                "已选择管理权限"
+                                "已选择设为管理设备"
                             } else {
-                                "授予管理权限"
+                                MANAGE
                             })
                             .small()
                             .ghost()
@@ -325,9 +335,18 @@ impl Desktop {
                     .border_color(palette.border)
                     .child(format!("{}（{kind}）申请加入", request.name))
                     .child(div().text_sm().child(description))
+                    .when(offers_management, |card| {
+                        card.child(
+                            div()
+                                .text_xs()
+                                .text_color(palette.muted)
+                                .child(format!("{MANAGE}：{MANAGE_HINT}")),
+                        )
+                    })
                     .child(actions),
             );
         }
+        rows = rows.children(self.render_members(palette, cx));
 
         div()
             .flex()
@@ -403,7 +422,12 @@ impl Desktop {
                     ),
             );
 
-        let mut body = div().flex().flex_col().gap_3().p_4();
+        let mut body = div()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .p_4()
+            .children(self.render_security(palette, cx));
 
         if let Some(host) = &self.state.host_snapshot {
             let mode_label = match host.node_mode {

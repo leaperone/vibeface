@@ -509,6 +509,7 @@ pub struct DesktopState {
     pub node_settings: crate::views::node_settings::NodeSettingsPanel,
     pub last_invite_link: Option<String>,
     pub pending_joins: Vec<JoinReview>,
+    pub governance: Option<crate::views::governance::Governance>,
 }
 
 impl DesktopState {
@@ -583,6 +584,7 @@ impl DesktopState {
         self.node_settings = Default::default();
         self.last_invite_link = None;
         self.pending_joins.clear();
+        self.governance = None;
         self.last_error = None;
     }
 

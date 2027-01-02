@@ -73,6 +73,15 @@ impl Plan {
             members,
         }
     }
+    fn is_rotation(&self) -> bool {
+        self.checkpoint
+            .as_ref()
+            .is_some_and(|checkpoint| checkpoint.directory.is_none())
+    }
+    async fn connect<'k>(&self, key: &'k ClientKey) -> Result<Session<'k>> {
+        key.connect((!self.is_rotation()).then_some(&self.entry))
+            .await
+    }
     fn ensure_discardable(&self) -> Result<()> {
         ensure!(
             matches!(
@@ -346,8 +355,11 @@ impl IdentityPlan {
         }
         self.plan.state = IdentityOperationState::Unknown;
         self.save()?;
+        self.send(key).await
+    }
+    async fn send(&mut self, key: &mut ClientKey) -> Result<Value> {
         let result = async {
-            let session = key.connect(Some(&self.plan.entry)).await?;
+            let session = self.plan.connect(key).await?;
             session
                 .connection
                 .call_bytes(self.plan.request_bytes.clone())
@@ -364,7 +376,7 @@ impl IdentityPlan {
             key.device_id() == self.plan.client_id,
             "pending operation belongs to another client"
         );
-        let mut session = key.connect(Some(&self.plan.entry)).await?;
+        let mut session = self.plan.connect(key).await?;
         let result = session.call("authenticate", json!({})).await?;
         drop(session);
         self.record_receipt(key, &result)?;
@@ -430,10 +442,50 @@ impl IdentityPlan {
             }
         };
         self.save()?;
-        if self.plan.state != IdentityOperationState::Stopped {
+        // A rotation keeps the endpoint this client already uses, which may be a LAN one.
+        let keep = self.plan.is_rotation() && key.network_id().is_some();
+        if self.plan.state != IdentityOperationState::Stopped && !keep {
             key.remember(&self.plan.network_id, self.plan.entry.clone())?;
         }
         Ok(())
+    }
+    /// Finishes a key rotation on the person's explicit request. An unknown outcome is read
+    /// back first; only a rotation the Node never recorded is sent again, unchanged, and one
+    /// the directory can no longer take is settled as stopped.
+    pub async fn finish_rotation(&mut self, key: &mut ClientKey) -> Result<IdentityOperationState> {
+        ensure!(
+            self.plan.is_rotation() && key.device_id() == self.plan.client_id,
+            "pending operation is not this client's key rotation"
+        );
+        match self.plan.state {
+            IdentityOperationState::Applied | IdentityOperationState::Stopped => {
+                return Ok(self.plan.state);
+            }
+            IdentityOperationState::Prepared => {
+                self.submit(key).await?;
+                return Ok(self.plan.state);
+            }
+            IdentityOperationState::Unknown | IdentityOperationState::Recorded => {}
+        }
+        self.verify_backup()?;
+        let checkpoint = self.plan.checkpoint.clone().context("rotation missing")?;
+        let mut session = self.plan.connect(key).await?;
+        let directory = session.directory().await?;
+        drop(session);
+        if directory.state.checkpoints.contains(&checkpoint) {
+            self.reconcile(key).await?;
+        } else if directory
+            .state
+            .clone()
+            .recover_at(checkpoint, directory.now_ms)
+            .is_err()
+        {
+            self.plan.state = IdentityOperationState::Stopped;
+            self.save()?;
+        } else {
+            self.send(key).await?;
+        }
+        Ok(self.plan.state)
     }
     /// Explicitly discard only a never-sent or conclusively settled plan. The recovery backup stays intact.
     pub fn discard(self) -> Result<()> {

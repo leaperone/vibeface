@@ -80,6 +80,7 @@ function deviceHarness({ joining = '', saved = false, local = '', invitation = '
   const managed = { value: [] as Record<string, unknown>[] }
   const inviteState = { value: 'open' }
   const holds = new Map<string, ReturnType<typeof deferred>>()
+  const answers = new Map<string, unknown>()
   const signatures: string[] = []
   const directory: { state: { genesis: typeof genesis; checkpoints: unknown[]; events: unknown[] }; view: MembershipView; now_ms: number } = {
     state: { genesis, checkpoints: [], events: [] },
@@ -146,6 +147,7 @@ function deviceHarness({ joining = '', saved = false, local = '', invitation = '
         }
         if (method === 'info') return { device_id: candidate.device_id, name: authorized ? 'node' : 'Node', version: 'test', initialized, network_id: initialized && authorized ? network : null }
         if (method === 'recover') { initialized = true; authorized = true; return {} }
+        if (method === 'authenticate' && answers.has(candidate.device_id)) return answers.get(candidate.device_id)
         if (method === 'authenticate' && localSession) { initialized = true; authorized = true; return { principal: { network_id: network } } }
         if (method === 'authenticate' && removed && key === subject) return { principal: null, initialized: true, network_id: network, revoked: true }
         if (method === 'authenticate') { initialized = true; authorized = true }
@@ -165,7 +167,7 @@ function deviceHarness({ joining = '', saved = false, local = '', invitation = '
   let verifications = 0, released = 0
   const secure = {
     verifyAuthentication: () => { verifications++; return { auth: { local_auto_access: true }, principal: { source: localSession && !management ? 'local_session' : 'membership', network_id: network, device_id: subject, epoch: 1, can_manage: management }, view: membership } },
-    verifyRemoval: () => false,
+    verifyRemoval: (_auth?: unknown, _node?: string): MembershipView | null => null,
     verifiedView: (state?: unknown) => views.get(state) ?? directory.view,
     openPackage: async () => ({ networkId: network, material: { genesis, checkpoints: [], events: [] }, root: { deviceId: () => network, sign: () => 'signature' }, release() { released++ } }),
     Identity: { generate: () => ({ deviceId: () => nextRecoveryKey, secretHex: () => 'private-test-key', sign: () => 'signature', free() { released++ } }) },
@@ -240,7 +242,7 @@ function deviceHarness({ joining = '', saved = false, local = '', invitation = '
     afterRender.splice(0).forEach(run => run())
     return props.value
   }
-  return { render, platform, foreground() { foreground = true; foregroundListeners.forEach(listener => listener()) }, background() { foreground = false; backgroundListeners.forEach(listener => listener()) }, networkChange(online: boolean) { networkListeners.forEach(listener => listener(online)) }, advance(ms: number) { elapsed += ms }, enableTabs, broadcast: (value: unknown) => tabReceive?.(JSON.stringify(value)), secure, calls, requests, setupRequests, joinStatus, inviteState, managed, holds, directory, receipt, signatures, sockets, stored, timers, timerDelays, location, openHash, localState, navigations, restarts: () => restarts, verifications: () => verifications, released: () => released, close() { for (const effect of effects.values()) effect.cleanup?.() } }
+  return { render, platform, foreground() { foreground = true; foregroundListeners.forEach(listener => listener()) }, background() { foreground = false; backgroundListeners.forEach(listener => listener()) }, networkChange(online: boolean) { networkListeners.forEach(listener => listener(online)) }, advance(ms: number) { elapsed += ms }, enableTabs, broadcast: (value: unknown) => tabReceive?.(JSON.stringify(value)), secure, calls, requests, setupRequests, joinStatus, inviteState, managed, holds, answers, directory, receipt, signatures, sockets, stored, timers, timerDelays, location, openHash, localState, navigations, restarts: () => restarts, verifications: () => verifications, released: () => released, close() { for (const effect of effects.values()) effect.cleanup?.() } }
 }
 
 const notMember = { principal: null, initialized: true, network_id: network, revoked: false }
@@ -577,7 +579,7 @@ for (const stage of ['open', 'rejoin']) for (const replace of [true, false]) tes
   try {
     app.render(); await settle()
     const verifyRemoval = app.secure.verifyRemoval
-    app.secure.verifyRemoval = () => true
+    app.secure.verifyRemoval = () => app.directory.view
     await app.render().connect({ ...localEntry, kind: 'local' })
     app.secure.verifyRemoval = verifyRemoval
     assert.equal(app.render().phase, 'removed')
@@ -1487,6 +1489,36 @@ test('a recovery link naming a computer outside the network is refused before an
     await assert.rejects(app.render().beginRecovery({ file: new File(['fixture'], 'recovery.json'), password: 'test-only-passphrase', name: 'browser', entry: { ...entry, device_id: remote } }), /不在你的网络里/)
     assert.equal(app.render().review, null)
     assert.equal(app.calls.includes('recover'), false)
+  } finally { app.close() }
+})
+
+test('recovery without a named Node goes through one the file lists that is still in the network', async () => {
+  const app = deviceHarness()
+  const input = () => ({ file: new File(['fixture'], 'recovery.json'), password: 'test-only-passphrase', name: 'browser', entry: null })
+  const listed = app.directory.view, other = { device_id: remote, kind: 'node' as const, name: 'other', manage: false }
+  const later = { ...app.directory.state, events: ['later'] }
+  const now = { ...listed, members: [listed.members[0], other], revoked: [{ device_id: target, cutoff_seq: 0, cutoff_hash: null }] }
+  app.secure.verifiedView = (state?: unknown) => state === later ? now : { ...listed, members: [...listed.members, other] }
+  app.holds.set('recovery_state', Object.assign(deferred(), { promise: Promise.resolve({ state: later, heads: {} }) }))
+  try {
+    app.render(); await settle()
+    await app.render().beginRecovery(input())
+    const review = app.render().review
+    assert.equal(review?.kind === 'recovery' && review.requiredNode, remote)
+    assert.deepEqual(plain(app.sockets.at(-1)?.entry), { ...entry, device_id: remote })
+    assert.equal(app.calls.includes('recover'), false)
+  } finally { app.close() }
+})
+
+test('recovery without a named Node says so when none answers and frees the key', async () => {
+  const app = deviceHarness()
+  const down = deferred(); down.promise.catch(() => {}); down.reject(new Error('connection refused'))
+  app.holds.set('open', down)
+  try {
+    app.render(); await settle()
+    await assert.rejects(app.render().beginRecovery({ file: new File(['fixture'], 'recovery.json'), password: 'test-only-passphrase', name: 'browser', entry: null }), /连不上恢复文件里记录的节点/)
+    assert.equal(app.released(), 1)
+    assert.equal(app.render().review, null)
   } finally { app.close() }
 })
 
@@ -2604,6 +2636,94 @@ test('when its address stops answering, the Node is reached by its device ID thr
   } finally { app.close() }
 })
 
+const spare = '5'.repeat(64)
+const nodeMember = (device_id: string) => ({ device_id, kind: 'node' as const, name: 'node', manage: false })
+const revocation = (device_id: string) => ({ device_id, cutoff_seq: 0, cutoff_hash: null })
+/** `target` answers that it was removed, proven by a directory that keeps `members`. */
+function removeTarget(app: ReturnType<typeof deviceHarness>, members: MembershipView['members'] = [app.directory.view.members[0], nodeMember(remote), nodeMember(spare)]) {
+  const view = { ...app.directory.view, members, revoked: [revocation(target)] }
+  app.secure.verifyRemoval = (auth, node) => node === target && (auth as { node_revoked?: boolean }).node_revoked ? view : null
+  app.answers.set(target, { principal: null, initialized: true, network_id: network, node_revoked: true })
+  return view
+}
+async function nextAttempt(app: ReturnType<typeof deviceHarness>) {
+  const [id, run] = [...app.timers.entries()][0] ?? []
+  assert.ok(id !== undefined && run, 'a reconnect is scheduled')
+  app.timers.delete(id); run(); await settle()
+}
+const resumed = () => new Map([['vibeface.connections', JSON.stringify([entry])], ['vibeface.last-authenticated', JSON.stringify({ entry, networkId: network })], [`vibeface.network-for.${target}`, JSON.stringify(network)]])
+
+for (const start of ['drop', 'reload', 'connect'] as const) test(`a member whose Node was removed moves to another member Node after a ${start}`, async () => {
+  const app = deviceHarness(start === 'reload' ? { storage: resumed() } : { saved: start === 'drop' })
+  try {
+    removeTarget(app)
+    const answer = app.answers.get(target)
+    if (start !== 'reload') app.answers.delete(target)
+    app.render(); await settle(); app.render()
+    app.answers.set(target, answer)
+    if (start === 'drop') { app.sockets[0].drop(); await nextAttempt(app) }
+    if (start === 'connect') await app.render().connect(entry)
+    if (start === 'reload') await nextAttempt(app)
+    assert.equal(app.render().phase, 'reconnecting')
+    assert.equal(app.render().error, '')
+    await nextAttempt(app)
+    assert.equal(app.render().phase, 'ready')
+    assert.deepEqual(plain(app.render().ready?.entry), { ...entry, device_id: remote }, 'through the Gateway that forwarded to the removed Node')
+    assert.deepEqual(plain(app.render().entries), [{ ...entry, device_id: remote }])
+    assert.deepEqual(JSON.parse(app.stored.get('vibeface.last-authenticated') ?? 'null'), { entry: { address: entry.address, device_id: remote }, networkId: network })
+  } finally { app.close() }
+})
+
+test('after its Node was removed a member waits for the others to sync, across a restart, and uses their own addresses', async () => {
+  const storage = resumed()
+  storage.set(`vibeface.entrances.${network}`, JSON.stringify([{ device_id: target, seq: 1, gateway_url: entry.address, public: true, direct: [], last_ok_ms: 9 }, { device_id: spare, seq: 1, gateway_url: 'https://spare.example', public: true, direct: [], last_ok_ms: 5 }]))
+  const app = deviceHarness({ storage })
+  removeTarget(app)
+  app.answers.set(spare, notMember); app.answers.set(remote, notMember)
+  try {
+    app.render(); await settle()
+    await nextAttempt(app); await nextAttempt(app)
+    assert.deepEqual(plain(app.sockets[1].entry), { kind: 'gateway', address: 'https://spare.example', device_id: spare })
+    assert.ok(app.sockets.some(socket => socket.entry.device_id === remote), 'a Node with no saved address is tried too')
+    assert.equal(app.render().phase, 'reconnecting')
+  } finally { app.close() }
+  const again = deviceHarness({ storage })
+  try {
+    again.render(); await settle()
+    await nextAttempt(again)
+    assert.equal(again.calls.includes(`open:${target}`), false)
+    assert.equal(again.render().ready?.entry.device_id, spare)
+  } finally { again.close() }
+})
+
+test('a removed Node still shows removed when no other Node is left or this device is no member', async () => {
+  for (const members of [[{ device_id: subject, kind: 'client' as const, name: 'browser', manage: false }], [nodeMember(remote)]]) {
+    const app = deviceHarness({ storage: resumed() })
+    removeTarget(app, members)
+    try {
+      app.render(); await settle()
+      await nextAttempt(app)
+      assert.equal(app.render().phase, 'removed')
+      assert.equal(app.timers.size, 0)
+    } finally { app.close() }
+  }
+})
+
+test('a Node that joined during the connection has its address fetched', async () => {
+  const app = deviceHarness({ saved: true })
+  const verified = app.secure.verifyAuthentication()
+  app.secure.verifyAuthentication = () => ({ ...verified, view: app.directory.view as never })
+  try {
+    app.render(); await settle(); app.render()
+    const asked = () => app.calls.filter(call => call === 'entrances').length
+    await app.render().refreshDirectory()
+    assert.equal(asked(), 1)
+    app.directory.view = { ...app.directory.view, members: [...app.directory.view.members, nodeMember(remote)] }
+    await app.render().refreshDirectory(); await app.render().refreshDirectory()
+    assert.equal(asked(), 2)
+  } finally { app.close() }
+})
+
 test('a reload resumes the last network through its entrances even with several saved addresses', async () => {
   const other: ConnectionEntry = { kind: 'gateway', address: 'https://other.example', device_id: remote }
   const storage = new Map([['vibeface.connections', JSON.stringify([other, entry])], ['vibeface.last-authenticated', JSON.stringify({ entry, networkId: network })]])
@@ -2687,6 +2807,27 @@ test('a revoked browser stops reconnecting, forgets the network and goes to the 
 })
 
 const leaves = (app: ReturnType<typeof deviceHarness>) => app.requests.filter(request => request.method === 'revoke').map(request => plain(request.params.event))
+
+for (const landed of [true, false]) test(`a lost reply to removing another device ${landed ? 'resolves from the signed directory' : 'keeps the error'} without signing again`, async () => {
+  const app = deviceHarness({ management: true, saved: true })
+  app.directory.view = { ...app.directory.view, members: [...app.directory.view.members, { device_id: remote, kind: 'client', name: 'phone', manage: true }] }
+  try {
+    app.render(); await settle(); app.render()
+    await assert.rejects(app.render().revoke(subject))
+    await assert.rejects(app.render().revoke(target))
+    const reply = deferred(); app.holds.set('revoke', reply)
+    const removing = app.render().revoke(remote)
+    await until(() => leaves(app).length === 1)
+    if (landed) app.directory.view = { ...app.directory.view, members: app.directory.view.members.filter(member => member.device_id !== remote), revoked: [{ device_id: remote, cutoff_seq: 0, cutoff_hash: null }] }
+    const cause = new Error('revoke reply lost')
+    reply.reject(cause)
+    if (landed) await removing
+    else await assert.rejects(removing, error => error === cause)
+    assert.equal(app.render().directory?.members.some(member => member.device_id === remote), !landed)
+    assert.deepEqual(app.signatures, ['identity-governance'])
+    assert.equal(leaves(app).length, 1)
+  } finally { app.close() }
+})
 
 test('断开 revokes this browser\'s own key, and the next join offers a new one', async () => {
   const app = deviceHarness({ saved: true })
@@ -2927,6 +3068,62 @@ test('web sealed recovery copies survive a tab reload and disappear with that ta
       reload.render().forgetUnsavedRecovery()
       assert.equal(tabStorage.size, 0)
     } finally { reload.close(); newTab.close() }
+  } finally { app.close() }
+})
+
+test('a recovery file confirmed while waiting stays confirmed through completion and a restart', async () => {
+  const checkpoint = recoveryCheckpointFixture([genesis.first_node, genesis.first_client])
+  const wait = JSON.stringify({ entry: { address: entry.address, device_id: target }, networkId: network, rootKey: network, genesis, checkpoint })
+  const tabStorage = new Map([['vibeface.unsaved-recovery', JSON.stringify({ name: 'vibeface-recovery-ABCDEF12.json', code: 'ABCDEF12', attempted: true, data: 'AQID' })]])
+  const app = deviceHarness({ storage: new Map([['vibeface.recovery-wait', wait]]), tabStorage })
+  const guest = deferred(); guest.resolve({ ...notMember, recovery: { status: 'waiting', checkpoint_hash: checkpointHash(checkpoint), effective_at_ms: Date.now() + 3_600_000 } }); app.holds.set('authenticate', guest)
+  try {
+    app.render(); await until(() => app.render().recovery?.status === 'waiting')
+    assert.equal(app.render().savedRecovery, null)
+    app.render().forgetUnsavedRecovery()
+    assert.equal(app.render().savedRecovery, 'ABCDEF12')
+  } finally { app.close() }
+  const later = deviceHarness({ storage: app.stored })
+  const accepted = deferred(); accepted.resolve({ principal: { device_id: subject } }); later.holds.set('authenticate', accepted)
+  const verifyAuthentication = later.secure.verifyAuthentication
+  later.secure.verifyAuthentication = () => { const verified = verifyAuthentication(); return { ...verified, view: { ...verified.view, recovery_key: nextRecoveryKey } } }
+  try {
+    later.render(); await until(() => later.render().recovered)
+    assert.equal(later.render().unsavedRecovery, null)
+    assert.equal(later.render().savedRecovery, 'ABCDEF12')
+    later.render().finishRecovered()
+    assert.equal(later.render().savedRecovery, null)
+    assert.equal(app.stored.get('vibeface.recovery-saved'), 'null')
+  } finally { later.close() }
+})
+
+test('a new recovery file takes back the earlier confirmation, and a plain rotation leaves none', async () => {
+  const app = deviceHarness({ saved: true, storage: new Map([['vibeface.recovery-saved', '"ABCDEF12"']]) })
+  try {
+    app.render(); await settle()
+    await app.render().replaceRecoveryFile({ file: new File(['fixture'], 'recovery.json'), password: 'test-only-passphrase', oldPassword: 'test-only-passphrase' })
+    assert.equal(app.render().savedRecovery, null)
+    app.render().forgetUnsavedRecovery()
+    assert.equal(app.render().savedRecovery, null)
+  } finally { app.close() }
+})
+
+test('a rotation that went through succeeds when the connection drops before the directory is read again', async () => {
+  const app = deviceHarness({ saved: true }), submitted = deferred(), reread = deferred()
+  try {
+    app.render(); await settle()
+    app.holds.set('recover', submitted)
+    const done = app.render().replaceRecoveryFile({ file: new File(['fixture'], 'recovery.json'), password: 'test-only-passphrase', oldPassword: 'test-only-passphrase' })
+    await until(() => app.calls.includes('recover'))
+    app.holds.set('directory', reread)
+    const reads = app.calls.filter(call => call === 'directory').length
+    submitted.resolve({})
+    await until(() => app.calls.filter(call => call === 'directory').length > reads)
+    app.holds.delete('directory')
+    app.sockets.at(-1)?.drop()
+    reread.resolve({})
+    await done
+    assert.equal(app.calls.filter(call => call === 'recover').length, 1)
   } finally { app.close() }
 })
 

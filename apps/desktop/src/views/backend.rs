@@ -2,6 +2,8 @@
 //! `vibeface_client::Client` for persistent Bots, Tickets, and Devices, with per-Bot opt-in
 //! local HTTPS direct fallback (memory-only keys, scoped continuity, and once-only `bot_import_turn`
 //! / `bot_import_status` replication on reconnect).
+mod governance;
+
 use crate::{
     host::DesktopHost,
     ui::{
@@ -103,6 +105,10 @@ pub enum Command {
         code: String,
         manage: bool,
     },
+    Govern {
+        network_generation: u64,
+        command: crate::views::governance::GovernanceCommand,
+    },
 }
 
 /// The backend can be busy before it publishes an in-flight snapshot. Reserve the key
@@ -191,6 +197,11 @@ pub enum Event {
         bot_id: String,
     },
     WriteDiscarded(WriteKey),
+    GovernanceDone {
+        generation: u64,
+        text: Option<String>,
+        error: bool,
+    },
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -239,6 +250,9 @@ pub struct Backend {
     bot_thread_seq: BTreeMap<String, u64>,
     ticket_list_seq: u64,
     poll_ticks: u32,
+    hidden_recoveries: BTreeMap<String, String>,
+    /// The connected Node was removed; keep trying the other member Nodes.
+    moving: bool,
     events: mpsc::UnboundedSender<Event>,
     snapshots: watch::Sender<Arc<DesktopState>>,
 }
@@ -280,6 +294,8 @@ impl Backend {
                 bot_thread_seq: BTreeMap::new(),
                 ticket_list_seq: 0,
                 poll_ticks: 0,
+                hidden_recoveries: BTreeMap::new(),
+                moving: false,
                 events: event_tx,
                 snapshots: snap_tx,
             };
@@ -326,7 +342,7 @@ impl Backend {
                         backend.publish();
                     }
                     _ = poll_timer.tick() => {
-                        if !backend.state.connected && backend.state.bot_direct.values().any(|d| !d.pending_turns.is_empty() && !d.unsaved) {
+                        if !backend.state.connected && (backend.moving || backend.state.bot_direct.values().any(|d| !d.pending_turns.is_empty() && !d.unsaved)) {
                             if reconnect_after > 0 {
                                 reconnect_after -= 1;
                             } else {
@@ -334,6 +350,12 @@ impl Backend {
                                     reconnect_after = reconnect_delay;
                                     reconnect_delay = (reconnect_delay * 2).min(30);
                                 } else {
+                                    if std::mem::take(&mut backend.moving)
+                                        && let Some(client) = &backend.client
+                                        && let Ok(nodes) = client.nodes().await
+                                    {
+                                        backend.state.nodes = nodes;
+                                    }
                                     backend.refresh_live_state(true).await;
                                 }
                                 backend.publish();
@@ -666,6 +688,7 @@ impl Backend {
         self.identity = None;
         self.state.last_invite_link = None;
         self.state.pending_joins.clear();
+        self.state.governance = None;
         self.pushes = None;
         self.state.connected = false;
         self.state.status_label = "已断开".into();
@@ -695,7 +718,7 @@ impl Backend {
                 std::env::var("VIBEFACE_CLIENT_PASSPHRASE").unwrap_or_default(),
             ),
         };
-        let key = ClientKey::open(&key_dir, passphrase.trim_end_matches(['\r', '\n']))
+        let mut key = ClientKey::open(&key_dir, passphrase.trim_end_matches(['\r', '\n']))
             .context("桌面客户端身份尚未解锁；请先通过配对或 CLI 加入个人网络。")?;
         let endpoint = key.remembered_endpoint()?;
         let next_network_id = key.network_id().map(str::to_owned);
@@ -727,7 +750,16 @@ impl Backend {
             }
         }
 
-        let client = Client::connect_endpoint(&endpoint, &key).await?;
+        let (connection, endpoint) = match key.resume().await {
+            Ok(reached) => reached,
+            Err(_) if key.is_moving() => {
+                self.moving = true;
+                anyhow::bail!("所连的节点已被移出，暂时连不上其他节点。稍后会自动重试。");
+            }
+            Err(error) => return Err(error),
+        };
+        self.state.connected_node_id = Some(endpoint.node_id().to_owned());
+        let client = Client::new(connection);
         let _ = client.subscribe(&Vector::default(), None).await;
         self.pushes = Some(client.connection().subscribe());
         self.state.connected = true;
@@ -737,28 +769,48 @@ impl Backend {
         );
         self.identity = Some(key);
         self.client = Some(client.clone());
+        self.read_governance(true).await;
         if !was_connected {
             self.sync_all_pending_direct_turns(&client).await;
         }
         Ok(client)
     }
 
+    /// A channel the Node dropped. When that Node was removed, the next poll moves to another.
+    async fn dropped(&mut self) {
+        let key = self.identity.take();
+        self.handle_disconnect();
+        if let Some(key) = key
+            && key.must_move().await
+        {
+            self.moving = true;
+            self.state.status_label = "正在改连其他节点".into();
+        }
+    }
+
     async fn handle_push(&mut self, push: Result<Value, broadcast::error::RecvError>) {
         match push {
             Ok(payload) => {
                 if payload["type"].as_str() == Some("disconnected") {
-                    self.handle_disconnect();
+                    self.dropped().await;
                     return;
                 }
                 self.poll_ticks = 0;
+                if matches!(
+                    payload["payload"]["type"].as_str(),
+                    Some("changed" | "resync")
+                ) {
+                    self.refresh_governance().await;
+                }
                 self.refresh_live_state(false).await;
             }
             Err(broadcast::error::RecvError::Lagged(_)) => {
                 self.poll_ticks = 0;
+                self.refresh_governance().await;
                 self.refresh_live_state(false).await;
             }
             Err(broadcast::error::RecvError::Closed) => {
-                self.handle_disconnect();
+                self.dropped().await;
             }
         }
     }
@@ -769,7 +821,7 @@ impl Backend {
             return;
         };
         if !client.connection().is_open() {
-            self.handle_disconnect();
+            self.dropped().await;
             return;
         }
         if (self.state.last_invite_link.is_some() || !self.state.pending_joins.is_empty())
@@ -1741,7 +1793,14 @@ impl Backend {
                 self.state.tickets_loading = true;
                 self.publish();
                 let res: Result<()> = async {
+                    let was_open = self
+                        .client
+                        .as_ref()
+                        .is_some_and(|c| c.connection().is_open());
                     let client = self.ensure_client().await?;
+                    if was_open {
+                        self.refresh_governance().await;
+                    }
                     self.state.nodes = client.nodes().await?;
                     if let Err(err) = self.refresh_bots_read_only(&client).await {
                         self.state.bots_error = Some(format!("{err:#}"));
@@ -2279,6 +2338,10 @@ impl Backend {
                 }
                 self.state.pending_joins = read_join_reviews(&mut session).await?;
             }
+            Command::Govern {
+                network_generation,
+                command,
+            } => self.govern(network_generation, command).await,
         }
         Ok(())
     }
