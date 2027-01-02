@@ -913,3 +913,38 @@ fn restart_reports_an_interrupted_plan_once_without_resuming() -> Result<()> {
     assert_eq!(p.first.ticket_heads(&p.network)?, heads);
     Ok(())
 }
+
+#[test]
+fn restart_reports_a_plan_with_a_failed_step_as_stopped() -> Result<()> {
+    let mut p = pair()?;
+    let steps = vec![draft(&p.b, vec![]), draft(&p.b, vec![1])];
+    p.first
+        .append_bot(&p.a, &p.network, question(&p.bot, "draft"))?;
+    let origin = answer(
+        &mut p.first,
+        &p.a,
+        &p.network,
+        &p.bot,
+        "draft",
+        steps.clone(),
+    )?;
+    p.first
+        .mark_active_plan(&p.network, &p.bot, &origin, &origin)?;
+    let one = proposal_id_for(&origin, 0);
+    let ticket = dispatch(&mut p, &one, format!("plan-{one}"), steps[0].clone())?;
+    p.second.append_entry(
+        &p.b,
+        &p.network,
+        EntryBody::TicketCancelled {
+            ticket_id: ticket,
+            cancelled_by: p.b.device_id()?,
+            reason: None,
+            cancelled_at_ms: 1,
+        },
+    )?;
+    pull(&mut p)?;
+    p.first.reconcile_bot_turns(&p.a, &p.network)?;
+    let thread = p.first.bot_thread(&p.network, &get(&p.bot))?;
+    assert_eq!(thread.messages[1].content, PlanPause::Blocked.message());
+    Ok(())
+}

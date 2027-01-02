@@ -59,11 +59,30 @@ export function planStepPrefix(index: number, total: number): string {
   return total > 1 ? `第 ${index + 1} 步 / 共 ${total} 步 · ` : ''
 }
 
+// Mirrors the Node's refusal to continue a plan whose prerequisite did not succeed.
+function planStopped(group: readonly BotProposal[]): boolean {
+  for (const [index, card] of group.entries()) {
+    if (card.state !== 'pending') continue
+    let ready = true
+    for (const step of card.draft.depends_on ?? []) {
+      const parent = step >= 1 && step <= index ? group[step - 1] : undefined
+      if (!parent || parent.state === 'dismissed') return true
+      const ticket = parent.ticket
+      if (ticket?.state === 'finished' || ticket?.state === 'cancelled') {
+        if (ticket.state !== 'finished' || ticket.outcome !== 'completed') return true
+      } else ready = false
+    }
+    if (ready) return false
+  }
+  return false
+}
+
 // The button sends the same command a user could type, so it appears only where that command applies.
 export function planCommand(live: BotThread | null | undefined, group: readonly BotProposal[]): string | null {
   if (!live || group.length < 2) return null
   const pending = live.messages.flatMap(message => message.proposals).filter(card => card.state === 'pending')
   if (!pending.length || !pending.every(card => group.some(step => step.proposal_id === card.proposal_id))) return null
+  if (planStopped(group)) return null
   return pending.length < group.length ? workCopy.resumePlan : workCopy.runPlan
 }
 

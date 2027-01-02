@@ -3,7 +3,7 @@ import test from 'node:test'
 import { fileURLToPath } from 'node:url'
 import { deviceCopy, recoveryCopy, securityCopy } from '@vibeface/client/identity/copy.ts'
 import { recoveryLink } from '@vibeface/client/identity/recovery-link.ts'
-import { checkpoint, entry, governanceDevice, governanceScreen, me, other } from '../../../app/src/lib/governance-test-harness.ts'
+import { checkpoint, entry, governanceDevice, governanceScreen, liveNodesDevice, me, other } from '../../../app/src/lib/governance-test-harness.ts'
 
 const root = fileURLToPath(new URL('../../', import.meta.url))
 const file = { name: 'recovery.json', dispose: async () => {} }
@@ -54,6 +54,17 @@ test('the devices page removes another device only after confirming', async () =
   await page.press('Button', deviceCopy.removeNamed('旧手机'))
   await page.answer(deviceCopy.removeAsk('旧手机'), deviceCopy.remove)
   assert.deepEqual(calls, [['revoke', other]])
+})
+
+test('the devices page follows a node going offline without a manual refresh', async () => {
+  const { device, settle: wait, goOffline } = liveNodesDevice()
+  const page = screen('app/devices.tsx', device)
+  await wait()
+  page.render()
+  assert.ok(page.find('Text', '在线'))
+  await goOffline()
+  page.render()
+  assert.ok(page.find('Text', '离线'))
 })
 
 test('the join approval switch says what a manager can do', () => {

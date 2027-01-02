@@ -88,6 +88,22 @@ test('the plan button reuses the typed run_plan command for the only pending gro
   assert.equal(planCommand(null, group), null)
 })
 
+test('the plan button is hidden once a prerequisite did not succeed', () => {
+  const ticket = { ticket_id: 't', call_ref: 'c', title: 'Build', target_node: 'n', dispatcher: 'n', agent: 'codex', cwd: '/test', created_at_ms: 1, updated_at_ms: 2 }
+  const after = (step: Partial<BotProposal>) => {
+    const group = [{ ...first, ...step }, second]
+    return planCommand(thread(group), group)
+  }
+  assert.equal(after({ state: 'linked', ticket: { ...ticket, state: 'open' } }), '继续执行计划')
+  assert.equal(after({ state: 'linked', ticket: { ...ticket, state: 'finished', outcome: 'completed' } }), '继续执行计划')
+  assert.equal(after({ state: 'linked', ticket: { ...ticket, state: 'finished', outcome: 'failed' } }), null)
+  assert.equal(after({ state: 'linked', ticket: { ...ticket, state: 'cancelled' } }), null)
+  assert.equal(after({ state: 'dismissed' }), null)
+  // The typed command still reaches the Node, which explains why.
+  const stopped: BotProposal[] = [{ ...first, state: 'dismissed' }, second]
+  assert.ok('action' in resolveWork(workCopy.resumePlan, thread(stopped))!)
+})
+
 test('unsent card edits are detected so a plan never runs the stale draft', () => {
   assert.equal(draftEdited(first.draft, { ...first.draft, model: '', target_node: null }), false)
   assert.equal(draftEdited(first.draft, { ...first.draft, prompt: 'changed' }), true)

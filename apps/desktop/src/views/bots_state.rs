@@ -434,6 +434,38 @@ pub struct PendingPlanCandidate {
     pub first_pending_proposal_id: String,
     pub pending_proposal_ids: Vec<String>,
     pub is_resuming: bool,
+    /// A prerequisite did not succeed, so the Node refuses to continue.
+    pub stopped: bool,
+}
+
+/// Mirrors the Node's refusal to continue a plan whose prerequisite did not succeed.
+fn plan_stopped(cards: &[BotProposal]) -> bool {
+    for (index, card) in cards.iter().enumerate() {
+        if card.state != ProposalState::Pending {
+            continue;
+        }
+        let mut ready = true;
+        for &step in &card.draft.depends_on {
+            let Some(parent) = step.checked_sub(1).and_then(|i| cards[..index].get(i)) else {
+                return true;
+            };
+            match (&parent.state, &parent.ticket) {
+                (ProposalState::Dismissed, _) => return true,
+                (_, Some(t)) if t.state.is_terminal() => {
+                    if t.state != TicketState::Finished
+                        || t.outcome != Some(TicketOutcome::Completed)
+                    {
+                        return true;
+                    }
+                }
+                _ => ready = false,
+            }
+        }
+        if ready {
+            return false;
+        }
+    }
+    false
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -509,6 +541,7 @@ pub fn collect_bot_work_candidates(
                 .map(|(_, p, _)| p.proposal_id.clone())
                 .collect(),
             is_resuming: pending.len() < first_card_count,
+            stopped: plan_stopped(&thread.messages[first_msg_idx].proposals),
         });
     }
 
@@ -3967,6 +4000,43 @@ mod tests {
                 "unexpected match for {rejected}"
             );
         }
+    }
+
+    #[test]
+    fn a_plan_is_stopped_once_a_prerequisite_did_not_succeed() {
+        let first = BotProposal {
+            decision_ref: None,
+            proposal_id: "p1".into(),
+            draft: sample_draft(),
+            state: ProposalState::Linked,
+            ticket_id: Some("t1".into()),
+            ticket: None,
+        };
+        let mut second = first.clone();
+        second.proposal_id = "p2".into();
+        second.state = ProposalState::Pending;
+        second.ticket_id = None;
+        second.draft.depends_on = vec![1];
+        let stopped = |state, ticket| {
+            let mut thread = thread_with(BotProposal {
+                state,
+                ticket,
+                ..first.clone()
+            });
+            thread.messages[0].proposals.push(second.clone());
+            collect_bot_work_candidates(&thread, &thread.bot)
+                .pending_plan_group
+                .expect("typed commands still reach the Node")
+                .stopped
+        };
+        let mut failed = sample_summary("t1", TicketState::Finished, 1);
+        failed.outcome = Some(TicketOutcome::Failed);
+        let linked = |state| stopped(ProposalState::Linked, Some(sample_summary("t1", state, 1)));
+        assert!(!linked(TicketState::Open));
+        assert!(!linked(TicketState::Finished));
+        assert!(linked(TicketState::Cancelled));
+        assert!(stopped(ProposalState::Linked, Some(failed)));
+        assert!(stopped(ProposalState::Dismissed, None));
     }
 
     #[test]

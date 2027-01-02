@@ -3,7 +3,7 @@ import test from 'node:test'
 import { fileURLToPath } from 'node:url'
 import { deviceCopy, recoveryCopy, securityCopy } from '@vibeface/client/identity/copy.ts'
 import { recoveryTarget } from '@vibeface/client/identity/recovery-link.ts'
-import { checkpoint, entry, governanceDevice, governanceScreen, me, other, spare } from '../../lib/governance-test-harness.ts'
+import { checkpoint, entry, governanceDevice, governanceScreen, liveNodesDevice, me, other, spare } from '../../lib/governance-test-harness.ts'
 
 const root = fileURLToPath(new URL('../../../', import.meta.url))
 class Field { value: string; files: unknown[]; constructor(value = '', files: unknown[] = []) { this.value = value; this.files = files } focus() {} }
@@ -46,6 +46,18 @@ test('the devices page removes another device only after confirming', async () =
   }
   assert.deepEqual(calls, [['revoke', other], ['revoke', spare]])
   assert.deepEqual(page.toasts, [deviceCopy.removed('旧手机'), deviceCopy.removed('旧电脑')])
+})
+
+test('the devices page follows a node going offline without a manual refresh', async () => {
+  const { device, settle, goOffline } = liveNodesDevice()
+  const page = screen('routes/_app/devices.index.tsx', device)
+  await settle()
+  page.render()
+  const badge = () => page.all().find(item => item.props.title === '书房电脑')?.props.action.props.children
+  assert.equal(badge(), '在线')
+  await goOffline()
+  page.render()
+  assert.equal(badge(), '离线')
 })
 
 test('the join approval switch says what a manager can do', () => {

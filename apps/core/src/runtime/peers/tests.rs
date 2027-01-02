@@ -245,6 +245,15 @@ async fn a_stopped_peer_is_shown_offline_without_waiting_for_hello() -> Result<(
     let result = async {
         reader.sync_peer_events(&net, &author).await?;
         assert!(online().await?);
+        // Connections cached for a killed peer stay open for a while after a failed probe.
+        reader.note_peer_reachability(&net, &author, false);
+        assert!(reader.net()?.link(&author).0.is_some());
+        assert!(!online().await?);
+        target.net()?.learn(&reader.net()?.addr()).await;
+        target
+            .sync_peer_events(&net, &reader.identity.device_id()?)
+            .await?;
+        assert!(online().await?);
         target.shutdown().await;
         tokio::time::timeout(HELLO_INTERVAL / 3, async {
             while online().await? {

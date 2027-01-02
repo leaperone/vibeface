@@ -13,6 +13,12 @@ impl PeerSync {
                 .last_synced_at_ms
                 .is_some_and(|ts| now.saturating_sub(ts) <= SYNC_FRESHNESS_MS)
     }
+
+    /// A cached connection outlives a killed peer until QUIC times it out, so a failed
+    /// exchange outweighs it.
+    pub(crate) fn online(&self, linked: bool, now: i64) -> bool {
+        !self.unreachable && (linked || self.recently_synced(now))
+    }
 }
 
 impl Runtime {

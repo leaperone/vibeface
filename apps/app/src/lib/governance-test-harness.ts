@@ -25,7 +25,7 @@ export function governanceDevice(canManage = true, waiting = false) {
   ]
   const pending = waiting ? { checkpoint, effective_at_ms: Date.now() + 3_600_000, members: [members[1], { device_id: 'f'.repeat(64), kind: 'client', name: '新手机', manage: true }] } : null
   const device: Record<string, any> = {
-    ready: { principal: { can_manage: canManage, network_id: 'b'.repeat(64), source: 'device' }, entry: { kind: 'gateway', address: 'https://node.example', device_id: entry }, generation: 1, isCurrent: () => true, rpc: async () => ({ nodes: [] }) },
+    ready: { principal: { can_manage: canManage, network_id: 'b'.repeat(64), source: 'device' }, entry: { kind: 'gateway', address: 'https://node.example', device_id: entry }, generation: 1, isCurrent: () => true, subscribe: () => () => {}, rpc: async () => ({ nodes: [] }) },
     identity: { deviceId: me }, link: { kind: 'online' }, connectionGeneration: () => 1,
     directory: { members, revoked: [], pending, recovery_key: 'b'.repeat(64) },
     pendingRecovery: canManage ? pending : null, rotateHint: false, nodeClockOffset: 0, recoverySince: null,
@@ -38,6 +38,16 @@ export function governanceDevice(canManage = true, waiting = false) {
     revoke: record('revoke'), vetoRecovery: record('veto'), approveRecovery: record('approve'), replaceRecoveryFile: record('replace'), beginRecovery: async (input: unknown) => { calls.push(['begin', input]) },
   }
   return { device, calls }
+}
+
+/** A device whose one node goes offline when `goOffline` pushes a change. */
+export function liveNodesDevice() {
+  const { device } = governanceDevice()
+  let online = true, push = (_: { type: string }) => {}
+  device.ready.rpc = async () => ({ nodes: [{ device_id: spare, name: '书房电脑', local: false, online, revoked: false, max_seq: 1, head_hash: '' }] })
+  device.ready.subscribe = (listener: typeof push) => { push = listener; return () => {} }
+  const settle = (ms = 0) => new Promise(resolve => setTimeout(resolve, ms))
+  return { device, settle, goOffline: async () => { online = false; push({ type: 'invalidate' }); await settle(400) } }
 }
 
 export function governanceScreen(root: string, file: string, device: Record<string, any>, options: {

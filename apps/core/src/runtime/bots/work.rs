@@ -34,47 +34,6 @@ fn in_scope(bot: &BotProfile, draft: &TicketDraft) -> bool {
         && draft.model == bot.model
 }
 
-enum Next {
-    Dispatch(usize),
-    Wait,
-    Done,
-    Blocked,
-}
-
-fn next_step(cards: &[BotProposal]) -> Next {
-    let mut waiting = false;
-    for (i, card) in cards.iter().enumerate() {
-        if card.state != ProposalState::Pending {
-            continue;
-        }
-        let mut ready = true;
-        for &step in &card.draft.depends_on {
-            let Some(parent) = step
-                .checked_sub(1)
-                .and_then(|index| cards.get(..i)?.get(index))
-            else {
-                return Next::Blocked;
-            };
-            match (&parent.state, &parent.ticket) {
-                (ProposalState::Dismissed, _) => return Next::Blocked,
-                (_, Some(t)) if t.state.is_terminal() => {
-                    if t.state != TicketState::Finished
-                        || t.outcome != Some(TicketOutcome::Completed)
-                    {
-                        return Next::Blocked;
-                    }
-                }
-                _ => ready = false,
-            }
-        }
-        if ready {
-            return Next::Dispatch(i);
-        }
-        waiting = true;
-    }
-    if waiting { Next::Wait } else { Next::Done }
-}
-
 impl Runtime {
     pub(super) async fn process_turn(
         self: &Arc<Self>,

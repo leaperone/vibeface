@@ -2376,7 +2376,8 @@ impl Desktop {
                 && let (Some(t), Some(profile)) =
                     (self.state.live_bot_thread(bot_id), latest_profile)
             {
-                let candidates = collect_bot_work_candidates(t, profile);
+                let mut candidates = collect_bot_work_candidates(t, profile);
+                candidates.pending_plan_group.take_if(|plan| plan.stopped);
                 let has_any_action = candidates.single_pending.is_some()
                     || candidates.pending_plan_group.is_some()
                     || candidates.single_open_ticket.is_some();

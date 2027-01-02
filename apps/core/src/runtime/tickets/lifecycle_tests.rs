@@ -508,10 +508,7 @@ async fn restart_during_a_plan_adds_a_notice_and_dispatches_nothing() -> Result<
         .iter()
         .position(|m| m.message_id == run)
         .context("missing plan reply")?;
-    assert_eq!(
-        thread.messages[at].content,
-        PlanPause::Interrupted.message()
-    );
+    assert_eq!(thread.messages[at].content, PlanPause::Blocked.message());
     let report = &thread.messages[at + 1];
     assert!(report.message_id.starts_with("report-"));
     assert!(report.content.contains(SHUTDOWN_CANCELLED));

@@ -1,11 +1,12 @@
 //! Bot records share the Node's signed sequence with tickets. A turn and all decisions
 //! on its proposals belong to the Node that accepted the question.
-use super::validate_model;
+use super::{TicketOutcome, TicketState, validate_model};
 use crate::crypto::{digest, is_hex64};
 use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
 use vibeface_protocol::bots::{
-    BotCreateRequest, BotDecideRequest, BotImportTurnRequest, BotSendRequest, TicketDraft,
+    BotCreateRequest, BotDecideRequest, BotImportTurnRequest, BotProposal, BotSendRequest,
+    ProposalState, TicketDraft,
 };
 
 pub use vibeface_protocol::bots::MAX_BOT_MESSAGE_BYTES as MAX_MESSAGE_BYTES;
@@ -60,6 +61,48 @@ impl PlanPause {
             }
         }
     }
+}
+
+pub(crate) enum Next {
+    Dispatch(usize),
+    Wait,
+    Done,
+    Blocked,
+}
+
+/// What advancing this plan does next. `Blocked` means it cannot continue.
+pub(crate) fn next_step(cards: &[BotProposal]) -> Next {
+    let mut waiting = false;
+    for (i, card) in cards.iter().enumerate() {
+        if card.state != ProposalState::Pending {
+            continue;
+        }
+        let mut ready = true;
+        for &step in &card.draft.depends_on {
+            let Some(parent) = step
+                .checked_sub(1)
+                .and_then(|index| cards.get(..i)?.get(index))
+            else {
+                return Next::Blocked;
+            };
+            match (&parent.state, &parent.ticket) {
+                (ProposalState::Dismissed, _) => return Next::Blocked,
+                (_, Some(t)) if t.state.is_terminal() => {
+                    if t.state != TicketState::Finished
+                        || t.outcome != Some(TicketOutcome::Completed)
+                    {
+                        return Next::Blocked;
+                    }
+                }
+                _ => ready = false,
+            }
+        }
+        if ready {
+            return Next::Dispatch(i);
+        }
+        waiting = true;
+    }
+    if waiting { Next::Wait } else { Next::Done }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

@@ -602,13 +602,16 @@ impl Store {
                 .optional()?
                 .flatten();
             let cards = self.bot_plan(network, &bot_id, &plan)?;
-            let pending = cards.iter().any(|c| c.state == ProposalState::Pending);
-            if pending && reply.is_some_and(|text| text != PlanPause::Interrupted.message()) {
-                let reason = if cards.iter().any(|c| c.state == ProposalState::Dispatching) {
-                    PlanPause::Unknown
-                } else {
-                    PlanPause::Interrupted
-                };
+            let next = next_step(&cards);
+            let reason = if matches!(next, Next::Blocked) {
+                // Restarting cancels steps that ran here, and nothing after them can run.
+                PlanPause::Blocked
+            } else if cards.iter().any(|c| c.state == ProposalState::Dispatching) {
+                PlanPause::Unknown
+            } else {
+                PlanPause::Interrupted
+            };
+            if !matches!(next, Next::Done) && reply.is_some_and(|text| text != reason.message()) {
                 self.append_bot(
                     identity,
                     network,
