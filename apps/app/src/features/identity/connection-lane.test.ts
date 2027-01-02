@@ -1939,6 +1939,7 @@ for (const { panel, control, event } of [
       if (specifier === 'react/jsx-runtime') return { jsx, jsxs: jsx }
       if (specifier === 'react') return { useRef: () => ({ current: null }) }
       if (specifier === '@vibeface/client/identity/context.tsx') return { useDevice: app.render }
+      if (specifier === '@vibeface/client/identity/copy.ts') return { recoveryCopy: {} }
       if (specifier === control) return { Button: 'arc-button' }
       return {}
     })
