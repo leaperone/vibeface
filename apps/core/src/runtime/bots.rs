@@ -217,13 +217,9 @@ impl Runtime {
     }
 
     fn announce_bot_change(self: &Arc<Self>, network: &str, entry: Option<VerifiedEntry>) {
-        let Some(entry) = entry else { return };
-        let net = network.to_owned();
-        let n = self.clone();
-        let _ = self.spawn_background(async move {
-            n.notify_ticket_have(&net, &entry.entry.author, entry.entry.seq)
-                .await;
-        });
+        if let Some(entry) = entry {
+            self.announce_ticket_have(network, &entry.entry.author, entry.entry.seq);
+        }
     }
 
     async fn import_bot_turn(

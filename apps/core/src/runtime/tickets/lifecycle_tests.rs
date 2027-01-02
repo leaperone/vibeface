@@ -16,6 +16,10 @@ struct Fixture {
 
 impl Fixture {
     async fn new() -> Result<Self> {
+        Self::with_members(vec![]).await
+    }
+
+    async fn with_members(mut members: Vec<String>) -> Result<Self> {
         let dir = std::env::temp_dir().join(format!("vf-lifecycle-{}", uuid::Uuid::new_v4()));
         let ws = dir.join("project");
         std::fs::create_dir_all(&ws)?;
@@ -40,9 +44,15 @@ echo '{"type":"item.completed","item":{"type":"agent_message","text":"done"}}'
         let mut cfg = Config::local("127.0.0.1:0".parse()?, vec![ws.clone()], false);
         cfg.bins.insert(Provider::Codex, fake);
         cfg.providers.execution.insert(Provider::Codex);
+        if !members.is_empty() {
+            cfg.web_enabled = false;
+            cfg.network.bind = Some("127.0.0.1:0".parse()?);
+            cfg.network.mesh.enabled = false;
+        }
         let identity = init_test_node(&dir, &cfg)?;
         let id = identity.device_id()?;
-        let net = identity.sign_network_fixture(1, vec![id.clone()])?;
+        members.insert(0, id.clone());
+        let net = identity.sign_network_fixture(1, members)?;
         let network = net.genesis.network_id.clone();
         let node = Arc::new(Runtime::open(&dir).await?);
         node.install_membership(net).await?;
@@ -362,6 +372,56 @@ async fn user_cancellation_keeps_its_first_reason() -> Result<()> {
         assert_eq!(done.state, TicketState::Cancelled);
         assert_eq!(done.cancel_reason.as_deref(), Some(expected));
     }
+    f.finish().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_unanswering_member_does_not_delay_ticket_writes() -> Result<()> {
+    let member = crate::crypto::LocalIdentity::generate().device_id()?;
+    let f = Fixture::with_members(vec![member.clone()]).await?;
+    f.node.start_network().await?;
+    // Accepts packets and never answers, so dialing this member takes the full dial timeout.
+    let silent = std::net::UdpSocket::bind("127.0.0.1:0")?;
+    let addr = iroh::EndpointAddr::from_parts(
+        net::endpoint_id(&member)?,
+        [iroh::TransportAddr::Ip(silent.local_addr()?)],
+    );
+    f.node.net()?.learn(&addr).await;
+    let prompt = Duration::from_secs(5);
+
+    let ticket = tokio::time::timeout(prompt, f.create("first", "run")).await??;
+    let again = tokio::time::timeout(prompt, f.create("first", "run")).await??;
+    assert_eq!(again.ticket_id, ticket.ticket_id);
+    f.settled(&ticket.ticket_id).await?;
+    assert_eq!(f.attempts(), 1);
+
+    // A recorded ticket without a running execution is cancelled on the caller's path.
+    let idle = ticket_id_for(&f.id, "idle");
+    let body = EntryBody::TicketCreated {
+        ticket_id: idle.clone(),
+        call_ref: "idle".into(),
+        title: "Idle".into(),
+        prompt: "run".into(),
+        target_node: f.id.clone(),
+        dispatcher: f.id.clone(),
+        agent: "codex".into(),
+        model: None,
+        effort: None,
+        cwd: "/tmp".into(),
+        isolation: None,
+    };
+    let (identity, network) = (f.node.identity.clone(), f.network.clone());
+    f.node
+        .store
+        .call("fixture.idle", move |s| {
+            s.append_entry(&identity, &network, body)
+        })
+        .await?;
+    let cancelled =
+        tokio::time::timeout(prompt, f.node.ticket_cancel(&f.network, &f.id, &idle, None))
+            .await??;
+    assert_eq!(cancelled.state, TicketState::Cancelled);
     f.finish().await;
     Ok(())
 }
