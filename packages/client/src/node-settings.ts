@@ -113,6 +113,9 @@ export async function connectionHops(
     if (!entry.relay) return [start, { name: node, via: '局域网直连', address: entry.addrs[0] }]
     return [start, ...carried, { name: node, via: transport }]
   }
+  if (path?.kind === 'gateway') {
+    return [start, { name: '转发节点', via: '加密转发', address: entry.address }, { name: node, via: '直连' }]
+  }
   if (path?.kind === 'quic' && path.upstream_device_id) {
     return [start, { name: nameFor(path.upstream_device_id) || '转发节点', via: '加密转发', address: entry.address }, ...carried, { name: node, via: transport }]
   }

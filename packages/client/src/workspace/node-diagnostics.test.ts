@@ -57,6 +57,15 @@ test("a forwarding connection reports its return relay separately from the peer 
   assert.match(copied, /回程 工作电脑 → https:\/\/return\.example → 远程接入机/)
 })
 
+test("a session over the Node's own gateway attach passes through a forwarding node", () => {
+  const diagnostics = inspect({
+    focus: { deviceId: entryId, name: info.name, entry: true },
+    response: { nodes: [], session_path: { kind: "gateway", checked_at_ms: checkedAt } },
+  })
+  assert.equal(diagnostics.pathLabel, "经转发节点")
+  assert.deepEqual(diagnostics.hops.map(hop => [hop.kind, hop.address]), [["client", undefined], ["gateway", "https://access.example"], ["node", undefined]])
+})
+
 test("LAN does not identify the native client's ephemeral QUIC ID as a forwarding node", () => {
   const diagnostics = inspect({
     connection: { kind: "lan", device_id: entryId, addrs: ["192.0.2.1:3340"] },

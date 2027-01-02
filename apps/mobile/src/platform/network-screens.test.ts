@@ -94,16 +94,16 @@ for (const file of ['app/settings.tsx', 'app/devices.tsx']) test(`${file} shows 
   assert.deepEqual(started, ['j1'])
 })
 
-test('查看连接路径 shows the hops in place', async () => {
+for (const session_path of [{ kind: 'gateway' }, { kind: 'quic', upstream_device_id: 'b'.repeat(64), return_path: { kind: 'direct' } }]) test(`查看连接路径 shows the hops in place (${session_path.kind})`, async () => {
   const device = member()
-  Object.assign(device.ready, { rpc: async () => ({ nodes: [], session_path: { kind: 'quic', upstream_device_id: 'b'.repeat(64), return_path: { kind: 'direct' } } }) })
+  Object.assign(device.ready, { rpc: async () => ({ nodes: [], session_path }) })
   const page = open('src/components/connection-pill.tsx', device, {}, { name: 'ConnectionMenu', props: { connection: { state: 'online', entry: '书房电脑', path: 'relay', retryAt: null } } })
   const trigger = page.get('Button')
   trigger.ref.current = { measureInWindow: (done: (...box: number[]) => void) => done(0, 0, 40, 40) }
   await page.act(() => trigger.onPress())
   await page.press('Button', '查看连接路径')
   assert.deepEqual(page.went, [])
-  for (const shown of ['这台手机', '转发节点', 'https://gate.example', '直连']) assert.ok(page.page().includes(shown), shown)
+  for (const shown of ['这台手机', '加密转发', '转发节点', 'https://gate.example', '直连']) assert.ok(page.page().includes(shown), shown)
 })
 
 test('node settings show the name, loading, per-agent switches and failures', async () => {

@@ -1396,8 +1396,10 @@ export function DeviceProvider({ platform, children, restart }: { platform: Plat
       }
     }
     const answer = await request('join_status', { join_id: pending.join_id }).catch(async (cause: unknown) => {
-      if (!isResponseError(cause) || !/join request not found/i.test(cause.message)) throw cause
-      // No such request and this key is already a member: the intent left over from a refused second join.
+      // The Node holds no request of this key for the invite (untaken or taken by another device, or gone) and this
+      // key is already a member: the intent left over from a refused second join. A join the Node once took stays.
+      if (!isResponseError(cause) || !/join request (belongs to another device|not found)/i.test(cause.message)) throw cause
+      if (pending.pinned || pending.status !== 'checking') throw cause
       const auth = record(await request('authenticate'))
       if (!isMember(auth)) throw cause
       if (joiningRef.current !== pending) throw changed()

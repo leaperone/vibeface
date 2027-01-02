@@ -1953,6 +1953,40 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_session_forwarded_over_the_attach_reports_the_gateway_path() -> Result<()> {
+        let (gw, _gw_dir, Some((gw_origin, gw_handle))) =
+            spawn_test_node("gw-path", true, None).await?
+        else {
+            unreachable!()
+        };
+        let (node, _dir, _) = spawn_test_node("node-path", false, Some(gw_origin.clone())).await?;
+        let id = node.identity.device_id()?;
+        let root = LocalIdentity::generate();
+        node.install_membership(root.sign_network_fixture(1, vec![id.clone()])?)
+            .await?;
+        let task = tokio::spawn(
+            node.gateway_client
+                .clone()
+                .run_loop(node.clone(), gw_origin.clone()),
+        );
+        wait_attached(&gw, &[(&node, &id)]).await?;
+
+        let admin =
+            vibeface_secure::Identity::from_secret_hex(&root.fixture_admin().secret_key_hex)
+                .map_err(|e| anyhow!("{e}"))?;
+        let client = vibeface_client::Client::new(
+            vibeface_client::Connection::open(&gw_origin, &admin, &id).await?,
+        );
+        client.raw_call("authenticate", json!({})).await?;
+        let nodes = client.rpc("nodes", json!({})).await?;
+        assert_eq!(nodes["session_path"]["kind"], "gateway");
+
+        task.abort();
+        gw_handle.abort();
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn gateway_attach_forwards_mcp_client_discover_and_concurrent_e2e_sync() -> Result<()> {
         let (gw, gw_dir, Some((gw_origin, gw_handle))) =
             spawn_test_node("gw-full", true, None).await?

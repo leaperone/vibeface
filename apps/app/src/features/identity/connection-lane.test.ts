@@ -1324,10 +1324,13 @@ test('a join refused as a known device clears the intent and says why', async ()
   } finally { app.close() }
 })
 
-for (const known of [true, false]) test(`a saved join the Node never took ${known ? 'reconnects a member' : 'stays for anyone else'}`, async () => {
+const refused = (error: Error) => { const answer = deferred(); answer.promise.catch(() => {}); answer.reject(error); return answer }
+// What the Node answers for an invite nobody or another device took, and for one it no longer has.
+const untaken = ['join request belongs to another device', 'join request not found']
+
+for (const message of untaken) for (const known of [true, false]) test(`a saved join the Node never took (${message}) ${known ? 'reconnects a member' : 'stays for anyone else'}`, async () => {
   const app = deviceHarness({ joining: 'pending' })
-  const missing = deferred(), auth = deferred()
-  missing.promise.catch(() => {}); missing.reject(refusal('join request not found'))
+  const missing = refused(refusal(message)), auth = deferred()
   auth.resolve(notMember)
   app.holds.set('join_status', missing); app.holds.set('authenticate', known ? member() : auth)
   try {
@@ -1337,6 +1340,39 @@ for (const known of [true, false]) test(`a saved join the Node never took ${know
     assert.equal(app.stored.get('vibeface.pending-join') === 'null', known)
     assert.equal(app.calls.includes('join'), false)
   } finally { app.close() }
+})
+
+test('a join the Node took is never cleared for membership', async () => {
+  for (const error of [new Error(untaken[0]), refusal('too many requests')]) {
+    const app = deviceHarness({ joining: 'pending' })
+    app.holds.set('join_status', refused(error)); app.holds.set('authenticate', member())
+    try {
+      app.render(); await settle()
+      assert.equal(app.render().joining?.status, 'checking')
+      assert.equal(app.calls.includes('authenticate'), false)
+    } finally { app.close() }
+  }
+  for (const joining of ['pending', 'confirming']) {
+    const app = deviceHarness({ joining })
+    app.holds.set('authenticate', member())
+    try {
+      app.render(); await settle()
+      assert.equal(app.render().joining?.status, joining)
+      const original = app.stored.get('vibeface.pending-join')
+      app.holds.set('join_status', refused(refusal(untaken[0])))
+      await assert.rejects(app.render().checkJoin(), { message: untaken[0] })
+      assert.equal(app.render().ready, null)
+      assert.equal(app.stored.get('vibeface.pending-join'), original)
+      assert.equal(app.calls.includes('authenticate'), false)
+    } finally { app.close() }
+  }
+  const pinned = deviceHarness({ joining: 'confirming' })
+  pinned.holds.set('join_status', refused(refusal(untaken[1]))); pinned.holds.set('authenticate', member())
+  try {
+    pinned.render(); await settle()
+    assert.equal(pinned.render().joining?.status, 'checking')
+    assert.equal(pinned.calls.includes('authenticate'), false)
+  } finally { pinned.close() }
 })
 
 test('a mismatched Node request is refused before pinning or revealing a saved join nonce', async () => {
