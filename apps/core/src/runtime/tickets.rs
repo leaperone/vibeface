@@ -7,11 +7,13 @@ use crate::{
     clock::now_ms, model::*, net, providers::Provider, store::tickets::read_ticket_log_lines,
 };
 use anyhow::{Context as _, Result, bail, ensure};
+use futures_util::FutureExt as _;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::path::PathBuf;
 use std::sync::Arc;
-use tokio::sync::watch;
+use std::time::Duration;
+use tokio::sync::{OwnedRwLockReadGuard, RwLock, watch};
 use vibeface_protocol::tickets::{ChatMessage, NodeChatRequest, NodeChatResponse};
 
 /// Keep conversational CLIs out of workspaces, including project-local hooks and MCP settings.
@@ -176,6 +178,90 @@ fn ticket_write_reply(
         ))
 }
 
+/// Leaves most of the Node's 15 second shutdown budget to the remaining steps.
+pub(super) const TICKET_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
+const TERMINAL_RETRY_INITIAL: Duration = Duration::from_millis(200);
+const TERMINAL_RETRY_MAX: Duration = Duration::from_secs(30);
+/// Room for the journal envelope around a terminal body.
+const MAX_TERMINAL_BODY_BYTES: usize = MAX_TICKET_ENTRY_BYTES - 4096;
+
+/// Tracks admitted local tickets until their terminal records are settled.
+pub(super) struct TicketDrain {
+    stopping: watch::Sender<bool>,
+    inflight: Arc<RwLock<()>>,
+}
+
+impl Default for TicketDrain {
+    fn default() -> Self {
+        Self {
+            stopping: watch::channel(false).0,
+            inflight: Arc::default(),
+        }
+    }
+}
+
+impl TicketDrain {
+    fn admit(&self) -> Result<OwnedRwLockReadGuard<()>> {
+        // Take the guard before checking, so a drain either waits for it or is seen here.
+        let guard = self.inflight.clone().try_read_owned();
+        match guard {
+            Ok(guard) if !*self.stopping.borrow() => Ok(guard),
+            _ => Err(crate::maintenance::Busy(
+                "node is shutting down; no execution was started".into(),
+            )
+            .into()),
+        }
+    }
+
+    async fn stopped(&self) {
+        let _ = self
+            .stopping
+            .subscribe()
+            .wait_for(|stopping| *stopping)
+            .await;
+    }
+}
+
+/// Cuts already redacted text to at most `max` bytes on a character boundary.
+fn truncate_text(text: &mut String, max: usize) {
+    const MARK: &str = "…";
+    if text.len() > max {
+        text.truncate(text.floor_char_boundary(max.saturating_sub(MARK.len())));
+        text.push_str(MARK);
+    }
+}
+
+/// Makes a terminal record fit the journal limits. Credentials are blanked before cutting,
+/// so a cut cannot leave half a secret and signing cannot grow the text past a limit.
+fn fit_terminal_body(body: EntryBody) -> EntryBody {
+    let mut body = body.clone().without_credentials().unwrap_or(body);
+    let mut result_limit = MAX_TICKET_RESULT_BYTES;
+    loop {
+        match &mut body {
+            EntryBody::TicketFinished {
+                result_text,
+                failure_reason,
+                ..
+            } => {
+                truncate_text(result_text, result_limit);
+                if let Some(reason) = failure_reason {
+                    truncate_text(reason, MAX_TICKET_FAILURE_BYTES);
+                }
+            }
+            EntryBody::TicketCancelled {
+                reason: Some(reason),
+                ..
+            } => truncate_text(reason, MAX_TICKET_CANCEL_BYTES),
+            _ => {}
+        }
+        // JSON escaping can make an otherwise valid result exceed the entry limit.
+        if serde_json::to_vec(&body).map_or(0, |bytes| bytes.len()) <= MAX_TERMINAL_BODY_BYTES {
+            return body;
+        }
+        result_limit /= 2;
+    }
+}
+
 impl Runtime {
     pub(super) async fn check_bot_target(
         &self,
@@ -237,6 +323,7 @@ impl Runtime {
             self.accept_local_ticket(network, dispatcher, call_ref, params)
                 .await
         } else {
+            let _work = self.maintenance.enter()?;
             let mut payload = json!({
                 "type": "ticket_dispatch",
                 "title": params.title,
@@ -312,6 +399,10 @@ impl Runtime {
             }
         }
 
+        // Every entry point passes here. The guard defers updates until the outcome is recorded.
+        let work = self.maintenance.enter()?;
+        let inflight = self.ticket_drain.admit()?;
+
         // A requested worktree must never silently run against the original checkout.
         ensure!(
             params.isolation.is_none(),
@@ -381,10 +472,14 @@ impl Runtime {
             ))?;
 
         let (cancel_tx, cancel_rx) = watch::channel(false);
-        self.active_tickets
-            .lock()
-            .expect("active_tickets")
-            .insert(ticket_id.clone(), cancel_tx);
+        {
+            let mut active = self.active_tickets.lock().expect("active_tickets");
+            // Admitted just before shutdown began: settle as cancelled without starting.
+            if *self.ticket_drain.stopping.borrow() {
+                cancel_tx.send_replace(true);
+            }
+            active.insert(ticket_id.clone(), cancel_tx);
+        }
 
         let node = self.clone();
         let net_bg = network.to_owned();
@@ -396,9 +491,9 @@ impl Runtime {
             let log_ctx = TicketLogContext {
                 data_dir: node.data_dir.clone(),
                 ticket_id: tid_bg.clone(),
-                secrets,
+                secrets: secrets.clone(),
             };
-            let outcome = run_provider_oneshot(RunnerRequest {
+            let run = run_provider_oneshot(RunnerRequest {
                 provider,
                 bin,
                 env,
@@ -409,12 +504,11 @@ impl Runtime {
                 log_ctx: Some(log_ctx),
                 cancel: cancel_rx,
                 is_chat: false,
-            })
-            .await;
-            node.active_tickets
-                .lock()
-                .expect("active_tickets")
-                .remove(&tid_bg);
+            });
+            let outcome = std::panic::AssertUnwindSafe(run)
+                .catch_unwind()
+                .await
+                .unwrap_or_else(|_| Err(anyhow::anyhow!("ticket runner stopped unexpectedly")));
 
             let finished_at_ms = now_ms();
             let (run_state, body, run_err) = match outcome {
@@ -453,7 +547,7 @@ impl Runtime {
                     res.error,
                 ),
                 Err(err) => {
-                    let msg = format!("{err:#}");
+                    let msg = crate::logging::redact(&format!("{err:#}"), &secrets);
                     (
                         "failed",
                         EntryBody::TicketFinished {
@@ -473,8 +567,12 @@ impl Runtime {
                 .ok()
                 .and_then(|p| std::fs::metadata(p).ok())
                 .map_or(0, |m| m.len());
+            let run_err = run_err.map(|mut reason| {
+                truncate_text(&mut reason, MAX_TICKET_FAILURE_BYTES);
+                reason
+            });
             let tid_upd = tid_bg.clone();
-            let _ = node
+            if let Err(error) = node
                 .store
                 .call("ticket_run.finish", move |s| {
                     s.upsert_ticket_run(&TicketRun {
@@ -488,19 +586,30 @@ impl Runtime {
                         error: run_err,
                     })
                 })
-                .await;
-
-            let id_finish = node.identity.clone();
-            let net_finish = net_bg.clone();
-            if let Ok(entry) = node
-                .store
-                .call("ticket.append_terminal", move |s| {
-                    s.append_entry(&id_finish, &net_finish, body)
-                })
                 .await
             {
-                node.notify_ticket_have(&net_bg, &entry.entry.author, entry.entry.seq)
-                    .await;
+                tracing::warn!(
+                    event = "ticket.run_write_failed",
+                    ticket_id = %tid_bg,
+                    error = %format!("{error:#}"),
+                    "could not record the local ticket run state"
+                );
+            }
+
+            let seq = node.record_terminal(&net_bg, fit_terminal_body(body)).await;
+            node.active_tickets
+                .lock()
+                .expect("active_tickets")
+                .remove(&tid_bg);
+            drop(work);
+            drop(inflight);
+            if let Some(seq) = seq {
+                // Peers catch up through ordinary sync when shutdown cuts this short.
+                tokio::select! {
+                    biased;
+                    () = node.ticket_drain.stopped() => {}
+                    () = node.notify_ticket_have(&net_bg, &local_id, seq) => {}
+                }
             }
         });
 
@@ -515,6 +624,75 @@ impl Runtime {
             .context(vibeface_protocol::OutcomeUnknown(
                 "ticket recorded; verify execution status".into(),
             ))
+    }
+
+    /// Refuses new tickets, cancels running ones and waits up to `limit` for their terminal
+    /// records. Anything left open is settled as interrupted on the next start.
+    pub(super) async fn drain_tickets(&self, limit: Duration) {
+        {
+            let active = self.active_tickets.lock().expect("active_tickets");
+            self.ticket_drain.stopping.send_replace(true);
+            for tx in active.values() {
+                let _ = tx.send(true);
+            }
+        }
+        if tokio::time::timeout(limit, self.ticket_drain.inflight.write())
+            .await
+            .is_err()
+        {
+            tracing::warn!(
+                event = "ticket.drain_timeout",
+                timeout_ms = limit.as_millis() as u64,
+                "tickets did not settle before shutdown; they will be marked interrupted on restart"
+            );
+        }
+    }
+
+    /// Retries only the terminal record, never the execution, until it is stored or the
+    /// Node shuts down. Returns the sequence number to announce.
+    async fn record_terminal(&self, network: &str, body: EntryBody) -> Option<u64> {
+        let ticket_id = body.subject_id().to_owned();
+        let mut backoff = TERMINAL_RETRY_INITIAL;
+        let mut retry = false;
+        loop {
+            let identity = self.identity.clone();
+            let net = network.to_owned();
+            let attempt = body.clone();
+            let written = self
+                .store
+                .call("ticket.append_terminal", move |s| {
+                    if retry {
+                        // Reconcile first: an earlier attempt or a cancellation may have settled it.
+                        let settled = s
+                            .ticket_get(&net, attempt.subject_id())?
+                            .is_some_and(|ticket| ticket.state.is_terminal());
+                        if settled {
+                            let heads = s.ticket_heads(&net)?;
+                            return Ok(heads.get(&identity.device_id()?).map(|(seq, _)| *seq));
+                        }
+                    }
+                    let entry = s.append_entry(&identity, &net, attempt)?;
+                    Ok(Some(entry.entry.seq))
+                })
+                .await;
+            match written {
+                Ok(seq) => return seq,
+                Err(error) => tracing::error!(
+                    event = "ticket.terminal_write_failed",
+                    ticket_id = %ticket_id,
+                    error = %format!("{error:#}"),
+                    retry_ms = backoff.as_millis() as u64,
+                    "could not record the ticket outcome"
+                ),
+            }
+            tokio::select! {
+                biased;
+                () = self.ticket_drain.stopped() => return None,
+                () = tokio::time::sleep(backoff) => {}
+            }
+            retry = true;
+            backoff = (backoff * 2).min(TERMINAL_RETRY_MAX);
+        }
     }
 
     // Only the caller's wait is bounded. The signed pull owns any membership updates
@@ -910,6 +1088,9 @@ fn format_chat_message(msg: &ChatMessage) -> String {
     format!("[{}]\n{}\n\n", msg.role, msg.content)
 }
 
+#[cfg(all(test, unix))]
+mod lifecycle_tests;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -944,7 +1125,7 @@ mod tests {
         assert!(err.is::<vibeface_protocol::OutcomeUnknown>());
     }
 
-    fn init_test_node(dir: &Path, cfg: &Config) -> Result<LocalIdentity> {
+    pub(super) fn init_test_node(dir: &Path, cfg: &Config) -> Result<LocalIdentity> {
         config::private_dir(dir)?;
         let id = LocalIdentity::generate();
         let bytes = zeroize::Zeroizing::new(serde_json::to_vec_pretty(&id)?);
