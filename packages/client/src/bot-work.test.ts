@@ -103,7 +103,7 @@ test('web and mobile wire step numbers and the plan button', () => {
     assert.match(source, /store\.sendMessage\([^,]+, resolved\.action, command\)/, file)
   }
   for (const file of ['apps/app/src/features/bots/proposal-card.tsx', 'apps/mobile/src/features/bots/proposal-card.tsx']) {
-    assert.equal(read(file).match(/\{stepPrefix\}/g)?.length, 4, file)
+    assert.equal(read(file).match(/\{stepPrefix\}/g)?.length, 6, file)
   }
 })
 

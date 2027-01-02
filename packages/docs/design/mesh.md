@@ -43,7 +43,7 @@
 
 `network.mesh.advertise` 是网卡上看不到、别人却能直连的 UDP 地址，最多 8 条、不重复，须有主机和端口，例如容器里的 Node 写宿主公网 IP 和映射端口：`vibeface config set network.mesh.advertise '["203.0.113.7:4792"]'`。它在记录和节点链接里排第一；端口和本机绑定端口相同时与网卡上的公网地址一样算 `public`。
 
-加入链接的票据是 postcard 编码再小写 base32，内容是版本、入口 Node 的节点链接和 32 字节 secret，`vibeface1` 之后的 base32 正文最长 2400 个字符。入口 Node 在 `invite` 应答里给出自己的节点链接，管理设备把它和 secret 一起编进票据。新设备先把票据里的地址和 relay 放进地址簿，入口的 relay 同时拿到邀请凭证；再查全网和配置的 relay。新设备关闭全网、用别的网络名，或 bootstrap 节点连不上时，照样能连到入口。
+加入链接的票据是 postcard 编码再小写 base32，内容是版本、入口 Node 的节点链接和 32 字节 secret，`vibeface1` 之后的 base32 正文最长 2400 个字符。入口 Node 在 `invite` 应答里给出自己的节点链接，管理设备把它和 secret 一起编进票据。新设备先把票据里的地址和 relay 放进地址簿，入口的 relay 同时拿到邀请凭证；再查全网和配置的 relay。新 Node 经这些路径连不上入口时，改经所配置的网关转发入网请求，见[经网关入网](../node-protocol.md#经网关入网)。新设备关闭全网、用别的网络名，或 bootstrap 节点连不上时，照样能连到入口。
 
 ## 入网与交换
 

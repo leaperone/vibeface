@@ -1,7 +1,7 @@
 import { Check, CircleAlert, CircleX, Copy, RefreshCw, ScrollText } from 'lucide-react-native'
-import { memo, useEffect, useMemo, useRef, useState } from 'react'
+import { memo, useEffect, useMemo, useState } from 'react'
 import { ScrollView, View } from 'react-native'
-import type { LogFilter, LogLevel, LogRecord, LogSource } from '@vibeface/client/lib/web-log.ts'
+import { parseLogs, type LogLevel, type LogRecord, type LogSource } from '@vibeface/client/lib/web-log.ts'
 import { nodeName } from '@vibeface/client/workspace/labels.ts'
 import { useDevice } from '@vibeface/client/identity/context.tsx'
 import { ErrorText } from '@/components/action'
@@ -11,7 +11,6 @@ import { Icon } from '@/components/arc/icon'
 import { Text } from '@/components/arc/text'
 import { useClipboardAction } from '@/lib/use-clipboard'
 import { useRun } from '@/lib/use-run'
-import { useLive } from '@/data/live'
 
 const sourceLabels: Record<LogSource, string> = { node: '设备', web: '网页', agent: 'Bot', cli: '命令行', codex: 'Codex', desktop: '桌面端', mobile: '手机' }
 const levelLabels: Record<LogLevel, string> = { trace: '跟踪', debug: '调试', info: '信息', warn: '有问题', error: '错误' }
@@ -71,45 +70,35 @@ function timeOf(ms: number) {
 
 export default function Logs() {
   const device = useDevice()
-  const shared = useLive()
-  const allowed = device.ready?.principal.can_manage === true || device.ready?.principal.source === 'local_session'
+  const { ready } = device
+  const allowed = ready?.principal.can_manage === true || ready?.principal.source === 'local_session'
   const [records, setRecords] = useState<LogRecord[] | null>(null)
   const { busy, error, run } = useRun()
-  const read = useRef(shared?.logs)
-  read.current = shared?.logs
-  const readLogs = (filter: LogFilter) => {
-    const logs = read.current
-    if (!logs) throw new Error('设备暂时离线。')
-    return logs(filter)
+  const load = () => {
+    if (!ready) return
+    void run('load', async claim => {
+      const next = parseLogs(await ready.request('logs', { limit: 100 })).reverse()
+      if (claim.current()) setRecords(next)
+    })
   }
   useEffect(() => {
-    if (!allowed || !shared) return
-    void run('load', async () => setRecords((await readLogs({ limit: 100 })).reverse()))
-  }, [allowed, shared?.generation])
-  const botByConv = useMemo(() => new Map((shared?.bots ?? []).map((item) => [item.conversation_id, item.name])), [shared?.bots])
-  const workById = useMemo(() => {
-    const map = new Map<string, string>()
-    for (const item of shared?.openWorks ?? []) map.set(item.work_id, item.title)
-    for (const item of shared?.data?.works ?? []) if (!map.has(item.work_id)) map.set(item.work_id, item.title)
-    return map
-  }, [shared?.openWorks, shared?.data?.works])
-  if (!shared) return <EmptyState icon={ScrollText} title="设备暂时离线" className="flex-1 justify-center" />
+    if (allowed) load()
+  }, [allowed, ready?.generation])
+  if (!ready) return <EmptyState icon={ScrollText} title="设备暂时离线" className="flex-1 justify-center" />
   if (!allowed) return <EmptyState icon={ScrollText} title="只有管理设备能看日志" className="flex-1 justify-center" />
   return <ScrollView contentInsetAdjustmentBehavior="automatic" contentContainerClassName="w-full max-w-3xl self-center gap-3 p-4 pb-10">
     <View className="flex-row items-center justify-between gap-3">
       <Text className="text-sm text-muted">只读显示最近 100 条</Text>
-      <Button variant="ghost" iconOnly accessibilityLabel="刷新日志" disabled={busy !== null} onPress={() => void run('load', async () => setRecords((await readLogs({ limit: 100 })).reverse()))}>
+      <Button variant="ghost" iconOnly accessibilityLabel="刷新日志" disabled={busy !== null} onPress={load}>
         <Icon as={RefreshCw} className={busy === 'load' ? 'animate-spin' : undefined} />
       </Button>
     </View>
     {error ? <ErrorText error={error} /> : null}
     {records === null ? error ? null : <View className="gap-2"><Skeleton className="h-16 rounded-panel" /><Skeleton className="h-16 rounded-panel" /><Skeleton className="h-16 rounded-panel" /></View>
       : records.length ? records.map((record, index) => {
-        const bot = record.conversation_id ? botByConv.get(record.conversation_id) : undefined
-        const work = record.work_id ? workById.get(record.work_id) : undefined
         const target = textField(record.fields, ['target', 'target_node', 'device_id'])
-        const computer = target ? nodeName(target, { nodes: shared.nodes, directory: device.directory }) : undefined
-        return <LogRow key={`${record.ts_ms}:${index}`} record={record} bot={bot} work={work} computer={computer} />
+        const computer = target ? nodeName(target, { directory: device.directory }) : undefined
+        return <LogRow key={`${record.ts_ms}:${index}`} record={record} computer={computer} />
       }) : <EmptyState icon={ScrollText} title="还没有日志" />}
   </ScrollView>
 }
@@ -119,7 +108,7 @@ function LogFields({ fields }: { fields: Record<string, unknown> }) {
   return <Text selectable className="max-h-64 rounded-control bg-surface-muted p-3 font-mono text-sm">{formatted}</Text>
 }
 
-const LogRow = memo(function LogRow({ record, bot, work, computer }: { record: LogRecord; bot?: string; work?: string; computer?: string }) {
+const LogRow = memo(function LogRow({ record, computer }: { record: LogRecord; computer?: string }) {
   const title = titleOf(record)
   const quiet = external(record)
   const message = record.message !== title && /[一-鿿]/.test(record.message) ? record.message : undefined
@@ -136,8 +125,6 @@ const LogRow = memo(function LogRow({ record, bot, work, computer }: { record: L
             <Text className="text-sm text-muted">{timeOf(record.ts_ms)}</Text>
             <Text className="text-sm text-muted">{sourceLabels[record.source]}</Text>
             {typeof record.fields?.repeated === 'number' ? <Text className="text-sm text-muted">又出现 {record.fields.repeated} 次</Text> : null}
-            {bot ? <Text numberOfLines={1} className="max-w-[40%] text-sm text-muted">Bot · {bot}</Text> : null}
-            {work ? <Text numberOfLines={1} className="max-w-[40%] text-sm text-muted">任务 · {work}</Text> : null}
             {computer ? <Text numberOfLines={1} className="max-w-[40%] text-sm text-muted">设备 · {computer}</Text> : null}
           </View>
         </View>

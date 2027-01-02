@@ -506,6 +506,14 @@ impl Desktop {
                         .child(div().text_xs().text_color(palette.foreground).child(text)),
                 );
             }
+        } else if self.state.syncing_ticket.is_some() {
+            detail_body = detail_body.child(
+                div()
+                    .p_4()
+                    .text_sm()
+                    .text_color(palette.text_muted)
+                    .child("正在同步这张工单…"),
+            );
         } else if !self.ticket_create_open {
             detail_body = detail_body.child(
                 div()

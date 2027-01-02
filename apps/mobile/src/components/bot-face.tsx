@@ -6,11 +6,7 @@ import Svg, { Circle, Path } from 'react-native-svg'
 import { useUniwind } from 'uniwind'
 import { colors, faceOf, HALO, pose, thinkingDots, type Mood } from '@vibeface/client/avatar/face.ts'
 import { ASLEEP, faceMotion, type Frame } from '@vibeface/client/avatar/motion.ts'
-import { moodOf } from '@vibeface/client/avatar/mood.ts'
-import { questionOpen } from '@vibeface/client/workspace/questions.ts'
 import type { BotRecord } from '@vibeface/client/workspace/types.ts'
-import type { useLive } from '@/data/live'
-import type { Workspace } from '@/data/types'
 
 const AnimatedPath = Animated.createAnimatedComponent(Path)
 const AnimatedCircle = Animated.createAnimatedComponent(Circle)
@@ -145,18 +141,3 @@ export const BotFace = memo(function BotFace({ bot, mood, size, still }: { bot: 
   && prev.bot.avatar?.outline === next.bot.avatar?.outline
   && prev.bot.avatar?.eyes === next.bot.avatar?.eyes
   && prev.bot.avatar?.hue === next.bot.avatar?.hue)
-
-/**
- * What a bot's face shows: the open chat knows whether a reply is streaming and whether its device is offline; any
- * other bot has only the list's busy state, read from the device serving the list.
- */
-export function botMood(bot: BotRecord, workspace: Workspace, live: ReturnType<typeof useLive>): Mood {
-  const chat = live?.conversationId === bot.conversation_id ? workspace.conversations[bot.conversation_id] : undefined
-  const busy = !chat ? bot.busy : !chat.replying ? null : chat.messages.some((message) => message.state === 'streaming') ? 'replying' : 'thinking'
-  const owner = live?.conversationId === bot.conversation_id ? live.data?.conversation?.owner : undefined
-  return moodOf({
-    busy,
-    waiting: workspace.questions.some((question) => question.conversation_id === bot.conversation_id && questionOpen(question) && !(question.question_id in (live?.answered ?? {}))),
-    offline: Boolean(owner) && live?.nodes.find((node) => node.device_id === owner)?.online === false,
-  })
-}
