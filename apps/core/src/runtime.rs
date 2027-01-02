@@ -742,8 +742,7 @@ impl Runtime {
                         .lock()
                         .expect("sync peers")
                         .get(&device_id)
-                        .and_then(|s| s.last_synced_at_ms)
-                        .is_some_and(|ts| now_ms().saturating_sub(ts) <= 120_000)
+                        .is_some_and(|s| s.recently_synced(now_ms()))
             };
             nodes.push(json!({
                 "device_id": device_id,

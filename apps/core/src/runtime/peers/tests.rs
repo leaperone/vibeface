@@ -217,3 +217,48 @@ async fn dropping_the_receipt_waiter_does_not_cancel_signed_sync() -> Result<()>
     target.shutdown().await;
     result
 }
+
+#[tokio::test]
+#[ignore = "requires real loopback QUIC"]
+async fn a_stopped_peer_is_shown_offline_without_waiting_for_hello() -> Result<()> {
+    let (target, _target_dir) = peer().await?;
+    let (reader, _reader_dir) = peer().await?;
+    let author = target.identity.device_id()?;
+    let state = target
+        .identity
+        .sign_network_fixture(1, vec![author.clone(), reader.identity.device_id()?])?;
+    let net = state.genesis.network_id.clone();
+    target.install_membership(state.clone()).await?;
+    reader.install_membership(state).await?;
+    reader.net()?.learn(&target.net()?.addr()).await;
+    let online = || async {
+        let nodes = reader.nodes_list(&net).await?;
+        let found = nodes["nodes"]
+            .as_array()
+            .context("missing nodes")?
+            .iter()
+            .find(|n| n["device_id"] == author.as_str())
+            .cloned()
+            .context("missing peer")?;
+        Ok::<_, anyhow::Error>(found["online"] == true)
+    };
+    let result = async {
+        reader.sync_peer_events(&net, &author).await?;
+        assert!(online().await?);
+        target.shutdown().await;
+        tokio::time::timeout(HELLO_INTERVAL / 3, async {
+            while online().await? {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            Ok::<_, anyhow::Error>(())
+        })
+        .await??;
+        // The sync time itself is kept for diagnostics.
+        let synced = reader.sync_peers.lock().unwrap()[&author].last_synced_at_ms;
+        assert!(synced.is_some());
+        Ok(())
+    }
+    .await;
+    reader.shutdown().await;
+    result
+}

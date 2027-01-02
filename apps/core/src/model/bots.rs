@@ -43,6 +43,7 @@ pub enum PlanPause {
     Changed,
     Unknown,
     TimedOut,
+    Interrupted,
 }
 
 impl PlanPause {
@@ -54,6 +55,9 @@ impl PlanPause {
             }
             Self::Unknown => "派发结果尚未确认。请先在原卡片核对工单，再继续计划。",
             Self::TimedOut => "等待工单结果超时。请先核对已有工单，再发送“继续执行计划”。",
+            Self::Interrupted => {
+                "节点重启中断了计划，后续步骤不会自动派发。请先核对已有工单，再发送“继续执行计划”。"
+            }
         }
     }
 }

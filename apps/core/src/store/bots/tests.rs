@@ -591,3 +591,325 @@ fn imported_turns_project_replicate_dedup_and_preserve_history_without_side_effe
     assert!(second.running_ticket_ids()?.is_empty());
     Ok(())
 }
+
+fn draft(target: &LocalIdentity, depends_on: Vec<usize>) -> TicketDraft {
+    TicketDraft {
+        depends_on,
+        title: "Compile".into(),
+        prompt: "build".into(),
+        cwd: "/project".into(),
+        target_node: Some(target.device_id().unwrap()),
+        agent: "codex".into(),
+        model: None,
+    }
+}
+
+fn answer(
+    store: &mut Store,
+    id: &LocalIdentity,
+    net: &str,
+    bot: &str,
+    key: &str,
+    drafts: Vec<TicketDraft>,
+) -> Result<String> {
+    let turn = turn_id_for(&id.device_id()?, bot, key);
+    store.append_bot(
+        id,
+        net,
+        BotRecord::Reply {
+            replaces: None,
+            bot_id: bot.into(),
+            turn_id: turn.clone(),
+            text: format!("answer {key}"),
+            failed: false,
+            drafts,
+        },
+    )?;
+    Ok(turn)
+}
+
+fn act(
+    store: &mut Store,
+    id: &LocalIdentity,
+    net: &str,
+    bot: &str,
+    key: &str,
+    work: BotWork,
+) -> Result<String> {
+    store.append_bot(
+        id,
+        net,
+        BotRecord::Question {
+            position: 0,
+            request: BotSendRequest {
+                work: Some(work),
+                bot_id: bot.into(),
+                content: key.into(),
+                call_ref: key.into(),
+                intent: BotIntent::Chat,
+            },
+        },
+    )?;
+    Ok(turn_id_for(&id.device_id()?, bot, key))
+}
+
+/// Decides on `a` and creates the ticket on `b`, returning its id.
+fn dispatch(p: &mut Pair, proposal: &str, call_ref: String, draft: TicketDraft) -> Result<String> {
+    p.first.append_bot(
+        &p.a,
+        &p.network,
+        BotRecord::Decision {
+            request: BotDecideRequest {
+                bot_id: p.bot.clone(),
+                proposal_id: proposal.into(),
+                call_ref,
+                decision: BotDecision::Dispatch,
+                draft: Some(draft.clone()),
+            },
+        },
+    )?;
+    let call_ref = dispatch_ref(proposal);
+    let target = p.b.device_id()?;
+    let ticket_id = ticket_id_for(&target, &call_ref);
+    p.second.append_entry(
+        &p.b,
+        &p.network,
+        EntryBody::TicketCreated {
+            ticket_id: ticket_id.clone(),
+            call_ref,
+            title: draft.title,
+            prompt: draft.prompt,
+            target_node: target,
+            dispatcher: p.a.device_id()?,
+            agent: draft.agent,
+            model: None,
+            effort: None,
+            cwd: draft.cwd,
+            isolation: None,
+        },
+    )?;
+    pull(p)?;
+    Ok(ticket_id)
+}
+
+fn pull(p: &mut Pair) -> Result<()> {
+    let entries = p
+        .second
+        .ticket_entries_from(&p.network, &p.b.device_id()?, 1, 64)?;
+    p.first.ingest_ticket_entries(&p.network, &entries)?;
+    Ok(())
+}
+
+fn complete(p: &mut Pair, ticket_id: &str, finished_at_ms: i64) -> Result<()> {
+    p.second.append_entry(
+        &p.b,
+        &p.network,
+        EntryBody::TicketFinished {
+            ticket_id: ticket_id.into(),
+            outcome: TicketOutcome::Completed,
+            result_text: "ok".into(),
+            failure_reason: None,
+            failure_kind: None,
+            finished_at_ms,
+        },
+    )?;
+    pull(p)
+}
+
+fn order(p: &Pair) -> Result<Vec<String>> {
+    Ok(p.first
+        .bot_thread(&p.network, &get(&p.bot))?
+        .messages
+        .into_iter()
+        .filter(|m| m.role != BotRole::User)
+        .map(|m| m.message_id)
+        .collect())
+}
+
+#[test]
+fn reports_follow_the_actions_that_caused_them_despite_clock_skew() -> Result<()> {
+    let mut p = pair()?;
+    let revision = p.first.bot_profile(&p.network, &p.bot)?.0.revision;
+    let steps = vec![draft(&p.b, vec![]), draft(&p.b, vec![1])];
+    p.first
+        .append_bot(&p.a, &p.network, question(&p.bot, "draft"))?;
+    let origin = answer(
+        &mut p.first,
+        &p.a,
+        &p.network,
+        &p.bot,
+        "draft",
+        steps.clone(),
+    )?;
+    let (one, two) = (proposal_id_for(&origin, 0), proposal_id_for(&origin, 1));
+
+    let run = BotWork::RunPlan {
+        proposal_id: one.clone(),
+        revision: revision.clone(),
+    };
+    act(&mut p.first, &p.a, &p.network, &p.bot, "run", run)?;
+    let run = answer(&mut p.first, &p.a, &p.network, &p.bot, "run", vec![])?;
+    let first = dispatch(&mut p, &one, format!("plan-{one}"), steps[0].clone())?;
+    complete(&mut p, &first, 1)?;
+    assert_eq!(
+        order(&p)?,
+        [
+            format!("reply-{origin}"),
+            format!("reply-{run}"),
+            format!("report-{first}")
+        ]
+    );
+
+    let confirm = BotWork::Confirm {
+        proposal_id: two.clone(),
+        revision: revision.clone(),
+    };
+    let confirm = act(&mut p.first, &p.a, &p.network, &p.bot, "confirm", confirm)?;
+    let second = dispatch(&mut p, &two, format!("review-{confirm}"), steps[1].clone())?;
+    answer(&mut p.first, &p.a, &p.network, &p.bot, "confirm", vec![])?;
+    let cancel = BotWork::Cancel {
+        ticket_id: second.clone(),
+        revision,
+    };
+    act(&mut p.first, &p.a, &p.network, &p.bot, "cancel", cancel)?;
+    let cancel = answer(&mut p.first, &p.a, &p.network, &p.bot, "cancel", vec![])?;
+    p.second.append_entry(
+        &p.b,
+        &p.network,
+        EntryBody::TicketCancelled {
+            ticket_id: second.clone(),
+            cancelled_by: p.a.device_id()?,
+            reason: None,
+            cancelled_at_ms: 2,
+        },
+    )?;
+    pull(&mut p)?;
+    assert_eq!(
+        order(&p)?,
+        [
+            format!("reply-{origin}"),
+            format!("reply-{run}"),
+            format!("report-{first}"),
+            format!("reply-{confirm}"),
+            format!("reply-{cancel}"),
+            format!("report-{second}"),
+        ]
+    );
+    Ok(())
+}
+
+#[test]
+fn reports_sit_at_their_finish_time_and_stay_on_their_page() -> Result<()> {
+    let mut p = pair()?;
+    let card = draft(&p.b, vec![]);
+    p.first
+        .append_bot(&p.a, &p.network, question(&p.bot, "draft"))?;
+    let origin = answer(
+        &mut p.first,
+        &p.a,
+        &p.network,
+        &p.bot,
+        "draft",
+        vec![card.clone()],
+    )?;
+    let proposal = proposal_id_for(&origin, 0);
+    let ticket = dispatch(&mut p, &proposal, "button".into(), card)?;
+    let mut later = Vec::new();
+    for key in ["before", "after"] {
+        p.first
+            .append_bot(&p.a, &p.network, question(&p.bot, key))?;
+        later.push(answer(&mut p.first, &p.a, &p.network, &p.bot, key, vec![])?);
+    }
+    let now = crate::clock::now_ms();
+    p.first.connection.execute(
+        "UPDATE bot_turns SET created_at_ms=? WHERE turn_id=?",
+        params![now + 60_000, later[1]],
+    )?;
+    complete(&mut p, &ticket, now + 30_000)?;
+    assert_eq!(
+        order(&p)?,
+        [
+            format!("reply-{origin}"),
+            format!("reply-{}", later[0]),
+            format!("report-{ticket}"),
+            format!("reply-{}", later[1]),
+        ]
+    );
+    let mut req = get(&p.bot);
+    req.limit = Some(2);
+    let newest = p.first.bot_thread(&p.network, &req)?;
+    assert_eq!(newest.messages.len(), 4);
+    req.before = newest.next_before;
+    let oldest = p.first.bot_thread(&p.network, &req)?;
+    assert_eq!(oldest.messages[2].message_id, format!("report-{ticket}"));
+    Ok(())
+}
+
+#[test]
+fn restart_reports_an_interrupted_plan_once_without_resuming() -> Result<()> {
+    let mut p = pair()?;
+    let revision = p.first.bot_profile(&p.network, &p.bot)?.0.revision;
+    let steps = vec![draft(&p.b, vec![]), draft(&p.b, vec![1])];
+    p.first
+        .append_bot(&p.a, &p.network, question(&p.bot, "draft"))?;
+    let origin = answer(
+        &mut p.first,
+        &p.a,
+        &p.network,
+        &p.bot,
+        "draft",
+        steps.clone(),
+    )?;
+    let one = proposal_id_for(&origin, 0);
+    let run = BotWork::RunPlan {
+        proposal_id: one.clone(),
+        revision,
+    };
+    let run = act(&mut p.first, &p.a, &p.network, &p.bot, "run", run)?;
+    p.first
+        .mark_active_plan(&p.network, &p.bot, &run, &origin)?;
+    answer(&mut p.first, &p.a, &p.network, &p.bot, "run", vec![])?;
+    let ticket = dispatch(&mut p, &one, format!("plan-{one}"), steps[0].clone())?;
+    complete(&mut p, &ticket, 1)?;
+
+    let heads = p.first.ticket_heads(&p.network)?;
+    p.first.reconcile_bot_turns(&p.a, &p.network)?;
+    p.first.reconcile_bot_turns(&p.a, &p.network)?;
+    let author = p.a.device_id()?;
+    assert_eq!(
+        p.first.ticket_heads(&p.network)?[&author].0,
+        heads[&author].0 + 1
+    );
+    let thread = p.first.bot_thread(&p.network, &get(&p.bot))?;
+    let notice = thread
+        .messages
+        .iter()
+        .find(|m| m.message_id == format!("reply-{run}"))
+        .context("missing notice")?;
+    assert_eq!(notice.content, PlanPause::Interrupted.message());
+    assert_eq!(
+        thread.messages[1].proposals[1].state,
+        ProposalState::Pending
+    );
+
+    // A plan with nothing left to dispatch needs no notice.
+    p.first.append_bot(
+        &p.a,
+        &p.network,
+        BotRecord::Decision {
+            request: BotDecideRequest {
+                bot_id: p.bot.clone(),
+                proposal_id: proposal_id_for(&origin, 1),
+                call_ref: "drop".into(),
+                decision: BotDecision::Dismiss,
+                draft: None,
+            },
+        },
+    )?;
+    p.first
+        .mark_active_plan(&p.network, &p.bot, &origin, &origin)?;
+    let heads = p.first.ticket_heads(&p.network)?;
+    p.first.reconcile_bot_turns(&p.a, &p.network)?;
+    assert_eq!(p.first.ticket_heads(&p.network)?, heads);
+    Ok(())
+}

@@ -1841,11 +1841,36 @@ fn merge_turn_group(existing: &TurnGroup, incoming: TurnGroup) -> TurnGroup {
     }
 }
 
+fn is_report(message: &BotMessage) -> bool {
+    message.message_id.starts_with("report-")
+}
+
+/// Flattens turns and carries each report forward past turns that began before its ticket
+/// ended. Core orders reports inside one page; this extends that order across merged pages.
+/// A report seen in two turns is kept once, at its later position.
 fn flatten_turns(orphans: Vec<BotMessage>, turns: Vec<TurnGroup>) -> Vec<BotMessage> {
-    let mut out = orphans;
-    for turn in turns {
-        out.extend(turn.messages);
+    let mut last_seen = BTreeMap::new();
+    for (i, turn) in turns.iter().enumerate() {
+        for message in turn.messages.iter().filter(|m| is_report(m)) {
+            last_seen.insert(message.message_id.clone(), i);
+        }
     }
+    let mut out = orphans;
+    let mut carried: Vec<BotMessage> = Vec::new();
+    for (i, turn) in turns.into_iter().enumerate() {
+        carried.sort_by_key(|m| m.created_at_ms);
+        let due = carried.partition_point(|m| m.created_at_ms < turn.created_at_ms);
+        out.extend(carried.drain(..due));
+        for message in turn.messages {
+            if !is_report(&message) {
+                out.push(message);
+            } else if last_seen.get(&message.message_id) == Some(&i) {
+                carried.push(message);
+            }
+        }
+    }
+    carried.sort_by_key(|m| m.created_at_ms);
+    out.extend(carried);
     out
 }
 
@@ -1875,9 +1900,20 @@ fn merge_orphan_messages(existing: &[BotMessage], incoming: Vec<BotMessage>) -> 
     out
 }
 
+/// Copy for a definite refusal to create or dispatch a ticket.
+pub fn ticket_rejection_message(refusal: &str) -> &'static str {
+    // Sent by Core only when the target was not reached and nothing was created.
+    const TARGET_UNREACHABLE: &str = "无法连接目标节点，工单未创建。请确认该节点在线后重试。";
+    if refusal == TARGET_UNREACHABLE {
+        TARGET_UNREACHABLE
+    } else {
+        "工单创建失败。"
+    }
+}
+
 /// Merges a fetched `BotThread` page with existing client state using turn-grouped semantics so
-/// terminal ticket reports (`report-*`) remain attached to their originating turn regardless of
-/// `finished_at_ms`, older loaded pages can be patched in-place without corrupting `next_before`,
+/// terminal ticket reports (`report-*`) are neither lost nor repeated, older loaded pages can be
+/// patched in-place without corrupting `next_before`,
 /// and lagging replica reads never downgrade fresher profiles, messages, or proposal states.
 pub fn merge_bot_thread_with_mode(
     existing: Option<&BotThread>,
@@ -2231,7 +2267,7 @@ pub fn turn_ids_in_thread(thread: &BotThread) -> HashSet<String> {
 }
 
 fn turn_needs_older_refresh(turn: &TurnGroup, targets: &OlderRefreshTargets) -> bool {
-    if turn.messages.len() == 1 && turn.messages[0].role == BotRole::User {
+    if turn.messages[0].role == BotRole::User && turn.messages[1..].iter().all(is_report) {
         return true;
     }
     turn.messages
@@ -2997,14 +3033,9 @@ mod tests {
             },
         );
 
-        // Verify report-tkt-old-3 sits immediately after reply-turn-003 (not misplaced at the end).
-        let reply_idx = thread
-            .messages
-            .iter()
-            .position(|m| m.message_id == "reply-turn-003")
-            .unwrap();
+        // The ticket ended after every loaded turn, so its report closes the thread.
         assert_eq!(
-            thread.messages[reply_idx + 1].message_id,
+            thread.messages.last().unwrap().message_id,
             "report-tkt-old-3"
         );
         assert_eq!(
@@ -3016,7 +3047,7 @@ mod tests {
             1
         );
 
-        // A subsequent latest-page refresh must keep report-tkt-old-3 inside turn-003 without duplicating it.
+        // A subsequent latest-page refresh must keep report-tkt-old-3 without duplicating it.
         let latest_again = BotThread {
             bot,
             messages: (8..40).flat_map(|i| make_turn(i, None, None)).collect(),
@@ -3024,13 +3055,8 @@ mod tests {
             pending: None,
         };
         thread = merge_bot_thread_with_mode(Some(&thread), latest_again, ThreadMergeMode::Latest);
-        let reply_idx_after = thread
-            .messages
-            .iter()
-            .position(|m| m.message_id == "reply-turn-003")
-            .unwrap();
         assert_eq!(
-            thread.messages[reply_idx_after + 1].message_id,
+            thread.messages.last().unwrap().message_id,
             "report-tkt-old-3"
         );
         assert_eq!(
@@ -3045,6 +3071,68 @@ mod tests {
         // Polling stops once the older proposal's ticket is terminal.
         desktop_state.bot_threads.insert("bot-1".into(), thread);
         assert!(!should_poll_active(&desktop_state));
+    }
+
+    #[test]
+    fn reports_keep_their_place_in_time_across_merges() {
+        let message = |id: &str, role: BotRole, created_at_ms: i64| BotMessage {
+            call_ref: None,
+            message_id: id.into(),
+            role,
+            content: id.into(),
+            created_at_ms,
+            proposals: vec![],
+        };
+        let turn = |id: &str, ts: i64| {
+            vec![
+                message(id, BotRole::User, ts),
+                message(&format!("reply-{id}"), BotRole::Assistant, ts + 1),
+            ]
+        };
+        let thread = |messages: Vec<BotMessage>| BotThread {
+            bot: sample_bot("bot-1", "Ops Bot", "rev-1", 1000),
+            messages,
+            next_before: None,
+            pending: None,
+        };
+        let ids = |t: &BotThread| -> Vec<String> {
+            t.messages.iter().map(|m| m.message_id.clone()).collect()
+        };
+        let report = message("report-a", BotRole::Assistant, 250);
+        let expected = [
+            "t1", "reply-t1", "t2", "reply-t2", "report-a", "t3", "reply-t3",
+        ];
+
+        // An older page ends before the report's time.
+        let older = thread([turn("t1", 100), vec![report.clone()]].concat());
+        let newer = thread([turn("t2", 200), turn("t3", 300)].concat());
+        let merged = merge_bot_thread(Some(&newer), older.clone(), true);
+        assert_eq!(ids(&merged), expected);
+        let patched = merge_bot_thread_with_mode(
+            Some(&merged),
+            older,
+            ThreadMergeMode::PatchOlderPage {
+                before_turn_id: "t2".into(),
+            },
+        );
+        assert_eq!(ids(&patched), expected);
+
+        // A position Core chose against the clocks is kept, and a moved report appears once.
+        let early = message("report-b", BotRole::Assistant, 5);
+        let before = thread([turn("t1", 100), vec![early.clone()], turn("t2", 200)].concat());
+        let after = thread([turn("t1", 100), turn("t2", 200), vec![early]].concat());
+        let merged = merge_bot_thread(Some(&before), after.clone(), false);
+        assert_eq!(ids(&merged), ids(&after));
+    }
+
+    #[test]
+    fn only_an_unreachable_target_replaces_the_generic_rejection() {
+        let unreachable = "无法连接目标节点，工单未创建。请确认该节点在线后重试。";
+        assert_eq!(ticket_rejection_message(unreachable), unreachable);
+        assert_eq!(
+            ticket_rejection_message("invalid ticket title"),
+            "工单创建失败。"
+        );
     }
 
     #[test]

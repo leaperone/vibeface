@@ -548,9 +548,84 @@ impl Store {
                 },
             )?;
         }
+        self.reconcile_active_plans(identity, network)?;
         Ok(count)
     }
+
+    /// Remembers locally that this Node is advancing a plan. The marker only lets the next
+    /// start report an interruption; nothing is ever resumed from it.
+    pub(crate) fn mark_active_plan(
+        &self,
+        network: &str,
+        bot: &str,
+        turn: &str,
+        plan: &str,
+    ) -> Result<()> {
+        self.connection.execute(
+            "INSERT OR REPLACE INTO identity_meta(key,value) VALUES(?,?)",
+            params![
+                format!("{ACTIVE_PLAN}{network}:{turn}"),
+                serde_json::to_string(&(bot, turn, plan))?
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub(crate) fn clear_active_plan(&self, network: &str, turn: &str) -> Result<()> {
+        self.connection.execute(
+            "DELETE FROM identity_meta WHERE key=?",
+            [format!("{ACTIVE_PLAN}{network}:{turn}")],
+        )?;
+        Ok(())
+    }
+
+    /// Runs once at startup, after `reconcile_bot_turns`.
+    fn reconcile_active_plans(&mut self, identity: &LocalIdentity, network: &str) -> Result<()> {
+        let prefix = format!("{ACTIVE_PLAN}{network}:");
+        let marked = {
+            let mut stmt = self
+                .connection
+                .prepare("SELECT value FROM identity_meta WHERE substr(key,1,length(?1))=?1")?;
+            stmt.query_map([&prefix], |r| r.get::<_, String>(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?
+        };
+        let author = identity.device_id()?;
+        for value in marked {
+            let (bot_id, turn_id, plan): (String, String, String) = serde_json::from_str(&value)?;
+            let reply: Option<String> = self
+                .connection
+                .query_row(
+                    "SELECT reply FROM bot_turns WHERE network_id=? AND bot_id=? AND turn_id=? AND author=? AND failed=0",
+                    params![network, bot_id, turn_id, author],
+                    |r| r.get(0),
+                )
+                .optional()?
+                .flatten();
+            let cards = self.bot_plan(network, &bot_id, &plan)?;
+            let pending = cards.iter().any(|c| c.state == ProposalState::Pending);
+            if pending && reply.is_some_and(|text| text != PlanPause::Interrupted.message()) {
+                let reason = if cards.iter().any(|c| c.state == ProposalState::Dispatching) {
+                    PlanPause::Unknown
+                } else {
+                    PlanPause::Interrupted
+                };
+                self.append_bot(
+                    identity,
+                    network,
+                    BotRecord::PlanPaused {
+                        bot_id,
+                        turn_id: turn_id.clone(),
+                        reason,
+                    },
+                )?;
+            }
+            self.clear_active_plan(network, &turn_id)?;
+        }
+        Ok(())
+    }
 }
+
+const ACTIVE_PLAN: &str = "active_plan:";
 
 impl Store {
     pub(crate) fn bot_thread(&self, network: &str, req: &BotGetRequest) -> Result<BotThread> {
@@ -587,8 +662,10 @@ impl Store {
                 created_at_ms: row.get(2)?,
                 proposals: vec![],
             }];
+            let mut reports = Vec::new();
             if let Some(text) = row.get::<_, Option<String>>(3)? {
-                let (proposals, reports) = self.bot_cards(network, bot, &id)?;
+                let proposals;
+                (proposals, reports) = self.bot_cards(network, bot, &id)?;
                 messages.push(BotMessage {
                     call_ref: None,
                     message_id: format!("reply-{id}"),
@@ -601,17 +678,17 @@ impl Store {
                     created_at_ms: row.get(5)?,
                     proposals,
                 });
-                messages.extend(reports);
             }
-            consumed += serde_json::to_vec(&messages)?.len();
+            consumed += serde_json::to_vec(&messages)?.len() + serde_json::to_vec(&reports)?.len();
             if !groups.is_empty() && (groups.len() == limit || consumed > 640 * 1024) {
                 next_before = groups
                     .last()
-                    .map(|(id, _): &(String, Vec<BotMessage>)| id.clone());
+                    .map(|turn: &order::Turn| turn.messages[0].message_id.clone());
                 break;
             }
-            groups.push((id, messages));
+            groups.push(order::Turn { messages, reports });
         }
+        groups.reverse();
         let pending = self
             .connection
             .query_row(
@@ -623,11 +700,7 @@ impl Store {
             .optional()?;
         Ok(BotThread {
             bot: profile,
-            messages: groups
-                .into_iter()
-                .rev()
-                .flat_map(|(_, items)| items)
-                .collect(),
+            messages: self.order_reports(network, bot, groups)?,
             next_before,
             pending,
         })
@@ -724,6 +797,8 @@ fn ticket_report(detail: &TicketDetail) -> BotMessage {
         proposals: vec![],
     }
 }
+
+mod order;
 
 #[cfg(test)]
 mod tests;

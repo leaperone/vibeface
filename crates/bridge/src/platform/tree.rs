@@ -454,3 +454,68 @@ pub fn names_program(member: &str, program: &Path) -> bool {
     };
     member.contains(name.as_ref())
 }
+
+/// A process tree that ends together with the Node that started it, even when the Node is
+/// killed outright.
+///
+/// On Unix a guard leads a new process group and waits on a pipe only this Node holds. When
+/// the pipe closes, the guard ends its own group, so no recorded identifier is ever signalled.
+/// The guard stays unreaped until this value is dropped, which keeps the group identifier
+/// from being reused. Windows job objects already end with their owner.
+pub struct BoundTree {
+    #[cfg(unix)]
+    guard: std::process::Child,
+    #[cfg(windows)]
+    tree: Tree,
+}
+
+impl BoundTree {
+    pub fn spawn(
+        #[cfg_attr(windows, allow(unused_mut))] mut command: std::process::Command,
+        key: &str,
+    ) -> Result<(Self, tokio::process::Child)> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt as _;
+            use std::process::Stdio;
+            let _ = key;
+            // `kill 0` signals the caller's own process group.
+            let guard = std::process::Command::new("/bin/sh")
+                .args(["-c", "read -r _; kill -s KILL 0"])
+                .env_clear()
+                .current_dir("/")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .process_group(0)
+                .spawn()
+                .context("start the process group guard")?;
+            command.process_group(guard.id() as i32);
+            let tree = Self { guard };
+            let child = tokio::process::Command::from(command)
+                .kill_on_drop(true)
+                .spawn()?;
+            Ok((tree, child))
+        }
+        #[cfg(windows)]
+        {
+            let (tree, child) = Tree::spawn(command, key, true)?;
+            Ok((Self { tree }, child))
+        }
+    }
+
+    pub fn kill(&mut self) {
+        #[cfg(unix)]
+        signal_group(self.guard.id() as i32, libc::SIGKILL);
+        #[cfg(windows)]
+        self.tree.kill();
+    }
+}
+
+impl Drop for BoundTree {
+    fn drop(&mut self) {
+        self.kill();
+        #[cfg(unix)]
+        let _ = self.guard.wait();
+    }
+}

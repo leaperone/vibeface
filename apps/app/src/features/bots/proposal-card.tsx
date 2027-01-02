@@ -226,7 +226,7 @@ export function ProposalCard({
       setTicketActionBusy(true)
       setTicketActionError(null)
       try {
-        await cancelTicket(rpc, ticket.ticket_id, 'cancelled from bot chat')
+        await cancelTicket(rpc, ticket.ticket_id)
         if (
           seq !== cancelSeqRef.current ||
           activeNetworkRef.current !== startNetwork ||

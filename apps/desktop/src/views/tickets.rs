@@ -319,11 +319,7 @@ impl Desktop {
                         .w_auto()
                         .disabled(!self.state.connected || cancel_busy || cancel_uncertain)
                         .on_click(cx.listener(move |this, _, _, cx| {
-                            this.cancel_ticket(
-                                tid_cancel.clone(),
-                                Some("cancelled from desktop".into()),
-                                cx,
-                            );
+                            this.cancel_ticket(tid_cancel.clone(), None, cx);
                         })),
                 );
             } else if can_retry_ticket(d.state) {

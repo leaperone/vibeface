@@ -237,7 +237,7 @@ export function MobileProposalCard({
       setTicketBusy(true)
       setTicketError(null)
       try {
-        await cancelTicket(rpc, ticket.ticket_id, 'cancelled from mobile bot chat')
+        await cancelTicket(rpc, ticket.ticket_id)
         if (
           seq !== cancelSeqRef.current ||
           activeNetworkRef.current !== startNetwork ||

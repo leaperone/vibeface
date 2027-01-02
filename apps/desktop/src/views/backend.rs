@@ -16,7 +16,8 @@ use crate::{
         merge_bot_list, merge_bot_profile, merge_bot_thread_with_mode, next_older_refresh_cursor,
         reconcile_bot_create_match, reconcile_bot_decide_match, reconcile_bot_send_match,
         reconcile_bot_update_match, reconcile_proposal_writes, reconcile_ticket_match, short_id,
-        should_poll_active, turn_ids_in_thread, validate_direct_text, validate_https_endpoint,
+        should_poll_active, ticket_rejection_message, turn_ids_in_thread, validate_direct_text,
+        validate_https_endpoint,
     },
 };
 use anyhow::{Context, Result, ensure};
@@ -784,6 +785,10 @@ impl Backend {
         {
             self.state.pending_joins = requests;
         }
+        // Core pushes a change when a member Node goes offline or returns.
+        if !from_poll && let Ok(nodes) = client.nodes().await {
+            self.state.nodes = nodes;
+        }
         let _ = self.refresh_bots_read_only(&client).await;
         if let Some(bot_id) = self.state.selected_bot_id.clone() {
             let targets = if from_poll {
@@ -1270,7 +1275,7 @@ impl Backend {
                         let err = if is_refused
                             && req.decision == vibeface_client::BotDecision::Dispatch
                         {
-                            anyhow::anyhow!("工单创建失败。")
+                            anyhow::anyhow!(ticket_rejection_message(&err.to_string()))
                         } else {
                             err
                         };
@@ -1310,7 +1315,7 @@ impl Backend {
                     Err(err) => {
                         let is_refused = err.downcast_ref::<Refused>().is_some();
                         let err = if is_refused {
-                            anyhow::anyhow!("工单创建失败。")
+                            anyhow::anyhow!(ticket_rejection_message(&err.to_string()))
                         } else {
                             err
                         };
@@ -1354,6 +1359,11 @@ impl Backend {
                     }
                     Err(err) => {
                         let is_refused = err.downcast_ref::<Refused>().is_some();
+                        let err = if is_refused {
+                            anyhow::anyhow!(ticket_rejection_message(&err.to_string()))
+                        } else {
+                            err
+                        };
                         finish_write_err(
                             &mut self.state.writes,
                             key,

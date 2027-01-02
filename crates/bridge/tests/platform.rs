@@ -628,3 +628,85 @@ fn an_inherited_acl_is_not_a_protected_private_file() -> Result<()> {
     std::fs::remove_dir_all(directory)?;
     Ok(())
 }
+
+#[cfg(unix)]
+fn process_alive(pid: &str) -> bool {
+    let output = Command::new("/bin/ps")
+        .args(["-o", "stat=", "-p", pid])
+        .output()
+        .expect("inspect a process");
+    let state = String::from_utf8_lossy(&output.stdout);
+    let state = state.trim();
+    !state.is_empty() && !state.starts_with('Z')
+}
+
+#[cfg(unix)]
+#[test]
+fn a_bound_tree_ends_with_its_killed_owner() -> Result<()> {
+    use std::os::unix::process::CommandExt as _;
+    const OWNER: &str = "VIBEFACE_TEST_BOUND_OWNER";
+    // The same test, started again, plays the Node that is killed.
+    if let Some(directory) = std::env::var_os(OWNER) {
+        let mut command = Command::new("/bin/sh");
+        command.current_dir(directory).args([
+            "-c",
+            "sleep 120 & echo $$ $! > pids.tmp; mv pids.tmp pids; wait",
+        ]);
+        tokio::runtime::Runtime::new()?.block_on(async {
+            let (_tree, mut child) = tree::BoundTree::spawn(command, "bound-owner")?;
+            child.wait().await?;
+            Ok::<_, anyhow::Error>(())
+        })?;
+        return Ok(());
+    }
+    let directory = scratch("bound");
+    let mut bystander = long_lived().process_group(0).spawn()?;
+    let mut owner = Command::new(std::env::current_exe()?)
+        .args(["--exact", "a_bound_tree_ends_with_its_killed_owner"])
+        .env(OWNER, &directory)
+        .stdout(std::process::Stdio::null())
+        .spawn()?;
+    let record = directory.join("pids");
+    eventually("the bound tree to start", || record.exists());
+    let pids: Vec<String> = std::fs::read_to_string(&record)?
+        .split_whitespace()
+        .map(str::to_owned)
+        .collect();
+    assert_eq!(pids.len(), 2);
+    assert!(pids.iter().all(|pid| process_alive(pid)));
+
+    owner.kill()?;
+    owner.wait()?;
+    eventually("the whole bound tree to end", || {
+        !pids.iter().any(|pid| process_alive(pid))
+    });
+    assert!(
+        bystander.try_wait()?.is_none(),
+        "other groups are untouched"
+    );
+    bystander.kill()?;
+    bystander.wait()?;
+    std::fs::remove_dir_all(directory)?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn dropping_a_bound_tree_ends_it_and_keeps_spawn_errors() -> Result<()> {
+    let (tree, mut child) = tree::BoundTree::spawn(long_lived(), "bound-drop")?;
+    drop(tree);
+    tokio::time::timeout(Duration::from_secs(10), child.wait()).await??;
+
+    let missing = tree::BoundTree::spawn(
+        Command::new("/nonexistent/vibeface-program"),
+        "bound-missing",
+    )
+    .err()
+    .expect("a missing program cannot start");
+    assert_eq!(
+        missing
+            .downcast_ref::<std::io::Error>()
+            .map(std::io::Error::kind),
+        Some(std::io::ErrorKind::NotFound)
+    );
+    Ok(())
+}

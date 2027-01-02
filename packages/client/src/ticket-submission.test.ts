@@ -786,3 +786,19 @@ test('web and mobile ticket screens do not rewrite leftover submission copy', ()
     }
   }
 })
+
+test('an unreachable target node is explained for creation and retry', async () => {
+  const unreachable = '无法连接目标节点，工单未创建。请确认该节点在线后重试。'
+  const store = createTicketSubmissionStore({ callRefFactory: () => 'ref-away-1' })
+  const scope = createTicketScope('net-1')
+  const conn = makeConnection('net-1', 1, async () => {
+    throw Object.assign(new Error(unreachable), { responded: true })
+  })
+  const input = { title: 'Build', prompt: 'p', cwd: '/repo', target_node: 'node-b', agent: 'codex' }
+  assert.deepEqual(await store.submit(scope, conn.connection, input), { outcome: 'rejected', error: unreachable })
+  assert.deepEqual(
+    await store.submit(scope, conn.connection, input, { actionLabel: '重试工单' }),
+    { outcome: 'rejected', error: unreachable },
+  )
+  assert.equal(store.getEntry(scope).kind, 'idle')
+})

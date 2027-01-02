@@ -15,7 +15,7 @@ use tokio::{
     io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
     sync::watch,
 };
-use vibeface_bridge::platform::tree::Tree;
+use vibeface_bridge::platform::tree::BoundTree;
 
 #[cfg(test)]
 mod tests;
@@ -61,7 +61,7 @@ impl ExecutionPurpose {
     const fn cancelled_message(self) -> &'static str {
         match self {
             Self::ConversationalChat => "chat cancelled",
-            Self::PrivilegedTicket => "ticket cancelled",
+            Self::PrivilegedTicket => crate::store::tickets::USER_CANCELLED,
         }
     }
 }
@@ -263,16 +263,10 @@ fn prepare_std_command(
     cmd
 }
 
-struct KillTreeOnDrop(Tree);
+struct KillTreeOnDrop(BoundTree);
 
 impl KillTreeOnDrop {
     fn kill(&mut self) {
-        self.0.kill();
-    }
-}
-
-impl Drop for KillTreeOnDrop {
-    fn drop(&mut self) {
         self.0.kill();
     }
 }
@@ -282,7 +276,7 @@ fn spawn_tree(
     label: &str,
 ) -> Result<(KillTreeOnDrop, tokio::process::Child)> {
     let key = format!("vf-ticket-{label}-{}", uuid::Uuid::new_v4());
-    let (tree, child) = Tree::spawn(cmd, &key, true).map_err(|error| {
+    let (tree, child) = BoundTree::spawn(cmd, &key).map_err(|error| {
         if error
             .downcast_ref::<std::io::Error>()
             .is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound)

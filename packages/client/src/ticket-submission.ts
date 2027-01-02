@@ -9,6 +9,7 @@ import {
   createCallRef,
   isBotAgent,
   isUncertainWriteError,
+  ticketRejectionMessage,
   validateCallRef,
   validateDispatchDraft,
 } from './bots.ts'
@@ -488,7 +489,7 @@ export function createTicketSubmissionStore(
       const error = botErrorMessage(err, actionLabel)
       if (!isUncertainTicketWriteError(err)) {
         setEntry(key, null)
-        return { outcome: 'rejected', error: actionLabel === ticketCopy.createTicket ? '工单创建失败。' : '工单派发失败。' }
+        return { outcome: 'rejected', error: ticketRejectionMessage(err, actionLabel === ticketCopy.createTicket ? '工单创建失败。' : '工单派发失败。') }
       }
       const message = error + ticketCopy.needReconcile
       setEntry(key, { ...interrupted(attempt), reason: 'error', message })

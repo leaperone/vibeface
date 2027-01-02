@@ -14,6 +14,7 @@ import {
   proposalHasActiveWork,
   sendBotMessage,
   threadHasActiveWork,
+  ticketRejectionMessage,
   updateBot,
   type BotCreateInput,
   type BotDecideInput,
@@ -436,6 +437,34 @@ function mergeOrderedSlices(
   }
 }
 
+const isReport = (message: BotMessage) => message.message_id.startsWith('report-')
+
+/**
+ * Core orders reports inside each page. Across loaded pages, carry a report forward past
+ * turns that began before its ticket ended. Reports never move earlier than Core placed them.
+ */
+function orderReports(messages: BotMessage[]): BotMessage[] {
+  if (!messages.some(isReport)) return messages
+  const out: BotMessage[] = []
+  let carried: BotMessage[] = []
+  const settle = (until: number) => {
+    carried.sort((a, b) => a.created_at_ms - b.created_at_ms)
+    const due = carried.filter((m) => m.created_at_ms < until)
+    carried = carried.filter((m) => m.created_at_ms >= until)
+    out.push(...due)
+  }
+  for (const message of messages) {
+    if (isReport(message)) {
+      carried.push(message)
+      continue
+    }
+    if (message.role === 'user' && carried.length > 0) settle(message.created_at_ms)
+    out.push(message)
+  }
+  settle(Infinity)
+  return out
+}
+
 function assemblePaginationMessages(pagination: BotPaginationState): BotMessage[] {
   const slices: ThreadPageSlice[] = [...pagination.olderPages]
   if (pagination.tail) slices.push(pagination.tail)
@@ -455,7 +484,7 @@ function assemblePaginationMessages(pagination: BotPaginationState): BotMessage[
       unique.push(msg)
     }
   }
-  return unique
+  return orderReports(unique)
 }
 
 function applyDecidedProposalGuards(
@@ -786,6 +815,9 @@ export function createBotsStore(options: BotsStoreOptions = {}): BotsStore {
     const newestOlderIds = new Set(newestOlder.messages.map((m) => m.message_id))
     const slid = candidates.filter((m) => !newestOlderIds.has(m.message_id))
     if (slid.length === 0) return null
+    // A report placed after a turn that is still in the tail belongs with its proposal.
+    const slidReports = new Set(slid.flatMap((m) => m.proposals.map((p) => `report-${p.ticket_id ?? p.ticket?.ticket_id}`)))
+    slid.push(...prevTail.filter((m) => slidReports.has(m.message_id) && !slid.includes(m)))
     return {
       before: nextBefore,
       messages: slid,
@@ -2054,7 +2086,7 @@ export function createBotsStore(options: BotsStoreOptions = {}): BotsStore {
             pendingRequest: uncertain ? request : null,
             error: uncertain
               ? `${botErrorMessage(error, request.decision === 'dispatch' ? '派发工单' : '忽略提议')}请先刷新，查看草稿处理结果。`
-              : request.decision === 'dispatch' ? '工单创建失败。' : botErrorMessage(error, '忽略提议'),
+              : request.decision === 'dispatch' ? ticketRejectionMessage(error) : botErrorMessage(error, '忽略提议'),
             uncertain,
             reconciled: false,
             reconciling: false,

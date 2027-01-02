@@ -4,7 +4,11 @@ use super::{
     ticket_runner::{RunnerRequest, TicketLogContext, run_provider_oneshot},
 };
 use crate::{
-    clock::now_ms, model::*, net, providers::Provider, store::tickets::read_ticket_log_lines,
+    clock::now_ms,
+    model::*,
+    net,
+    providers::Provider,
+    store::tickets::{SHUTDOWN_CANCELLED, USER_CANCELLED, read_ticket_log_lines},
 };
 use anyhow::{Context as _, Result, bail, ensure};
 use futures_util::FutureExt as _;
@@ -178,6 +182,10 @@ fn ticket_write_reply(
         ))
 }
 
+/// Clients recognize this exact message and show it as written.
+pub(super) const TARGET_UNREACHABLE: &str =
+    "无法连接目标节点，工单未创建。请确认该节点在线后重试。";
+
 /// Leaves most of the Node's 15 second shutdown budget to the remaining steps.
 pub(super) const TICKET_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 const TERMINAL_RETRY_INITIAL: Duration = Duration::from_millis(200);
@@ -189,6 +197,8 @@ const MAX_TERMINAL_BODY_BYTES: usize = MAX_TICKET_ENTRY_BYTES - 4096;
 pub(super) struct TicketDrain {
     stopping: watch::Sender<bool>,
     inflight: Arc<RwLock<()>>,
+    /// Why an active ticket was first cancelled. Only changed under `active_tickets`.
+    cancels: std::sync::Mutex<std::collections::HashMap<String, String>>,
 }
 
 impl Default for TicketDrain {
@@ -196,6 +206,7 @@ impl Default for TicketDrain {
         Self {
             stopping: watch::channel(false).0,
             inflight: Arc::default(),
+            cancels: Default::default(),
         }
     }
 }
@@ -211,6 +222,10 @@ impl TicketDrain {
             )
             .into()),
         }
+    }
+
+    pub(super) fn is_stopping(&self) -> bool {
+        *self.stopping.borrow()
     }
 
     async fn stopped(&self) {
@@ -338,7 +353,8 @@ impl Runtime {
             });
             let reply = self
                 .peer_rpc_write_safe(network, &target, &mut payload)
-                .await?;
+                .await
+                .map_err(|error| self.explain_unreachable(network, &target, error))?;
             let receipt = ticket_write_reply(
                 reply,
                 &target,
@@ -512,16 +528,25 @@ impl Runtime {
 
             let finished_at_ms = now_ms();
             let (run_state, body, run_err) = match outcome {
-                Ok(res) if res.cancelled => (
-                    "cancelled",
-                    EntryBody::TicketCancelled {
-                        ticket_id: tid_bg.clone(),
-                        cancelled_by: local_id.clone(),
-                        reason: res.error.clone(),
-                        cancelled_at_ms: finished_at_ms,
-                    },
-                    res.error,
-                ),
+                Ok(res) if res.cancelled => {
+                    let reason = node
+                        .ticket_drain
+                        .cancels
+                        .lock()
+                        .expect("ticket cancels")
+                        .remove(&tid_bg)
+                        .unwrap_or_else(|| SHUTDOWN_CANCELLED.into());
+                    (
+                        "cancelled",
+                        EntryBody::TicketCancelled {
+                            ticket_id: tid_bg.clone(),
+                            cancelled_by: local_id.clone(),
+                            reason: Some(reason.clone()),
+                            cancelled_at_ms: finished_at_ms,
+                        },
+                        Some(reason),
+                    )
+                }
                 Ok(res) if res.error.is_none() => (
                     "finished",
                     EntryBody::TicketFinished {
@@ -597,10 +622,15 @@ impl Runtime {
             }
 
             let seq = node.record_terminal(&net_bg, fit_terminal_body(body)).await;
-            node.active_tickets
-                .lock()
-                .expect("active_tickets")
-                .remove(&tid_bg);
+            {
+                let mut active = node.active_tickets.lock().expect("active_tickets");
+                active.remove(&tid_bg);
+                node.ticket_drain
+                    .cancels
+                    .lock()
+                    .expect("ticket cancels")
+                    .remove(&tid_bg);
+            }
             drop(work);
             drop(inflight);
             if let Some(seq) = seq {
@@ -817,18 +847,29 @@ impl Runtime {
         ticket_id: &str,
         reason: Option<String>,
     ) -> Result<TicketDetail> {
+        let reason = reason
+            .filter(|reason| !reason.trim().is_empty())
+            .unwrap_or_else(|| USER_CANCELLED.into());
         if let Some(tx) = self
             .active_tickets
             .lock()
             .expect("active_tickets")
             .get(ticket_id)
         {
-            let _ = tx.send(true);
+            // The first cancellation, by a user or by shutdown, decides the recorded cause.
+            if !*tx.borrow() {
+                self.ticket_drain
+                    .cancels
+                    .lock()
+                    .expect("ticket cancels")
+                    .insert(ticket_id.to_owned(), reason);
+                let _ = tx.send(true);
+            }
         } else {
             let body = EntryBody::TicketCancelled {
                 ticket_id: ticket_id.to_owned(),
                 cancelled_by: cancelled_by.to_owned(),
-                reason,
+                reason: Some(reason),
                 cancelled_at_ms: now_ms(),
             };
             let id = self.identity.clone();
@@ -1027,7 +1068,7 @@ impl Runtime {
             "seq": seq,
         });
         for peer in peers.1 {
-            let _ = self
+            let sent = self
                 .peer_transport_request(
                     &peer,
                     net::SYNC,
@@ -1036,7 +1077,24 @@ impl Runtime {
                     std::convert::identity,
                 )
                 .await;
+            self.note_peer_reachability(network, &peer, sent.is_ok());
         }
+    }
+
+    /// Names a target that could not be reached before anything was sent. Refusals from the
+    /// target and unknown outcomes pass through unchanged.
+    pub(super) fn explain_unreachable(
+        &self,
+        network: &str,
+        target: &str,
+        error: anyhow::Error,
+    ) -> anyhow::Error {
+        if error.is::<vibeface_protocol::OutcomeUnknown>() || !net::Unanswered::is(&error) {
+            return error;
+        }
+        tracing::debug!(event = "ticket.target_unreachable", error = %format!("{error:#}"));
+        self.note_peer_reachability(network, target, false);
+        anyhow::anyhow!(TARGET_UNREACHABLE)
     }
 
     pub(super) async fn peer_rpc_readonly(
