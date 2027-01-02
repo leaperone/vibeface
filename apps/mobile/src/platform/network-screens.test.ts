@@ -87,7 +87,7 @@ test('switching networks while online erases without calling removed push method
 for (const file of ['app/settings.tsx', 'app/devices.tsx']) test(`${file} shows waiting join requests`, async () => {
   const started: string[] = []
   const device = member({ joins: [{ join_id: 'j1', invite_id: 'i1', status: 'pending', kind: 'client', name: '新手机' }], startApproval: async (id: string) => { started.push(id) } })
-  Object.assign(device.ready, { rpc: async () => ({ nodes: [] }) })
+  Object.assign(device.ready, { rpc: async () => ({ nodes: [] }), subscribe: () => () => {} })
   const page = open(file, device)
   assert.match(page.page(), /新手机 想加入/)
   assert.deepEqual(started, [])

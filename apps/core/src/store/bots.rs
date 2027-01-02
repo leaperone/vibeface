@@ -666,9 +666,15 @@ impl Store {
                 proposals: vec![],
             }];
             let mut reports = Vec::new();
-            if let Some(text) = row.get::<_, Option<String>>(3)? {
+            if let Some(mut text) = row.get::<_, Option<String>>(3)? {
                 let proposals;
                 (proposals, reports) = self.bot_cards(network, bot, &id)?;
+                // A remote step may fail after the interruption was recorded.
+                if text == PlanPause::Interrupted.message()
+                    && self.interrupted_plan_failed(network, bot, &id, &proposals)?
+                {
+                    text = PlanPause::Blocked.message().into();
+                }
                 messages.push(BotMessage {
                     call_ref: None,
                     message_id: format!("reply-{id}"),

@@ -948,3 +948,87 @@ fn restart_reports_a_plan_with_a_failed_step_as_stopped() -> Result<()> {
     assert_eq!(thread.messages[1].content, PlanPause::Blocked.message());
     Ok(())
 }
+
+#[test]
+fn an_interrupted_plan_reads_as_stopped_once_a_remote_step_fails() -> Result<()> {
+    for automatic in [false, true] {
+        let mut p = pair()?;
+        let revision = p.first.bot_profile(&p.network, &p.bot)?.0.revision;
+        let steps = vec![draft(&p.b, vec![]), draft(&p.b, vec![1])];
+        p.first
+            .append_bot(&p.a, &p.network, question(&p.bot, "draft"))?;
+        let origin = answer(
+            &mut p.first,
+            &p.a,
+            &p.network,
+            &p.bot,
+            "draft",
+            steps.clone(),
+        )?;
+        let one = proposal_id_for(&origin, 0);
+        let run = if automatic {
+            origin.clone()
+        } else {
+            let work = BotWork::RunPlan {
+                proposal_id: one.clone(),
+                revision,
+            };
+            act(&mut p.first, &p.a, &p.network, &p.bot, "run", work)?;
+            answer(&mut p.first, &p.a, &p.network, &p.bot, "run", vec![])?
+        };
+        p.first
+            .mark_active_plan(&p.network, &p.bot, &run, &origin)?;
+        let ticket = dispatch(&mut p, &one, format!("plan-{one}"), steps[0].clone())?;
+        p.first.reconcile_bot_turns(&p.a, &p.network)?;
+        let notice = |store: &Store, network: &str, bot: &str| -> Result<String> {
+            Ok(store
+                .bot_thread(network, &get(bot))?
+                .messages
+                .into_iter()
+                .find(|m| m.message_id == format!("reply-{run}"))
+                .context("missing notice")?
+                .content)
+        };
+        assert_eq!(
+            notice(&p.first, &p.network, &p.bot)?,
+            PlanPause::Interrupted.message()
+        );
+
+        p.second.append_entry(
+            &p.b,
+            &p.network,
+            EntryBody::TicketFinished {
+                ticket_id: ticket,
+                outcome: TicketOutcome::Failed,
+                result_text: String::new(),
+                failure_reason: Some("broken".into()),
+                failure_kind: None,
+                finished_at_ms: 1,
+            },
+        )?;
+        pull(&mut p)?;
+        let stopped = PlanPause::Blocked.message();
+        assert_eq!(notice(&p.first, &p.network, &p.bot)?, stopped);
+        let entries = p
+            .first
+            .ticket_entries_from(&p.network, &p.a.device_id()?, 1, 64)?;
+        p.second.ingest_ticket_entries(&p.network, &entries)?;
+        assert_eq!(notice(&p.second, &p.network, &p.bot)?, stopped);
+
+        p.first.append_bot(
+            &p.a,
+            &p.network,
+            BotRecord::Decision {
+                request: BotDecideRequest {
+                    bot_id: p.bot.clone(),
+                    proposal_id: proposal_id_for(&origin, 1),
+                    call_ref: "drop".into(),
+                    decision: BotDecision::Dismiss,
+                    draft: None,
+                },
+            },
+        )?;
+        assert_eq!(notice(&p.first, &p.network, &p.bot)?, stopped);
+    }
+    Ok(())
+}

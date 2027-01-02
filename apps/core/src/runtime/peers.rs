@@ -479,9 +479,25 @@ impl Runtime {
         self.sync_wakeup.notify_one();
     }
 
-    pub(crate) fn note_boot(&self, peer: &str, boot: &str) {
+    /// A peer announcing a new boot has restarted. Its old connections are dropped here, before
+    /// any caller can show it online, so the next request dials the new process.
+    fn note_boot(&self, peer: &str, message: &Value, current: Option<&Connection>) {
+        let Some(boot) = message["boot"].as_str() else {
+            return;
+        };
         let mut peers = self.sync_peers.lock().expect("sync peers");
-        peers.entry(peer.to_owned()).or_default().boot = Some(boot.to_owned());
+        let known = &mut peers.entry(peer.to_owned()).or_default().boot;
+        if known.as_deref() == Some(boot) {
+            return;
+        }
+        let restarted = known.replace(boot.to_owned()).is_some();
+        if restarted {
+            // Still under the lock: a concurrent exchange must not pass this point early.
+            if let Ok(net) = self.net() {
+                net.peer_restarted(peer, current);
+            }
+            self.wake_sync(peer);
+        }
     }
 
     pub(crate) async fn member_peers(&self) -> Result<(String, Vec<String>)> {
@@ -591,9 +607,7 @@ impl Runtime {
     }
 
     async fn handle_sync(&self, network: &str, origin: &str, input: &Value) -> Result<Value> {
-        if let Some(boot) = input["boot"].as_str() {
-            self.note_boot(origin, boot);
-        }
+        self.note_boot(origin, input, None);
         match field(input, "type")? {
             "hello" => {
                 self.note_peer_reachability(network, origin, true);
@@ -654,7 +668,7 @@ impl Runtime {
                 if local.get(author).map_or(0, |h| h.0) < seq {
                     self.wake_sync(origin);
                 }
-                Ok(json!({}))
+                Ok(json!({ "boot": self.boot }))
             }
             _ => bail!("unknown sync request"),
         }
@@ -894,7 +908,7 @@ impl Runtime {
                 std::convert::identity,
             )
             .await;
-        self.note_peer_reachability(network, peer, answer.is_ok());
+        self.note_peer_answer(network, peer, &answer);
         let (theirs, connection) = answer?;
         if let Some(connection) = connection {
             self.watch_peer_link(network, peer, connection);

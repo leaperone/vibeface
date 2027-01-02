@@ -113,6 +113,42 @@ impl Store {
         Ok(turns.into_iter().flat_map(|turn| turn.messages).collect())
     }
 
+    /// The interrupted plan is the turn's own, or the one its `RunPlan` action named.
+    pub(super) fn interrupted_plan_failed(
+        &self,
+        network: &str,
+        bot: &str,
+        turn: &str,
+        own: &[BotProposal],
+    ) -> Result<bool> {
+        if !own.is_empty() {
+            return Ok(prerequisite_failed(own));
+        }
+        let mut stmt = self.connection.prepare(
+            "SELECT l.author,l.envelope FROM bot_turns t JOIN ticket_log l
+             ON l.network_id=t.network_id AND l.ticket_id=t.bot_id AND l.author=t.author
+             AND l.created_at_ms=t.created_at_ms AND l.kind='bot_question'
+             WHERE t.network_id=? AND t.bot_id=? AND t.turn_id=?",
+        )?;
+        let mut rows = stmt.query(params![network, bot, turn])?;
+        while let Some(row) = rows.next()? {
+            let author: String = row.get(0)?;
+            if let EntryBody::Bot(record) = journal_entry(&row.get::<_, String>(1)?)?.body
+                && let BotRecord::Question { request, .. } = *record
+                && turn_id_for(&author, bot, &request.call_ref) == turn
+                && let Some(BotWork::RunPlan { proposal_id, .. }) = request.work
+            {
+                let plan: String = self.connection.query_row(
+                    "SELECT turn_id FROM bot_proposals WHERE network_id=? AND bot_id=? AND proposal_id=?",
+                    params![network, bot, proposal_id],
+                    |r| r.get(0),
+                )?;
+                return Ok(prerequisite_failed(&self.bot_plan(network, bot, &plan)?));
+            }
+        }
+        Ok(false)
+    }
+
     fn page_actions(
         &self,
         network: &str,

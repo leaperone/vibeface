@@ -271,3 +271,65 @@ async fn a_stopped_peer_is_shown_offline_without_waiting_for_hello() -> Result<(
     reader.shutdown().await;
     result
 }
+
+#[tokio::test]
+async fn a_restarted_peer_loses_its_old_connections_before_it_is_shown_online() -> Result<()> {
+    let (target, _target_dir) = peer().await?;
+    let (reader, _reader_dir) = peer().await?;
+    let author = target.identity.device_id()?;
+    let local = reader.identity.device_id()?;
+    let state = target
+        .identity
+        .sign_network_fixture(1, vec![author.clone(), local.clone()])?;
+    let net = state.genesis.network_id.clone();
+    target.install_membership(state.clone()).await?;
+    reader.install_membership(state).await?;
+    reader.net()?.learn(&target.net()?.addr()).await;
+    target.net()?.learn(&reader.net()?.addr()).await;
+    let result = async {
+        reader.sync_peer_events(&net, &author).await?;
+        let rpc = reader.net()?.connect(&author, net::RPC).await?;
+        reader.sync_peer_events(&net, &author).await?;
+        assert!(
+            rpc.close_reason().is_none(),
+            "the same boot keeps its links"
+        );
+
+        for path in ["sync", "probe", "have", "hello"] {
+            let rpc = reader.net()?.connect(&author, net::RPC).await?;
+            let sync = reader.net()?.connect(&author, net::SYNC).await?;
+            // As if these links belonged to an earlier run of the target.
+            reader
+                .sync_peers
+                .lock()
+                .unwrap()
+                .get_mut(&author)
+                .unwrap()
+                .boot = Some("earlier".into());
+            reader.note_peer_reachability(&net, &author, false);
+            match path {
+                "sync" => {
+                    reader.sync_peer_events(&net, &author).await?;
+                }
+                "probe" => reader.probe_peer(&net, &author).await,
+                "have" => reader.notify_ticket_have(&net, &local, 1).await,
+                _ => {
+                    target.sync_peer_events(&net, &local).await?;
+                }
+            }
+            assert!(
+                !reader.sync_peers.lock().unwrap()[&author].unreachable,
+                "{path}"
+            );
+            assert!(rpc.close_reason().is_some(), "{path} kept the old RPC link");
+            assert_eq!(sync.close_reason().is_some(), path == "hello", "{path}");
+            let mut ask = json!({"type": "capabilities"});
+            reader.peer_rpc_readonly(&net, &author, &mut ask).await?;
+        }
+        Ok(())
+    }
+    .await;
+    reader.shutdown().await;
+    target.shutdown().await;
+    result
+}

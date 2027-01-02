@@ -39,6 +39,20 @@ impl Runtime {
         self.publish_reread(network);
     }
 
+    /// Every answer that can show a peer online passes here, so connections left from an
+    /// earlier run of that peer are gone first.
+    pub(crate) fn note_peer_answer(
+        &self,
+        network: &str,
+        peer: &str,
+        answer: &Result<(Value, Option<Connection>)>,
+    ) {
+        if let Ok((reply, connection)) = answer {
+            self.note_boot(peer, reply, connection.as_ref());
+        }
+        self.note_peer_reachability(network, peer, answer.is_ok());
+    }
+
     /// Checks a peer as soon as its connection closes, so a stopped Node is not shown online
     /// until the next sync round.
     pub(super) fn watch_peer_link(
@@ -63,7 +77,7 @@ impl Runtime {
         });
     }
 
-    async fn probe_peer(self: &Arc<Self>, network: &str, peer: &str) {
+    pub(super) async fn probe_peer(self: &Arc<Self>, network: &str, peer: &str) {
         let Ok(hello) = self.hello(network).await else {
             return;
         };
@@ -78,11 +92,11 @@ impl Runtime {
             ),
         )
         .await;
-        let reachable = matches!(answer, Ok(Ok(_)));
-        if let Ok(Ok((_, Some(connection)))) = answer {
+        let answer = answer.unwrap_or_else(|elapsed| Err(elapsed.into()));
+        self.note_peer_answer(network, peer, &answer);
+        if let Ok((_, Some(connection))) = answer {
             self.watch_peer_link(network, peer, connection);
         }
-        self.note_peer_reachability(network, peer, reachable);
     }
 
     /// Covers peers reached without a connection of their own, such as through a gateway.

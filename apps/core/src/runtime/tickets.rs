@@ -1077,7 +1077,7 @@ impl Runtime {
                     std::convert::identity,
                 )
                 .await;
-            self.note_peer_reachability(network, &peer, sent.is_ok());
+            self.note_peer_answer(network, &peer, &sent);
         }
     }
 

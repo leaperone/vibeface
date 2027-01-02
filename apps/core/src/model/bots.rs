@@ -85,17 +85,13 @@ pub(crate) fn next_step(cards: &[BotProposal]) -> Next {
             else {
                 return Next::Blocked;
             };
-            match (&parent.state, &parent.ticket) {
-                (ProposalState::Dismissed, _) => return Next::Blocked,
-                (_, Some(t)) if t.state.is_terminal() => {
-                    if t.state != TicketState::Finished
-                        || t.outcome != Some(TicketOutcome::Completed)
-                    {
-                        return Next::Blocked;
-                    }
-                }
-                _ => ready = false,
+            if step_failed(parent) {
+                return Next::Blocked;
             }
+            ready &= parent
+                .ticket
+                .as_ref()
+                .is_some_and(|t| t.state.is_terminal());
         }
         if ready {
             return Next::Dispatch(i);
@@ -103,6 +99,26 @@ pub(crate) fn next_step(cards: &[BotProposal]) -> Next {
         waiting = true;
     }
     if waiting { Next::Wait } else { Next::Done }
+}
+
+fn step_failed(card: &BotProposal) -> bool {
+    card.state == ProposalState::Dismissed
+        || card.ticket.as_ref().is_some_and(|t| {
+            t.state.is_terminal()
+                && (t.state != TicketState::Finished || t.outcome != Some(TicketOutcome::Completed))
+        })
+}
+
+/// Whether a prerequisite did not succeed. Unlike `Next::Blocked`, this stays true after the
+/// remaining steps are dismissed.
+pub(crate) fn prerequisite_failed(cards: &[BotProposal]) -> bool {
+    cards.iter().enumerate().any(|(i, card)| {
+        card.draft.depends_on.iter().any(|step| {
+            step.checked_sub(1)
+                .and_then(|index| cards[..i].get(index))
+                .is_some_and(step_failed)
+        })
+    })
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
