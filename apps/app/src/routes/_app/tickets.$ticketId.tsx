@@ -28,7 +28,6 @@ import {
   toTicketSubmissionConnection,
 } from '@vibeface/client/ticket-submission.ts'
 import {
-  TICKET_SYNC_GRACE_MS,
   awaitTicket,
   cancelTicket,
   getTicketLogs,
@@ -81,7 +80,6 @@ function TicketDetailPage() {
   activeScopeRef.current = scopeKey
   const hasDetailRef = useRef(false)
   hasDetailRef.current = Boolean(detail)
-  const syncUntil = useRef(0)
 
   const submissionScope = useMemo(
     () => (activeNetworkId ? ticketRetryScope(activeNetworkId, ticketId) : null),
@@ -113,10 +111,8 @@ function TicketDetailPage() {
         setError(null)
       }
       try {
-        if (!syncUntil.current) syncUntil.current = Date.now() + TICKET_SYNC_GRACE_MS
         const [ticket, nodeList] = await Promise.all([
           awaitTicket(rpc, ticketId, {
-            until: hasDetailRef.current ? 0 : syncUntil.current,
             current: () => current === reqSeq.current && ready.isCurrent(),
             onWait: () => setSyncing(true),
           }),
@@ -146,7 +142,6 @@ function TicketDetailPage() {
   useEffect(() => {
     reqSeq.current += 1
     actionSeq.current += 1
-    syncUntil.current = 0
     setSyncing(false)
     setDetail(null)
     setLogs(null)

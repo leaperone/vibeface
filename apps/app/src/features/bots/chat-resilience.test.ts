@@ -174,7 +174,8 @@ for (const [client, path] of [['mobile', '../../../../mobile/app/ticket/[ticketI
   test(`${client}: opening a ticket that has not synced yet waits instead of failing`, async () => {
     let release = () => {}
     const h = harness('android', { '@vibeface/client/tickets.ts': { ...tickets, awaitTicket: (rpc: tickets.RpcCaller, id: string, wait: Parameters<typeof tickets.awaitTicket>[2]) =>
-      tickets.awaitTicket(async (method, params) => { await new Promise<void>(resolve => { release = resolve }); return rpc(method, params) }, id, { ...wait, until: Date.now() + 60_000, intervalMs: 0 }) } })
+      tickets.awaitTicket(async (method, params) => { await new Promise<void>(resolve => { release = resolve }); return rpc(method, params) }, id, { ...wait, intervalMs: 0 }) } })
+    await bots.decideBotProposal(async () => threadOf(linked), { bot_id: 'b', proposal_id: 'p2', call_ref: 'd', decision: 'dispatch', draft })
     let reads = 0
     h.app.ready.rpc = async (method: string) => {
       if (method === 'nodes') return { nodes: [] }
