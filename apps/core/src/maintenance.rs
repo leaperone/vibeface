@@ -745,21 +745,9 @@ async fn connection(runtime: Arc<Runtime>, pending: PathBuf, mut stream: Stream)
             write_response(&mut stream, &response).await?;
         }
         Command::Acquire => {
+            // Running tickets hold a work guard, so this lease waits until they settle.
             let lease = match runtime.maintenance.acquire(Some(pending)) {
-                Ok(lease) => {
-                    if let Err(error) = runtime.maintenance_idle().await {
-                        drop(lease);
-                        response.status = if error.downcast_ref::<Busy>().is_some() {
-                            Status::Busy
-                        } else {
-                            Status::Error
-                        };
-                        response.error = Some(error.to_string());
-                        write_response(&mut stream, &response).await?;
-                        return Ok(());
-                    }
-                    lease
-                }
+                Ok(lease) => lease,
                 Err(error) => {
                     response.status = Status::Busy;
                     response.error = Some(error.to_string());

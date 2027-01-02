@@ -15,6 +15,8 @@ pub use vibeface_protocol::tickets::{
 
 pub const TICKET_ENTRY_VERSION: u32 = 1;
 pub const MAX_TICKET_ENTRY_BYTES: usize = 1024 * 1024;
+pub const MAX_TICKET_FAILURE_BYTES: usize = 4096;
+pub const MAX_TICKET_CANCEL_BYTES: usize = 1024;
 pub const MAX_MODEL_CHARS: usize = 256;
 
 pub type NetworkId = String;
