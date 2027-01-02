@@ -797,7 +797,10 @@ impl Desktop {
             for proposal in &msg.proposals {
                 if proposal.state == ProposalState::Pending {
                     active_pending_ids.insert(proposal.proposal_id.clone());
-                    if !self.proposal_inputs.contains_key(&proposal.proposal_id) {
+                    // Seed the editor from the live draft only.
+                    if !self.proposal_inputs.contains_key(&proposal.proposal_id)
+                        && !self.state.cached_bot_threads.contains(&bot_id)
+                    {
                         let draft = &proposal.draft;
                         let title = cx
                             .new(|cx| InputState::new(window, cx).placeholder("工单标题（必填）"));
@@ -1553,7 +1556,7 @@ impl Desktop {
             }
         }
         let (Some(thread), Some(latest_profile)) = (
-            self.state.bot_threads.get(&bot_id),
+            self.state.live_bot_thread(&bot_id),
             latest_bot_profile(&self.state, &bot_id),
         ) else {
             return;
@@ -1793,7 +1796,7 @@ impl Desktop {
         }
         let work = if intent == BotIntent::Chat {
             if let (Some(thread), Some(latest_profile)) = (
-                self.state.bot_threads.get(&bot_id),
+                self.state.live_bot_thread(&bot_id),
                 latest_bot_profile(&self.state, &bot_id),
             ) {
                 let edited = self.edited_pending_proposal_ids(&bot_id, cx);

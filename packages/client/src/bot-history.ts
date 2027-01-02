@@ -244,7 +244,8 @@ export class PhoneHistory {
     if (!thread) return
     const id = thread.bot.bot_id
     const prevRecent = this.readRecent(id)
-    const candidate: BotThread = { bot: thread.bot, messages: thread.messages.slice(-24).map(m => ({ ...m, proposals: [] })) }
+    // Saved proposals are for reading only; decisions always use the live thread.
+    const candidate: BotThread = { bot: thread.bot, messages: thread.messages.slice(-24) }
     const recent: BotThread = prevRecent
       ? {
           bot: fresherBot(prevRecent.bot, candidate.bot),

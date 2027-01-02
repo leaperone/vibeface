@@ -696,9 +696,11 @@ function BotConversation({ botId, scopeKey, pinScope }: { botId: string; scopeKe
                 )}
                 keyboardDismissMode="interactive"
                 keyboardShouldPersistTaps="handled"
+                // Android wraps the list in this control, so adding or removing it would remount the list and lose its position.
                 refreshControl={
-                  botId && state.connected ? (
+                  botId && (state.connected || Platform.OS === 'android') ? (
                     <RefreshControl
+                      enabled={state.connected}
                       refreshing={threadState.refreshing}
                       onRefresh={() => {
                         void store.refreshThread(botId)
