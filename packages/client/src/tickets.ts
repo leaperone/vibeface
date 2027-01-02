@@ -93,6 +93,7 @@ export async function ticketReceipt(
       ticket.call_ref !== callRef || ticket.target_node !== targetNode) {
     throw new Error('工单回执与原请求不符。')
   }
+  expectTicketSync(ticket.ticket_id)
   return ticket
 }
 
@@ -101,6 +102,37 @@ export async function getTicket(rpc: RpcCaller, ticketId: string): Promise<Ticke
     throw new Error("ticket_id must be 'tkt-' followed by 64 lowercase hex characters")
   }
   return (await rpc('ticket_get', { ticket_id: ticketId })) as TicketDetail
+}
+
+/** How long a just-dispatched ticket may take to reach the connected node before it counts as missing. */
+export const TICKET_SYNC_GRACE_MS = 30_000
+
+// Only a receipt from another node can show a ticket the connected node does not have yet.
+const syncDeadlines = new Map<string, number>()
+
+export function expectTicketSync(ticketId: string | null | undefined) {
+  if (ticketId) syncDeadlines.set(ticketId, Date.now() + TICKET_SYNC_GRACE_MS)
+}
+
+/** Reads a ticket for display, waiting out the gap before a just-dispatched ticket syncs to this node. */
+export async function awaitTicket(
+  rpc: RpcCaller,
+  ticketId: string,
+  wait: { current: () => boolean; onWait: () => void; intervalMs?: number },
+): Promise<TicketDetail> {
+  for (;;) {
+    try {
+      const ticket = await getTicket(rpc, ticketId)
+      syncDeadlines.delete(ticketId)
+      return ticket
+    } catch (error) {
+      const missing = error instanceof Error && /ticket not found|unknown ticket/i.test(error.message)
+      if (!missing || Date.now() >= (syncDeadlines.get(ticketId) ?? 0) || !wait.current()) throw error
+      wait.onWait()
+      await new Promise((resolve) => setTimeout(resolve, wait.intervalMs ?? 2000))
+      if (!wait.current()) throw error
+    }
+  }
 }
 
 export async function createTicket(rpc: RpcCaller, input: TicketCreateInput): Promise<TicketDetail> {
@@ -115,7 +147,9 @@ export async function createTicket(rpc: RpcCaller, input: TicketCreateInput): Pr
   if (input.effort) params.effort = input.effort
   if (input.isolation) params.isolation = input.isolation
   if (input.call_ref) params.call_ref = input.call_ref
-  return (await rpc('ticket_create', params)) as TicketDetail
+  const ticket = (await rpc('ticket_create', params)) as TicketDetail
+  expectTicketSync(ticket?.ticket_id)
+  return ticket
 }
 
 export async function cancelTicket(
