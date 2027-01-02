@@ -1,4 +1,6 @@
 import assert from 'node:assert/strict'
+import { recoveryCopy } from '@vibeface/client/identity/copy.ts'
+import { ROTATION_WAIT_MS } from '@vibeface/client/identity/rotation.ts'
 import test from 'node:test'
 import { createHash } from 'node:crypto'
 import { readFileSync } from 'node:fs'
@@ -89,6 +91,13 @@ function deviceHarness({ joining = '', saved = false, local = '', invitation = '
   }
   const views = new Map<unknown, MembershipView>()
   const receipt = () => { views.set(directory.state, directory.view); return { ...directory, heads: {} } }
+  const install = (checkpoints: unknown[]) => {
+    const last = checkpoints.at(-1) as { epoch: number; recovery_key: string; rotation?: true } | undefined
+    if (!last?.rotation) return {}
+    directory.state = { ...directory.state, checkpoints: plain(checkpoints) }
+    directory.view = { ...directory.view, epoch: last.epoch, recovery_key: last.recovery_key }
+    return receipt()
+  }
   const sockets: { entry: ConnectionEntry; close(): void; drop(): void }[] = []
   // As the Node sends it.
   const sessionEntry = { address: 'https://node.example', device_id: target, local: true }
@@ -146,7 +155,7 @@ function deviceHarness({ joining = '', saved = false, local = '', invitation = '
           return result
         }
         if (method === 'info') return { device_id: candidate.device_id, name: authorized ? 'node' : 'Node', version: 'test', initialized, network_id: initialized && authorized ? network : null }
-        if (method === 'recover') { initialized = true; authorized = true; return {} }
+        if (method === 'recover') { initialized = true; authorized = true; return install((params.checkpoints ?? []) as unknown[]) }
         if (method === 'authenticate' && answers.has(candidate.device_id)) return answers.get(candidate.device_id)
         if (method === 'authenticate' && localSession) { initialized = true; authorized = true; return { principal: { network_id: network } } }
         if (method === 'authenticate' && removed && key === subject) return { principal: null, initialized: true, network_id: network, revoked: true }
@@ -164,7 +173,7 @@ function deviceHarness({ joining = '', saved = false, local = '', invitation = '
       } }
     },
   }
-  let verifications = 0, released = 0
+  let verifications = 0, released = 0, issued = 0
   const secure = {
     verifyAuthentication: () => { verifications++; return { auth: { local_auto_access: true }, principal: { source: localSession && !management ? 'local_session' : 'membership', network_id: network, device_id: subject, epoch: 1, can_manage: management }, view: membership } },
     verifyRemoval: (_auth?: unknown, _node?: string): MembershipView | null => null,
@@ -174,7 +183,7 @@ function deviceHarness({ joining = '', saved = false, local = '', invitation = '
     createGenesis: () => JSON.stringify(genesis), joinCommit: () => 'd'.repeat(64), shortCode: () => '123456', ticketEncode: () => 'vibeface1test',
     governancePayload: () => new Uint8Array(), inviteSigningPayload: () => new Uint8Array(),
     sealPackage: () => new Uint8Array([1, 2, 3]),
-    verifyState: (state: unknown = directory.state) => ({ free() {}, viewJson: () => JSON.stringify(views.get(state) ?? directory.view), governanceTemplate: (issuer: string, action: string) => JSON.stringify({ issuer, action: JSON.parse(action) }), createRecoveryCheckpoint: (_root: unknown, _next: string, members: string) => JSON.stringify(recoveryCheckpointFixture(JSON.parse(members))), createKeyRotation: () => JSON.stringify({ epoch: 2 }) }),
+    verifyState: (state: unknown = directory.state) => ({ free() {}, viewJson: () => JSON.stringify(views.get(state) ?? directory.view), governanceTemplate: (issuer: string, action: string) => JSON.stringify({ issuer, action: JSON.parse(action) }), createRecoveryCheckpoint: (_root: unknown, _next: string, members: string) => JSON.stringify(recoveryCheckpointFixture(JSON.parse(members))), createKeyRotation: () => JSON.stringify({ epoch: directory.state.checkpoints.length + 2, recovery_key: nextRecoveryKey, rotation: true, issued_at_ms: ++issued }) }),
   }
   const timer = (run: () => void, delay?: number) => { const id = ++nextTimer; timers.set(id, run); timerDelays.set(id, delay); return id }
   // The live connection's heartbeat ticks apart from the timers these tests step and count.
@@ -242,7 +251,7 @@ function deviceHarness({ joining = '', saved = false, local = '', invitation = '
     afterRender.splice(0).forEach(run => run())
     return props.value
   }
-  return { render, platform, foreground() { foreground = true; foregroundListeners.forEach(listener => listener()) }, background() { foreground = false; backgroundListeners.forEach(listener => listener()) }, networkChange(online: boolean) { networkListeners.forEach(listener => listener(online)) }, advance(ms: number) { elapsed += ms }, enableTabs, broadcast: (value: unknown) => tabReceive?.(JSON.stringify(value)), secure, calls, requests, setupRequests, joinStatus, inviteState, managed, holds, answers, directory, receipt, signatures, sockets, stored, timers, timerDelays, location, openHash, localState, navigations, restarts: () => restarts, verifications: () => verifications, released: () => released, close() { for (const effect of effects.values()) effect.cleanup?.() } }
+  return { render, platform, foreground() { foreground = true; foregroundListeners.forEach(listener => listener()) }, background() { foreground = false; backgroundListeners.forEach(listener => listener()) }, networkChange(online: boolean) { networkListeners.forEach(listener => listener(online)) }, advance(ms: number) { elapsed += ms }, enableTabs, broadcast: (value: unknown) => tabReceive?.(JSON.stringify(value)), secure, calls, requests, setupRequests, joinStatus, inviteState, managed, holds, answers, directory, receipt, install, signatures, sockets, stored, timers, timerDelays, location, openHash, localState, navigations, restarts: () => restarts, verifications: () => verifications, released: () => released, close() { for (const effect of effects.values()) effect.cleanup?.() } }
 }
 
 const notMember = { principal: null, initialized: true, network_id: network, revoked: false }
@@ -1930,7 +1939,6 @@ for (const { panel, control, event } of [
       if (specifier === 'react/jsx-runtime') return { jsx, jsxs: jsx }
       if (specifier === 'react') return { useRef: () => ({ current: null }) }
       if (specifier === '@vibeface/client/identity/context.tsx') return { useDevice: app.render }
-      if (specifier === '@vibeface/client/identity/copy.ts') return { recoveryCopy: {} }
       if (specifier === control) return { Button: 'arc-button' }
       return {}
     })
@@ -2976,15 +2984,34 @@ test('web sealed recovery copies survive a tab reload and disappear with that ta
   const tabStorage = new Map<string, string>(), app = deviceHarness({ saved: true, tabStorage })
   try {
     app.render(); await settle()
-    await app.render().replaceRecoveryFile({ file: new File(['fixture'], 'recovery.json'), password: 'test-only-passphrase', oldPassword: 'test-only-passphrase' })
+    await app.render().beginRecovery({ file: new File(['fixture'], 'recovery.json'), password: 'test-only-passphrase', name: 'browser', entry })
+    const review = app.render().review
+    await app.render().confirmRecovery(review?.kind === 'recovery' ? review.members : [])
     assert.equal(app.render().unsavedRecovery?.attempted, true)
-    const reload = deviceHarness({ tabStorage }), newTab = deviceHarness()
+    const reload = deviceHarness({ tabStorage }), newTab = deviceHarness({ storage: app.stored })
     try {
       assert.equal(reload.render().unsavedRecovery?.code, app.render().unsavedRecovery?.code)
       assert.equal(newTab.render().unsavedRecovery, null)
       reload.render().forgetUnsavedRecovery()
       assert.equal(tabStorage.size, 0)
     } finally { reload.close(); newTab.close() }
+  } finally { app.close() }
+})
+
+test('a rotated web copy outlives its tab until confirmed, and holds back leaving', async () => {
+  const app = deviceHarness({ saved: true, management: true })
+  try {
+    app.render(); await settle()
+    await app.render().replaceRecoveryFile(rotationInput())
+    assert.equal(app.render().unsavedRecovery?.attempted, true)
+    await assert.rejects(app.render().leave(), { message: recoveryCopy.rotateBeforeLeave })
+    const newTab = deviceHarness({ storage: app.stored })
+    try {
+      assert.equal(newTab.render().unsavedRecovery?.code, 'ABCDEF12')
+      assert.equal(newTab.render().rotation.done, true)
+      newTab.render().forgetUnsavedRecovery()
+      assert.equal(app.stored.get('vibeface.rotated-recovery'), '')
+    } finally { newTab.close() }
   } finally { app.close() }
 })
 
@@ -3025,22 +3052,160 @@ test('a new recovery file takes back the earlier confirmation, and a plain rotat
   } finally { app.close() }
 })
 
-test('a rotation that went through succeeds when the connection drops before the directory is read again', async () => {
-  const app = deviceHarness({ saved: true }), submitted = deferred(), reread = deferred()
+const rotationInput = () => ({ file: new File(['fixture'], 'recovery.json'), password: 'test-only-passphrase', oldPassword: 'test-only-passphrase' })
+type Harness = ReturnType<typeof deviceHarness>
+const rotations = (app: Harness) => app.requests.filter(call => call.method === 'recover').map(call => plain(call.params.checkpoints) as unknown[])
+const lostAnswer = () => Object.assign(new Error('connection lost'), { code: 'outcome_unknown' })
+async function rotating(options: Parameters<typeof deviceHarness>[0] = { saved: true }) {
+  const app = deviceHarness(options), handed: Uint8Array[] = []
+  app.platform.saveRecovery = (bytes) => { handed.push(bytes.slice()) }
+  app.render(); await until(() => !!app.render().ready)
+  return { app, handed }
+}
+/** Sends a rotation and keeps its answer back. */
+async function sendRotation(app: Harness) {
+  const answer = deferred(), sent = rotations(app).length
+  app.holds.set('recover', answer)
+  const done = app.render().replaceRecoveryFile(rotationInput())
+  done.catch(() => {})
+  await until(() => rotations(app).length > sent)
+  app.holds.delete('recover')
+  return { answer, done, checkpoints: rotations(app)[sent] }
+}
+function fireTimers(app: Harness, waiting: boolean) {
+  for (const [id, run] of [...app.timers]) if ((app.timerDelays.get(id) === ROTATION_WAIT_MS) === waiting) { app.timers.delete(id); run() }
+}
+async function reconnectAfterLoss(app: Harness) {
+  await until(() => [...app.timers.keys()].some(id => app.timerDelays.get(id) === ROTATION_WAIT_MS))
+  fireTimers(app, false)
+  await until(() => !!app.render().ready?.isCurrent())
+}
+
+test('a rotated file is handed out only once in effect, so a connection lost while saving changes nothing', async () => {
+  const { app, handed } = await rotating()
+  app.platform.saveRecovery = (bytes) => { handed.push(bytes.slice()); app.sockets.at(-1)?.drop() }
   try {
-    app.render(); await settle()
-    app.holds.set('recover', submitted)
-    const done = app.render().replaceRecoveryFile({ file: new File(['fixture'], 'recovery.json'), password: 'test-only-passphrase', oldPassword: 'test-only-passphrase' })
-    await until(() => app.calls.includes('recover'))
-    app.holds.set('directory', reread)
-    const reads = app.calls.filter(call => call === 'directory').length
-    submitted.resolve({})
-    await until(() => app.calls.filter(call => call === 'directory').length > reads)
-    app.holds.delete('directory')
+    const { answer, done, checkpoints } = await sendRotation(app)
+    assert.ok(app.stored.get('vibeface.rotated-recovery'), 'recorded before it is sent')
+    assert.equal(app.render().unsavedRecovery, null)
+    assert.equal(handed.length, 0)
+    await assert.rejects(app.render().downloadUnsavedRecovery())
+    app.render().forgetUnsavedRecovery()
+    assert.ok(app.stored.get('vibeface.rotated-recovery'))
+    const receipt = app.install(checkpoints)
     app.sockets.at(-1)?.drop()
-    reread.resolve({})
+    answer.resolve(receipt)
     await done
-    assert.equal(app.calls.filter(call => call === 'recover').length, 1)
+    assert.equal(handed.length, 1)
+    assert.equal(app.render().unsavedRecovery?.attempted, true)
+    assert.deepEqual(plain(app.render().rotation), { busy: false, pending: false, done: true, error: '' })
+    assert.equal(rotations(app).length, 1)
+  } finally { app.close() }
+})
+
+test('a connection lost before a rotation is sent says nothing changed and keeps no file', async () => {
+  const { app, handed } = await rotating()
+  const open = app.secure.openPackage
+  app.secure.openPackage = async () => { app.sockets.at(-1)?.drop(); return open() }
+  try {
+    await assert.rejects(app.render().replaceRecoveryFile(rotationInput()))
+    assert.ok(app.render().rotation.error)
+    assert.equal(app.render().unsavedRecovery, null)
+    assert.equal(handed.length + rotations(app).length, 0)
+  } finally { app.close() }
+})
+
+test('a rotation whose answer was lost is read back after the reconnect', async () => {
+  const { app, handed } = await rotating()
+  try {
+    const { answer, done, checkpoints } = await sendRotation(app)
+    app.install(checkpoints)
+    app.sockets.at(-1)?.drop(); answer.reject(lostAnswer())
+    await reconnectAfterLoss(app)
+    await done
+    assert.equal(app.render().directory?.recovery_key, nextRecoveryKey)
+    assert.equal(app.render().rotation.done, true)
+    assert.equal(handed.length, 1)
+    assert.equal(rotations(app).length, 1)
+  } finally { app.close() }
+})
+
+test('an unknown rotation stays on record across a restart and settles without being sent again', async () => {
+  const { app, handed } = await rotating()
+  let checkpoints: unknown[]
+  try {
+    const sent = await sendRotation(app)
+    checkpoints = sent.checkpoints
+    app.sockets.at(-1)?.drop(); sent.answer.reject(lostAnswer())
+    await until(() => [...app.timers.keys()].some(id => app.timerDelays.get(id) === ROTATION_WAIT_MS))
+    fireTimers(app, true)
+    await assert.rejects(sent.done, { message: recoveryCopy.rotateUnknown })
+    assert.deepEqual(plain(app.render().rotation), { busy: false, pending: true, done: false, error: recoveryCopy.rotateUnknown })
+    assert.equal(handed.length, 0)
+  } finally { app.close() }
+  const later = deviceHarness({ storage: app.stored })
+  later.install(checkpoints)
+  try {
+    assert.equal(later.render().rotation.pending, true)
+    assert.equal(later.render().rotation.error, recoveryCopy.rotateUnknown)
+    assert.equal(later.render().unsavedRecovery, null)
+    await until(() => { fireTimers(later, false); return later.render().rotation.done })
+    assert.equal(later.render().unsavedRecovery?.attempted, false)
+    assert.equal(rotations(later).length, 0)
+  } finally { later.close() }
+})
+
+test('a rotation that never arrived blocks another and is resent unchanged only when asked', async () => {
+  const { app, handed } = await rotating()
+  try {
+    const { answer, done, checkpoints } = await sendRotation(app)
+    answer.reject(lostAnswer())
+    await assert.rejects(done, { message: recoveryCopy.rotateMissing })
+    await assert.rejects(app.render().replaceRecoveryFile(rotationInput()), { message: recoveryCopy.rotateUnfinished })
+    await app.render().refreshDirectory()
+    app.render(); await settle()
+    assert.equal(rotations(app).length, 1)
+    assert.equal(app.render().unsavedRecovery, null)
+    await app.render().resumeRotation()
+    assert.deepEqual(rotations(app), [checkpoints, checkpoints])
+    assert.equal(app.render().rotation.done, true)
+    assert.equal(handed.length, 1)
+  } finally { app.close() }
+})
+
+test('a refused rotation is dropped with its reason and leaves the earlier unsaved copy', async () => {
+  const { app, handed } = await rotating()
+  try {
+    await app.render().replaceRecoveryFile(rotationInput())
+    const before = app.stored.get('vibeface.rotated-recovery')
+    const open = app.secure.openPackage
+    app.secure.openPackage = async () => ({ ...await open(), root: { deviceId: () => nextRecoveryKey, sign: () => 'signature' } })
+    app.secure.Identity.generate = () => ({ deviceId: () => freshKey, secretHex: () => 'private-test-key', sign: () => 'signature', free() {} })
+    const verify = app.secure.verifyState
+    app.secure.verifyState = (state?: unknown) => ({ ...verify(state), createKeyRotation: () => JSON.stringify({ epoch: 3, recovery_key: freshKey, rotation: true }) })
+    const { answer, done } = await sendRotation(app)
+    answer.reject(Object.assign(new Error('refused'), { responded: true }))
+    await assert.rejects(done)
+    assert.ok(app.render().rotation.error.startsWith(recoveryCopy.rotateFailed))
+    assert.equal(app.render().rotation.pending, false)
+    assert.equal(app.stored.get('vibeface.rotated-recovery'), before)
+    await app.render().downloadUnsavedRecovery()
+    assert.deepEqual(handed[1], handed[0])
+    app.render().clearRotationError()
+    assert.equal(app.render().rotation.error, '')
+  } finally { app.close() }
+})
+
+test('a rotation another change overtook fails plainly and offers no file', async () => {
+  const { app, handed } = await rotating()
+  try {
+    const { answer, done } = await sendRotation(app)
+    app.install([{ epoch: 2, recovery_key: freshKey, rotation: true }])
+    answer.reject(lostAnswer())
+    await assert.rejects(done, { message: recoveryCopy.rotateConflict })
+    assert.deepEqual(plain(app.render().rotation), { busy: false, pending: false, done: false, error: recoveryCopy.rotateConflict })
+    assert.equal(app.render().unsavedRecovery, null)
+    assert.equal(handed.length, 0)
   } finally { app.close() }
 })
 

@@ -170,7 +170,7 @@ iroh 默认开启路由器端口映射；配置了 `network.bind` 时关闭，�
 
 成员授权由管理客户端签署。已认证的 Bot 和工单业务请求交由相应节点校验，节点签署持久记录。
 
-恢复包外层为 `{ version, network_id, envelope }`，加密正文为 `{ version, network_id, root_secret_key, genesis, checkpoints }`，`root_secret_key` 是当前恢复私钥，使用 Argon2id 与 XChaCha20-Poly1305。口令和明文恢复私钥不发给 Node。根恢复默认保留现有管理设备。根恢复和换恢复密码都先下载新恢复文件再提交，完成后旧文件失效。业务正文和项目文件不在恢复包中。
+恢复包外层为 `{ version, network_id, envelope }`，加密正文为 `{ version, network_id, root_secret_key, genesis, checkpoints }`，`root_secret_key` 是当前恢复私钥，使用 Argon2id 与 XChaCha20-Poly1305。口令和明文恢复私钥不发给 Node。根恢复默认保留现有管理设备。根恢复先下载新恢复文件再提交。网页和手机换恢复密码时，先把加密的新文件和已签名的 rotation 一起持久化在本机，再提交 `recover`，确认生效后才交出新文件；结果未知时读取设备目录对账，只有用户点“继续换密码”且目录里没有这条记录时才原样重发，期间不能发起另一次更换。桌面端先把新文件存到选定位置再提交。完成后旧文件失效。业务正文和项目文件不在恢复包中。
 
 标准输入输出和 HTTP MCP 两个入口共用工具目录。Bot 对话进程不会获得工单执行权限。
 

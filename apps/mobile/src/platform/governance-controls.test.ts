@@ -236,7 +236,7 @@ test('a finished password change clears its form even when the connection change
   const { device } = governanceDevice()
   let generation = 1, finish = () => {}
   device.connectionGeneration = () => generation
-  device.replaceRecoveryFile = () => new Promise<void>(resolve => { finish = resolve })
+  device.replaceRecoveryFile = () => new Promise<void>(resolve => { finish = () => { device.rotation = { ...device.rotation, done: true }; resolve() } })
   const form = screen('app/recovery.tsx', device)
   await form.press('Button', '选择恢复文件')
   form.get('Input', recoveryCopy.oldPassword).onChangeText('old-passphrase')
@@ -252,6 +252,50 @@ test('a finished password change clears its form even when the connection change
   assert.equal(form.get('Input', recoveryCopy.oldPassword).value, '')
   assert.equal(form.get('Input', recoveryCopy.newPassword).value, '')
   assert.ok(form.page().includes(recoveryCopy.replaced))
+})
+
+const unsettled = { busy: false, pending: true, done: false, error: recoveryCopy.rotateUnknown }
+
+test('a failed password change still says why after the connection changed', async () => {
+  const { device } = governanceDevice()
+  let generation = 1
+  device.connectionGeneration = () => generation
+  device.replaceRecoveryFile = async () => { generation++; throw new Error(recoveryCopy.rotateNotSent) }
+  const form = screen('app/recovery.tsx', device)
+  await form.press('Button', '选择恢复文件')
+  form.get('Input', recoveryCopy.oldPassword).onChangeText('old-passphrase')
+  form.get('Input', recoveryCopy.newPassword).onChangeText('new-passphrase-42')
+  form.render()
+  await form.press('Button', '换密码并保存新文件')
+  assert.ok(form.get('ErrorText').error.endsWith(recoveryCopy.rotateNotSent))
+  assert.equal(form.get('Input', recoveryCopy.oldPassword).value, 'old-passphrase')
+})
+
+test('an unsettled password change offers only to go on with it, and clears the form once settled', async () => {
+  const { device, calls } = governanceDevice()
+  device.replaceRecoveryFile = async () => { device.rotation = unsettled; throw new Error(recoveryCopy.rotateUnknown) }
+  const form = screen('app/recovery.tsx', device)
+  await form.press('Button', '选择恢复文件')
+  form.get('Input', recoveryCopy.oldPassword).onChangeText('old-passphrase')
+  form.get('Input', recoveryCopy.newPassword).onChangeText('new-passphrase-42')
+  form.render()
+  await form.press('Button', '换密码并保存新文件')
+  assert.equal(form.get('ErrorText').error, recoveryCopy.rotateUnknown)
+  assert.equal(form.find('Button', '换密码并保存新文件'), undefined)
+  await form.press('Button', recoveryCopy.rotateResume)
+  assert.deepEqual(calls, [['resume']])
+  assert.equal(screen('app/settings.tsx', device).get('SettingsRow', securityCopy.password).description, recoveryCopy.rotatePending)
+  device.recovered = true
+  const step = screen(recovery, device, 'RecoveredStep')
+  assert.equal(step.find('Switch', recoveryCopy.keptApart), undefined)
+  assert.ok(step.find('Button', recoveryCopy.rotateResume))
+  device.recovered = false
+  device.rotation = { busy: false, pending: false, done: true, error: '' }
+  form.render()
+  assert.ok(form.page().includes(recoveryCopy.replaced))
+  assert.ok(form.find('Button', '选择恢复文件'))
+  assert.equal(form.get('Input', recoveryCopy.newPassword).value, '')
+  assert.equal(form.get('ErrorText').error, '')
 })
 
 test('naming another Node takes away the error of the last try', async () => {

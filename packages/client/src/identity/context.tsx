@@ -1,6 +1,6 @@
 import { createContext, useCallback, useContext, useEffect, useRef, useState } from 'react'
 import type { ReactNode } from 'react'
-import { base64ToBytes, bytesToBase64, bytesToHex, sha256Hex } from '../lib/byte-codec.ts'
+import { bytesToHex, sha256Hex } from '../lib/byte-codec.ts'
 import type { ActionTransition } from '../lib/action-owner.ts'
 import { joinLink, joinTicket, unreachableText, validEndpoint, validTarget } from '../lib/transport.ts'
 import type { DeviceChannel, JoinLink } from '../lib/transport.ts'
@@ -30,6 +30,8 @@ import { connectLogSink, failureFields, logSource, reportLog } from '../lib/web-
 import { recordFailure, requestConversation } from '../lib/error-ref.ts'
 import { storageOf } from '../workspace/storage.ts'
 import { renewGrant, type HeldGrant } from './relay-grant.ts'
+import { keptStorage, useRotation } from './rotation.ts'
+import type { KeptRecovery, RotationControls, UnsavedRecovery } from './rotation.ts'
 
 type Phase = 'initializing' | 'blocked' | 'key_lost' | 'disconnected' | 'connecting' | 'reconnecting' | 'unpaired' | 'removed' | 'restarting' | 'erasing' | 'erase_failed' | 'ready'
 type Review = { kind: 'bootstrap'; networkId: string } | { kind: 'recovery'; networkId: string; members: Member[]; newManager: Member; requiredNode: string }
@@ -63,7 +65,7 @@ export type Invitation = { link: string; expiresAt: number; readonly inviteId: s
 type TabMessage = { type: 'entrance'; networkId: string; entry: ConnectionEntry } | { type: 'outbox'; networkId: string } | { type: 'ignored-inbox'; networkId: string }
 export type Tabs = { leader(): boolean; post(message: TabMessage): void; listen(listener: (message: TabMessage) => void): () => void }
 export type DisplayScope = { network_id: string; device_id: string; entry_device_id: string }
-type DeviceContextValue = {
+type DeviceContextValue = RotationControls & {
   /** Display isolation only; never an authorization source. */
   displayScope: DisplayScope | null
   connectionGeneration(): number
@@ -124,19 +126,6 @@ type DeviceContextValue = {
   setGateway(address: string | null): void
 }
 const DeviceContext = createContext<DeviceContextValue | null>(null)
-type UnsavedRecovery = { name: string; code: string; attempted: boolean }
-type KeptRecovery = UnsavedRecovery & { bytes: Uint8Array }
-const UNSAVED_KEY = 'vibeface.unsaved-recovery'
-/** This tab's session storage, where it exists: a reload keeps the sealed file, closing the tab drops it. */
-function tabStorage(): Storage | null { try { return globalThis.sessionStorage ?? null } catch { return null } }
-function loadKept(platform: Platform): KeptRecovery | null {
-  try {
-    const value: unknown = JSON.parse((platform.recoveryStorage ? platform.recoveryStorage.read() : tabStorage()?.getItem(UNSAVED_KEY)) ?? 'null')
-    if (!value || typeof value !== 'object') return null
-    const { name, code, attempted, data } = record(value)
-    return typeof name === 'string' && !/[\\/]/.test(name) && typeof code === 'string' && /^[A-F0-9]{8}$/.test(code) && name.startsWith(`vibeface-recovery-${code}`) && typeof data === 'string' ? { name, code, attempted: attempted === true, bytes: base64ToBytes(data) } : null
-  } catch { return null }
-}
 class AuthenticationError extends Error {
   readonly entry?: ConnectionEntry
   constructor(message: string, entry?: ConnectionEntry) {
@@ -247,9 +236,12 @@ export function DeviceProvider({ platform, children, restart }: { platform: Plat
   // Kept so a reload before the new file is confirmed still lands on it; the wait record goes, so a reload resumes as usual.
   const [recovered, setRecovered] = useState(() => load('recovered') === true && readIdentityRecord(platform.storage, 'recovery-wait', record).kind === 'empty')
   const kept = useRef<KeptRecovery | null>(null)
+  const keptFiles = keptStorage(platform)
+  // A password change's file is offered only once that change is known to be in effect.
+  const offered = (file: KeptRecovery | null): UnsavedRecovery | null => file && !file.rotation?.pending ? { name: file.name, code: file.code, attempted: file.attempted } : null
   const [unsavedRecovery, setUnsavedRecovery] = useState<UnsavedRecovery | null>(() => {
-    kept.current = loadKept(platform)
-    return kept.current && { name: kept.current.name, code: kept.current.code, attempted: kept.current.attempted }
+    kept.current = keptFiles.load()
+    return offered(kept.current)
   })
   const [savedRecovery, setSavedRecovery] = useState<string | null>(() => { const code = load('recovery-saved'); return typeof code === 'string' ? code : null })
   const [, setDismissals] = useState(0)
@@ -1064,6 +1056,7 @@ export function DeviceProvider({ platform, children, restart }: { platform: Plat
     if (!connection?.isCurrent()) throw new Error(`连上后才能断开${self}。`)
     const request = scoped(), me = own().deviceId
     const { entry: from, principal: { network_id: networkId } } = connection
+    if (connection.principal.can_manage && kept.current?.rotation?.networkId === networkId) throw new Error(recoveryCopy.rotateBeforeLeave)
     const onlyManager = (cause: unknown) => /at least one management device/i.test(String(cause)) ? new Error(onlyManagerText(self)) : cause
     const response = record(await request('directory'))
     const verified = verifyState(response.state, networkId, nodeNow(response))
@@ -1467,12 +1460,10 @@ export function DeviceProvider({ platform, children, restart }: { platform: Plat
     page.open(url.href)
   }
   function setKept(next: KeptRecovery | null) {
-    const serialized = next && JSON.stringify({ name: next.name, code: next.code, attempted: next.attempted, data: bytesToBase64(next.bytes) })
-    if (platform.recoveryStorage) platform.recoveryStorage.write(serialized)
-    else { const storage = tabStorage(); if (serialized) storage?.setItem(UNSAVED_KEY, serialized); else storage?.removeItem(UNSAVED_KEY) }
+    keptFiles.save(next)
     if (kept.current && kept.current.bytes !== next?.bytes) kept.current.bytes.fill(0)
     kept.current = next
-    setUnsavedRecovery(next && { name: next.name, code: next.code, attempted: next.attempted })
+    setUnsavedRecovery(offered(next))
   }
   /** Only a reminder for the step after a recovery; without it that step asks again. */
   function noteSaved(code: string | null) {
@@ -1492,10 +1483,21 @@ export function DeviceProvider({ platform, children, restart }: { platform: Plat
   }
   async function downloadUnsavedRecovery() {
     const file = kept.current
-    if (!file) throw new Error('这份恢复文件已清除。')
+    if (!file || file.rotation?.pending) throw new Error('这份恢复文件已清除。')
     await platform.saveRecovery(file.bytes, file.name)
     if (kept.current === file) setKept({ ...file, attempted: true })
   }
+  const rotation = useRotation({
+    ready, directory, kept, setKept, reload: keptFiles.load, verifiedView, handOver: downloadUnsavedRecovery,
+    link(networkId) {
+      const active = session.current
+      return active?.networkId === networkId && active.generation === generation.current ? { nodeId: active.entry.device_id, request: (method, params) => active.channel.request(method, params ?? {}) } : null
+    },
+    applied(view, answer) {
+      noteSaved(null)
+      if (session.current?.networkId === view.network_id) { setDirectory(view); setRecoverySince(sinceOf(answer)) }
+    },
+  })
   /**
    * Root recovery keeps every current member by default, adds this device as a manager and hands recovery to a new
    * file. It takes effect two days later unless a manager it would replace stops it; this browser keeps a record of it
@@ -1851,34 +1853,31 @@ export function DeviceProvider({ platform, children, restart }: { platform: Plat
     if (wait.kind === 'valid' && !session.current && !joiningRef.current) setEntry(wait.value.entry)
   }
   /** A new recovery file under a new password. Recovery moves to its key, so every older file stops working. */
-  async function replaceRecoveryFile(input: { file: RecoveryFile; oldPassword: string; password: string }) {
-    const connection = ready
-    if (!connection?.isCurrent()) throw new Error('先连接到自己的设备，再换恢复文件。')
-    let password = input.password
-    input.password = ''
-    const opened = await openPackage(input.file, input.oldPassword)
-    input.oldPassword = ''
-    let verified: ReturnType<typeof verifyState> | null = null
-    try {
-      if (opened.networkId !== connection.principal.network_id) throw new Error('恢复文件属于另一组设备。')
-      const response = record(await connection.request('directory'))
-      const state = record(response.state), now = nodeNow(response)
-      verified = verifyState(state, opened.networkId, now)
-      if (parseView(JSON.parse(verified.viewJson())).recovery_key !== opened.root.deviceId()) throw superseded()
-      const next = Identity.generate()
-      let checkpoints: unknown[]
+  function replaceRecoveryFile(input: { file: RecoveryFile; oldPassword: string; password: string }) {
+    return rotation.start(async () => {
+      const connection = ready
+      if (!connection?.isCurrent()) throw new Error('先连接到自己的设备，再换恢复文件。')
+      let password = input.password
+      input.password = ''
+      const opened = await openPackage(input.file, input.oldPassword)
+      input.oldPassword = ''
+      let verified: ReturnType<typeof verifyState> | null = null
       try {
-        const code = await recoveryCode(next.deviceId())
-        const checkpoint: unknown = JSON.parse(verified.createKeyRotation(opened.root, next.deviceId()))
-        checkpoints = [...array(state.checkpoints), checkpoint]
-        const bytes = sealPackage({ networkId: opened.networkId, genesis: state.genesis, checkpoints, events: array(state.events) }, next, password)
-        try { await keepRecoveryFile(bytes, code) } finally { bytes.fill(0) }
-      } finally { next.free(); password = '' }
-      if (!connection.isCurrent()) throw changed()
-      await connection.request('recover', { genesis: state.genesis, checkpoints, events: state.events })
-      // The change is made; a connection lost now reads the directory again when it is back.
-      try { await refreshDirectory() } catch (cause) { if (connection.isCurrent()) throw cause }
-    } finally { opened.release(); verified?.free() }
+        if (opened.networkId !== connection.principal.network_id) throw new Error('恢复文件属于另一组设备。')
+        const response = record(await connection.request('directory'))
+        const state = record(response.state), now = nodeNow(response)
+        verified = verifyState(state, opened.networkId, now)
+        if (parseView(JSON.parse(verified.viewJson())).recovery_key !== opened.root.deviceId()) throw superseded()
+        const next = Identity.generate()
+        try {
+          const code = await recoveryCode(next.deviceId())
+          const checkpoint: unknown = JSON.parse(verified.createKeyRotation(opened.root, next.deviceId()))
+          const checkpoints = [...array(state.checkpoints), checkpoint]
+          const bytes = sealPackage({ networkId: opened.networkId, genesis: state.genesis, checkpoints, events: array(state.events) }, next, password)
+          return { code, name: recoveryFileName(code), bytes, networkId: opened.networkId, genesis: state.genesis, checkpoints, events: state.events }
+        } finally { next.free(); password = '' }
+      } finally { opened.release(); verified?.free() }
+    })
   }
   async function replaceLostKey() { const me = publicIdentity(await initClient({ replaceLostKey: true })); identityRef.current = me; setIdentity(me); setPhase('disconnected'); setError('') }
   useEffect(() => page?.watchInvitation(invitation => { if (!spentLinks.current.has(invitation)) { setInitialInvitation(invitation); setError('') } }), [])
@@ -2191,8 +2190,9 @@ export function DeviceProvider({ platform, children, restart }: { platform: Plat
     dismissRotateHint() { if (ready) setRotateHint(ready.principal.network_id, null) },
     dismissPendingRecovery() { if (!ready || !pendingRecovery) return; hideRecovery(ready.principal.network_id, pendingRecovery.checkpoint); setDismissals(count => count + 1) },
     recovery, pauseRecovery, dismissRecovery, recovered, unsavedRecovery, downloadUnsavedRecovery,
-    savedRecovery,
+    savedRecovery, ...rotation.controls,
     forgetUnsavedRecovery() {
+      if (kept.current?.rotation?.pending) return
       const code = kept.current?.code
       setKept(null)
       if (code && (recovered || loadWait().kind === 'valid')) noteSaved(code)
