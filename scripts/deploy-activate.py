@@ -538,7 +538,8 @@ def node_lock(config):
 
 def backup_data(config, destination):
     data = Path(config['data_dir'])
-    with tarfile.open(destination, 'x:gz', dereference=False) as archive:
+    # The Node is down while this runs and a confirmed release deletes the copy, so favor speed.
+    with tarfile.open(destination, 'x:gz', compresslevel=1, dereference=False) as archive:
         for root, directories, names in os.walk(data, followlinks=False):
             for name in [*directories, *names]:
                 path = Path(root) / name
@@ -1235,6 +1236,15 @@ server {
         with TestCase().assertRaises(ValueError, msg='backup followed a symbolic link'):
             backup_data({'data_dir': str(data)}, directory / 'backup.tar.gz')
         assert (data / 'identity.json').read_text() == 'keep'
+        (data / 'escape').unlink()
+        (data / 'nested').mkdir(); (data / 'nested' / 'node.sqlite3').write_bytes(b'rows' * 1024)
+        with patch.object(tarfile, 'open', wraps=tarfile.open) as opened:
+            backup_data({'data_dir': str(data)}, directory / 'fast.tar.gz')
+        assert opened.call_args.kwargs['compresslevel'] == 1, 'offline backup must use fast compression'
+        assert stat.S_IMODE((directory / 'fast.tar.gz').stat().st_mode) == 0o600
+        with tarfile.open(directory / 'fast.tar.gz', 'r:gz') as archive:
+            assert archive.extractfile('identity.json').read() == b'keep'
+            assert archive.extractfile('nested/node.sqlite3').read() == b'rows' * 1024
     with tempfile.TemporaryDirectory() as temporary:
         directory = Path(temporary)
         old, new = directory / 'release-old', directory / 'release-new'

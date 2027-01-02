@@ -51,6 +51,8 @@ use vibeface_secure::{
 };
 
 mod concurrency;
+#[cfg(test)]
+mod join_tests;
 use concurrency::{Authority, Calls, Pushes};
 
 pub const PROLOGUE: &[u8] = b"vibeface:client:v1";
@@ -720,22 +722,32 @@ pub async fn serve_join(node: Arc<Runtime>, connection: Connection, remote: Stri
         move |request: Value| {
             let (node, remote) = (node.clone(), remote.clone());
             async move {
-                let command = decode_join_request(request)?;
-                let mut session = Session {
-                    device_id: remote,
-                    transport: None,
-                    cookie: None,
-                    subscribed: None,
-                    replay: Default::default(),
-                    operator: false,
-                };
-                let result = dispatch(&node, &mut session, Ok(command)).await?;
+                let result = answer_join(&node, &remote, request).await?;
                 Ok(json!({"result":result}))
             }
         },
     )
     .await;
     Ok(())
+}
+
+/// One `vibeface/join/1` request, over QUIC or the gateway, from the device whose key the
+/// transport proved.
+pub(crate) async fn answer_join(
+    node: &Arc<Runtime>,
+    remote: &str,
+    request: Value,
+) -> Result<Value> {
+    let command = decode_join_request(request)?;
+    let mut session = Session {
+        device_id: remote.to_owned(),
+        transport: None,
+        cookie: None,
+        subscribed: None,
+        replay: Default::default(),
+        operator: false,
+    };
+    dispatch(node, &mut session, Ok(command)).await
 }
 
 pub async fn serve_local(node: Arc<Runtime>, socket: ClientSocket, cookie: String) -> Result<()> {
@@ -2190,14 +2202,105 @@ struct PendingJoin {
     pinned: Option<(String, String, String)>,
 }
 
+/// How long QUIC has to itself before the gateway is tried beside it.
+const JOIN_QUIC_HEAD_START: Duration = Duration::from_secs(2);
+/// How long a join keeps trying to reach its entry over the gateway before a request is sent.
+const JOIN_GATEWAY_PATIENCE: Duration = Duration::from_secs(20);
+
 enum JoinLink {
     Direct(Connection),
-    Isolated { net: Arc<Net>, entry: String },
+    Isolated {
+        net: Arc<Net>,
+        entry: String,
+    },
+    Gateway {
+        node: Arc<Runtime>,
+        entry: String,
+        _attach: Option<net::gateway::JoinAttach>,
+    },
 }
 impl JoinLink {
+    /// A link to the ticket's entry Node over QUIC, or over the gateway when QUIC does not
+    /// reach it soon. The choice is made before any request that changes state is sent, and
+    /// holds for the whole join.
+    async fn open(node: &Arc<Runtime>, ticket: &Ticket) -> Result<Self> {
+        let Some(origin) = node
+            .config
+            .network
+            .effective_gateway(node.config.forwarding.any)
+        else {
+            return Self::open_quic(node, ticket, false).await;
+        };
+        let quic = Self::open_quic(node, ticket, true);
+        let gateway = Self::open_gateway(node, ticket, origin);
+        tokio::pin!(quic, gateway);
+        let unreachable = |error: anyhow::Error| {
+            tracing::debug!(event = "join.gateway_unreachable", %error);
+        };
+        match tokio::time::timeout(JOIN_QUIC_HEAD_START, &mut quic).await {
+            Ok(Ok(link)) => return Ok(link),
+            Ok(Err(error)) => {
+                return gateway.await.map_err(|other| {
+                    unreachable(other);
+                    error
+                });
+            }
+            Err(_) => {}
+        }
+        tokio::select! {
+            biased;
+            result = &mut quic => match result {
+                Ok(link) => Ok(link),
+                Err(error) => gateway.await.map_err(|other| {
+                    unreachable(other);
+                    error
+                }),
+            },
+            result = &mut gateway => match result {
+                Ok(link) => Ok(link),
+                Err(other) => {
+                    unreachable(other);
+                    quic.await
+                }
+            },
+        }
+    }
+
+    /// Proves with a read-only `join_check` that the entry answers joins over the gateway.
+    async fn open_gateway(node: &Arc<Runtime>, ticket: &Ticket, origin: String) -> Result<Self> {
+        let client = &node.gateway_client;
+        // A Node that is not running has no attach of its own.
+        let attach = node
+            .net()
+            .is_err()
+            .then(|| client.attach_for_join(node.clone(), origin));
+        ensure!(
+            client.wait_connected(net::DIAL_TIMEOUT).await,
+            "gateway not connected"
+        );
+        let entry = ticket.entry_id();
+        let probe = json!({"method":"join_check","params":{"secret":hex::encode(ticket.secret)}});
+        let (result, _) = client
+            .peer_request(&node.identity, &entry, net::JOIN, &probe, net::DIAL_TIMEOUT)
+            .await;
+        // A refusal is an answer from the authenticated entry too.
+        if let Err(error) = result
+            && net::Unanswered::is(&net::after_peer_send(error, |error| {
+                net::Unanswered::error(error.to_string())
+            }))
+        {
+            bail!("join entry did not answer over the gateway");
+        }
+        Ok(Self::Gateway {
+            node: node.clone(),
+            entry,
+            _attach: attach,
+        })
+    }
+
     /// A link to the ticket's entry Node, dialed at the addresses and relay the ticket carries
     /// and where the mesh or the configured relays find it.
-    async fn open(node: &Runtime, ticket: &Ticket) -> Result<Self> {
+    async fn open_quic(node: &Runtime, ticket: &Ticket, dial: bool) -> Result<Self> {
         let entry = ticket.entry_id();
         let token = net::relay_token(&ticket.invite_hash());
         let network = &node.config.network;
@@ -2301,6 +2404,11 @@ impl JoinLink {
         addrs.extend(relays.into_iter().map(|(url, _)| TransportAddr::Relay(url)));
         link.learn(&EndpointAddr::from_parts(net::endpoint_id(&entry)?, addrs))
             .await;
+        if dial {
+            link.connect(&entry, net::JOIN)
+                .await
+                .context("join entry did not answer")?;
+        }
         Ok(Self::Isolated { net: link, entry })
     }
 
@@ -2316,6 +2424,29 @@ impl JoinLink {
                 net.request(entry, net::JOIN, &request, CALL_TIMEOUT)
                     .await?
             }
+            Self::Gateway { node, entry, .. } => {
+                let deadline = Instant::now() + JOIN_GATEWAY_PATIENCE;
+                loop {
+                    node.gateway_client
+                        .wait_connected(deadline.saturating_duration_since(Instant::now()))
+                        .await;
+                    let (result, sent) = node
+                        .gateway_client
+                        .peer_request(
+                            &node.identity,
+                            entry,
+                            net::JOIN,
+                            &request,
+                            JOIN_GATEWAY_PATIENCE,
+                        )
+                        .await;
+                    // Only a request that never left is tried again.
+                    if sent || Instant::now() >= deadline {
+                        return result;
+                    }
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                }
+            }
         };
         Ok(reply["result"].clone())
     }
@@ -2324,13 +2455,14 @@ impl JoinLink {
         match self {
             Self::Direct(connection) => connection.close(0u32.into(), b"join complete"),
             Self::Isolated { net, .. } => net.close().await,
+            Self::Gateway { .. } => {}
         }
     }
 }
 
 /// `vibeface join`: this Node asks the ticket's entry to admit it and waits for approval.
 pub async fn join_network(dir: &Path, link: &str, name: &str) -> Result<NetworkState> {
-    let node = Runtime::open(dir).await?;
+    let node = Arc::new(Runtime::open(dir).await?);
     let report = |progress| match progress {
         NodeJoin::Confirming { code, admin } => {
             eprintln!("安全码：{code}。在「{admin}」上比对一致后允许。")
@@ -2586,7 +2718,7 @@ async fn unless_cancelled<T>(
 
 /// Joins `node` to the network of the invite, resuming a join this Node already committed to.
 async fn join_as_node(
-    node: &Runtime,
+    node: &Arc<Runtime>,
     link: &str,
     name: &str,
     report: impl Fn(NodeJoin),

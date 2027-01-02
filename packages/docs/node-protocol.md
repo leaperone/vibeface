@@ -253,9 +253,23 @@ Node 使用设备密钥运行 iroh Endpoint。中继地址来自显式配置、�
 
 已授权节点间优先使用直连，必要时经网关转发。发送写操作后丢失回执时，不能自动切换传输再次发送。`bot_decide` 转发给生成该提议的节点。目标设备上的 `check_draft_target` 和 `ticket_received` 只检查能否派发或是否收到原工单。只有 `ticket_dispatch` 会创建执行任务。执行输出日志留在执行设备，按需读取。
 
+Node 经 `/api/gateway/attach` 主动连到网关。连接断开后从 0.5 秒起按指数退避重连，最长间隔 8 秒。保持满 8 秒的连接断开后，无论是否正常关闭，都重新从 0.5 秒开始，因此网关多次重启不会累积等待时间。
+
+### 经网关入网
+
+`vibeface join`、`node_join` 和 `node_join_check` 先走 QUIC。配置了网关（默认即官方网关）时，QUIC 失败或 2 秒内未连通，就同时经网关用 `vibeface/join/1` 向入口 Node 发一次只读 `join_check`。先连通的路径用于本次加入的全过程。未运行的 Node 只在加入期间临时接入网关。两条路径都不通时返回 QUIC 的错误。经网关的请求只在尚未发出时重试，最多约 20 秒；已发出但没有回执的请求不重发，再次运行同一命令可续接。
+
+这条流使用端到端 `Noise_XX`，ALPN 写入 prologue，双方核对设备编号。网关只转发密文。入口 Node 与 QUIC 共用同一套处理：只接受四个入网方法，校验邀请，并等待管理设备核对安全码后批准。`sync` 和 `rpc` 仍只对成员开放。
+
+任何已接入网关的设备都能发起入网流，因此单独限额：
+
+- 网关同时最多转发 128 条，每台 Node 最多 8 条。同一 IPv4 地址或 IPv6 /56 每分钟最多发起 240 次，同一目标每分钟最多 600 次。
+- 每条流中加入方最多发送 8 KiB，入口最多回复 3 MiB。网关在 25 秒后关闭仍未结束的流。
+- 入口 Node 同时最多处理 8 条，同一来源设备最多 2 条。请求必须装进一条不超过 8 KiB 的记录，整条流最多 20 秒。
+
 ### Relay 与公共节点
 
-启用 `relay_listen` 的 Node 运行 `iroh-relay` 服务。relay 接纳本 Node 自己、当前成员 Node，以及带有效邀请令牌 `SHA256("vibeface:relay:v1" ‖ invite_hash)` 的加入者，所以只能经这台 relay 连通的新 Node 要用运行 relay 的 Node 发出的邀请；配置了 `relay_operator_token` 时另外接纳持该令牌的设备，`relay_open` 时接纳任何设备。`relay_blocked` 里的设备一律拒绝，本 Node 与成员 Node 以外的连接超出 `relay_max_clients` 时拒绝，`relay_rate` 限制从每个连接读取的速率。relay 始终只监听回环，由本 Node 在 `relay_listen` 上接收 TCP 连接再转给它；设了 `relay_max_clients_per_ip` 时，同一 IPv4 地址或 IPv6 /56 超出上限的连接直接关闭。前置代理为每条连接生成随机的一次性私有绑定，替换首个请求自带的同名头，准入时必须消费有效绑定，成员 Node 也不例外。缺失、伪造、已消费或重复的绑定均拒绝，所以健康检查之后经 keepalive 或管线化发来的未绑定升级，以及绕过前置代理的未绑定后端连接，都不能接入 relay。转发的连接任一方向结束即关闭两端，客户端连接开启 TCP keepalive。relay 看不到内容，但能看到哪些设备连接它、彼此何时通信和流量大小。
+启用 `relay_listen` 的 Node 运行 `iroh-relay` 服务。relay 接纳本 Node 自己、当前成员 Node，以及带有效邀请令牌 `SHA256("vibeface:relay:v1" ‖ invite_hash)` 的加入者，所以只能经这台 relay 连通、又没有可用网关的新 Node 要用运行 relay 的 Node 发出的邀请；配置了 `relay_operator_token` 时另外接纳持该令牌的设备，`relay_open` 时接纳任何设备。`relay_blocked` 里的设备一律拒绝，本 Node 与成员 Node 以外的连接超出 `relay_max_clients` 时拒绝，`relay_rate` 限制从每个连接读取的速率。relay 始终只监听回环，由本 Node 在 `relay_listen` 上接收 TCP 连接再转给它；设了 `relay_max_clients_per_ip` 时，同一 IPv4 地址或 IPv6 /56 超出上限的连接直接关闭。前置代理为每条连接生成随机的一次性私有绑定，替换首个请求自带的同名头，准入时必须消费有效绑定，成员 Node 也不例外。缺失、伪造、已消费或重复的绑定均拒绝，所以健康检查之后经 keepalive 或管线化发来的未绑定升级，以及绕过前置代理的未绑定后端连接，都不能接入 relay。转发的连接任一方向结束即关闭两端，客户端连接开启 TCP keepalive。relay 看不到内容，但能看到哪些设备连接它、彼此何时通信和流量大小。
 
 公共节点是不加入个人网络的 Node，通常同时提供开放 relay（`relay_open`）和面向任何设备的浏览器转发（`forwarding.any`），并在全网记录里宣告 `relay` 和 `gateway` 角色。它不运行调度、执行和同步，不保存个人网络的事件或附件。显式启用文件交付后，独立 `delivery/` 可以暂存交付密文及服务账本，不授予私人网络权限。浏览器经它的 `/api/client` 按设备编号连到成员 Node，它转发 Noise 密文，看不到内容，但能看到浏览器地址、目标设备编号、时间和流量大小。部署步骤见[从外网访问](node.md#从外网访问)。
 
@@ -271,7 +285,7 @@ Node 使用设备密钥运行 iroh Endpoint。中继地址来自显式配置、�
 
 更新引导节点会同时写入本机配置和运行中的发现网络。可通过 `mesh status --json` 核对 `bootstrap`、`neighbors` 和 `home_relays`。候选地址不能证明已获中继接入权限。
 
-`vibeface join` 和本机网页的 `node_join` 先用票据里的直连地址和 home relay，同时在全网表里查发出邀请的 Node，表里没有时问邻居，再加上配置的 relay；入口的 home relay 不开放时带邀请令牌，全网表里查不到入口时，没有配置令牌的 relay 也带邀请令牌。`vibeface status` 的 `Mesh` 和 `vibeface mesh status` 显示全网是否开启、网络名、记录数和邻居数。入网失败按退避重试，不影响个人网络内的功能。
+`vibeface join` 和本机网页的 `node_join` 先用票据里的直连地址和 home relay，同时在全网表里查发出邀请的 Node，表里没有时问邻居，再加上配置的 relay；入口的 home relay 不开放时带邀请令牌，全网表里查不到入口时，没有配置令牌的 relay 也带邀请令牌。这些路径不通时改经网关，见[经网关入网](#经网关入网)。`vibeface status` 的 `Mesh` 和 `vibeface mesh status` 显示全网是否开启、网络名、记录数和邻居数。入网失败按退避重试，不影响个人网络内的功能。
 
 ## 可选文件交付
 
