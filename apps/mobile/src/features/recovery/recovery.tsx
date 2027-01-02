@@ -7,7 +7,7 @@ import { Alert, Pressable, View } from 'react-native'
 import { Link, useRouter } from 'expo-router'
 import { useDevice, useRecoveryCode } from '@vibeface/client/identity/context.tsx'
 import { passwordCopy, recoveryChanges, recoveryCopy, whenText } from '@vibeface/client/identity/copy.ts'
-import { entryAddress, messageOf, type ConnectionEntry } from '@vibeface/client/lib/node.ts'
+import { entryAddress, messageOf, type ConnectionEntry, type PendingRecovery } from '@vibeface/client/lib/node.ts'
 import { recoveryTarget } from '@vibeface/client/identity/recovery-link.ts'
 import { passphrase, passwordStrength, recoveryFileStem } from '@vibeface/client/lib/secure.ts'
 import { ErrorText } from '@/components/action'
@@ -231,24 +231,25 @@ function useSaveAgain() {
 }
 
 /** A new file this phone made and still holds, offered again until it is confirmed kept apart from its password. */
-function UnsavedRecoveryFile() {
+function UnsavedRecoveryFile({ rotated = false }: { rotated?: boolean }) {
   const { unsavedRecovery, forgetUnsavedRecovery } = useDevice()
   const { save, error } = useSaveAgain()
   const [clearError, setClearError] = useState('')
   if (!unsavedRecovery || !save) return null
   return <View className="gap-3 border-t border-border pt-4">
     <View className="flex-row items-center gap-2"><Icon as={FileKey} className="size-4 text-muted" /><Text role="heading" className="font-medium">{recoveryCopy.saveNew}</Text></View>
-    {hint(KeyRound, recoveryCopy.samePassword)}
+    {rotated ? null : hint(KeyRound, recoveryCopy.samePassword)}
     <SaveRecoveryFile code={unsavedRecovery.code} saved={false} onSaved={(saved) => { if (saved) { try { forgetUnsavedRecovery() } catch (cause) { setClearError(messageOf(cause)) } } }} save={save} />
     <ErrorText error={error || clearError} />
   </View>
 }
 
 /** Someone is recovering the network with a recovery file; this managing phone can stop it before it takes effect. */
-export function RecoveryPendingCard() {
+/** `reopened`: a recovery whose reminder was put away, opened again from settings. */
+export function RecoveryPendingCard({ reopened }: { reopened?: PendingRecovery }) {
   const device = useDevice()
   const { busy, error, run } = useRun()
-  const pending = device.pendingRecovery
+  const pending = device.pendingRecovery ?? reopened
   if (!pending) return null
   const changes = recoveryChanges(pending, device.directory?.members ?? [])
   const confirm = () => Alert.alert(recoveryCopy.confirmAsk, recoveryCopy.confirmNote, [
@@ -257,14 +258,14 @@ export function RecoveryPendingCard() {
   ])
   const stop = () => Alert.alert(recoveryCopy.stopAsk, recoveryCopy.stopNote, [
     { text: '取消', style: 'cancel' },
-    { text: recoveryCopy.stop, style: 'destructive', onPress: () => void run('stop', async ({ current }) => { await device.vetoRecovery(pending.checkpoint); if (current()) void Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success) }) },
+    { text: recoveryCopy.stop, style: 'destructive', onPress: () => void run('stop', async ({ current }) => { await device.vetoRecovery(pending.checkpoint); if (current()) { toast(recoveryCopy.stopDone, 'success'); void Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success) } }) },
   ])
   // Stopping is the safe answer, so it leads at full weight; letting it take effect early comes last and quietest.
   return <ActionCard icon={ShieldAlert} tone="danger" title={recoveryCopy.pending} actions={<View className="w-full gap-2">
     <Button variant="danger" disabled={busy !== null} onPress={stop}>
       <Icon as={Hand} /><Text>{busy ? '处理中' : recoveryCopy.stop}</Text>
     </Button>
-    <Button variant="secondary" disabled={busy !== null} onPress={() => { device.dismissPendingRecovery(); toast(recoveryCopy.itsMeDone(pending.effective_at_ms - device.nodeClockOffset)) }}><Text>{recoveryCopy.itsMe}</Text></Button>
+    {device.pendingRecovery ? <Button variant="secondary" disabled={busy !== null} onPress={() => { device.dismissPendingRecovery(); toast(recoveryCopy.itsMeDone(pending.effective_at_ms - device.nodeClockOffset)) }}><Text>{recoveryCopy.itsMe}</Text></Button> : null}
     <Button variant="ghost" disabled={busy !== null} onPress={confirm}><Icon as={ShieldCheck} /><Text>{recoveryCopy.confirm}</Text></Button>
   </View>}>
     {hint(Hourglass, recoveryCopy.effectiveIn(pending.effective_at_ms - device.nodeClockOffset), 'text-danger')}
@@ -423,6 +424,6 @@ export function ReplaceRecovery() {
     <Button disabled={locked || !picked || !oldPassword || !password} onPress={submit}>
       <Text>{busy ? '处理中' : '换密码并保存新文件'}</Text>
     </Button>
-    {device.recovered ? null : <UnsavedRecoveryFile />}
+    {device.recovered ? null : <UnsavedRecoveryFile rotated />}
   </View>
 }

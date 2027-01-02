@@ -240,7 +240,8 @@ impl ClientKey {
         let connection = Connection::open_endpoint(endpoint, &self.identity).await?;
         Ok(self.session(connection, endpoint.clone()))
     }
-    pub(crate) fn session(&self, connection: Connection, entry: Endpoint) -> Session<'_> {
+    /// Signs over a channel this key already opened to `entry`.
+    pub fn session(&self, connection: Connection, entry: Endpoint) -> Session<'_> {
         Session {
             key: self,
             connection,
@@ -265,6 +266,42 @@ pub struct Directory {
     pub state: NetworkState,
     pub view: AuthorizationView,
     pub now_ms: u64,
+    /// When the Node first saw the current recovery key, if it knows.
+    pub recovery_since_ms: Option<u64>,
+}
+
+impl Directory {
+    fn read(mut result: Value, network_id: &str) -> Result<Self> {
+        let state: NetworkState = serde_json::from_value(result["state"].take())?;
+        ensure!(
+            state.genesis.network_id == network_id,
+            "the Node answered for another personal network"
+        );
+        let now_ms = result["now_ms"].as_u64().context("now_ms is missing")?;
+        let view = state.project_at(now_ms)?;
+        Ok(Self {
+            state,
+            view,
+            now_ms,
+            recovery_since_ms: result["recovery_since_ms"].as_u64(),
+        })
+    }
+
+    /// Whether the recovery `checkpoint` names took effect after `before`.
+    fn took_effect(&self, before: &Directory, checkpoint: &str) -> bool {
+        self.view.epoch > before.view.epoch
+            && !self.view.stopped.iter().any(|hash| hash == checkpoint)
+            && self
+                .view
+                .pending
+                .as_ref()
+                .is_none_or(|pending| pending.checkpoint != checkpoint)
+            && before
+                .state
+                .checkpoints
+                .iter()
+                .all(|known| self.state.checkpoints.contains(known))
+    }
 }
 
 impl Session<'_> {
@@ -280,19 +317,17 @@ impl Session<'_> {
 
     /// Reads the directory and checks every signature in it here, not trusting the Node's view.
     pub async fn directory(&mut self) -> Result<Directory> {
-        let mut result = self.call("directory", json!({})).await?;
-        let state: NetworkState = serde_json::from_value(result["state"].take())?;
-        ensure!(
-            state.genesis.network_id == self.network_id()?,
-            "the Node answered for another personal network"
-        );
-        let now_ms = result["now_ms"].as_u64().context("now_ms is missing")?;
-        let view = state.project_at(now_ms)?;
-        Ok(Directory {
-            state,
-            view,
-            now_ms,
-        })
+        let result = self.call("directory", json!({})).await?;
+        Directory::read(result, self.network_id()?)
+    }
+
+    /// Reads the directory again after a write whose outcome is unknown, on a new channel
+    /// when that one closed.
+    async fn reread(&mut self) -> Result<Directory> {
+        if !self.connection.is_open() {
+            self.connection = Connection::open_endpoint(&self.entry, &self.key.identity).await?;
+        }
+        self.directory().await
     }
 
     async fn govern(&mut self, method: &str, action: GovernanceAction) -> Result<Value> {
@@ -351,8 +386,75 @@ impl Session<'_> {
             device_id,
             cutoff.as_ref().map(|(seq, hash)| (*seq, hash.as_str())),
         )?;
-        self.govern("revoke", GovernanceAction::Revoke(revocation))
+        match self
+            .govern("revoke", GovernanceAction::Revoke(revocation))
             .await
+        {
+            Err(error) if !error.is::<crate::Refused>() => match self.reread().await {
+                Ok(after) if after.view.cutoff(device_id).is_some() => {
+                    Ok(json!({"principal":null,"view":after.view}))
+                }
+                _ => Err(error),
+            },
+            result => result,
+        }
+    }
+
+    /// Approves or stops exactly the recovery the person saw. A lost reply is settled from
+    /// the signed directory; nothing is signed again.
+    pub async fn decide_recovery(&mut self, checkpoint: &str, approve: bool) -> Result<()> {
+        let before = self.directory().await?;
+        let stopped =
+            |directory: &Directory| directory.view.stopped.iter().any(|hash| hash == checkpoint);
+        if !approve && stopped(&before) {
+            return Ok(());
+        }
+        ensure!(
+            before
+                .view
+                .pending
+                .as_ref()
+                .is_some_and(|pending| pending.checkpoint == checkpoint),
+            "this recovery is no longer waiting"
+        );
+        let at_ms = before.now_ms;
+        let (method, action) = if approve {
+            let checkpoint = checkpoint.to_owned();
+            (
+                "approve_recovery",
+                GovernanceAction::Approve { checkpoint, at_ms },
+            )
+        } else {
+            let checkpoint = checkpoint.to_owned();
+            ("veto", GovernanceAction::Veto { checkpoint, at_ms })
+        };
+        let event = GovernanceEvent::unsigned(&before.view, self.key.device_id(), action)?
+            .sign(&self.key.identity)?;
+        let settled = |after: &Directory| {
+            if approve {
+                after.took_effect(&before, checkpoint)
+            } else {
+                stopped(after)
+            }
+        };
+        let outcome = match self.call(method, json!({"event":event})).await {
+            Ok(reply) if approve => Directory::read(reply, self.network_id()?).and_then(|after| {
+                ensure!(
+                    settled(&after),
+                    "this recovery approval did not take effect"
+                );
+                Ok(())
+            }),
+            Ok(_) => Ok(()),
+            Err(error) => Err(error),
+        };
+        match outcome {
+            Err(error) => match self.reread().await {
+                Ok(after) if settled(&after) => Ok(()),
+                _ => Err(error),
+            },
+            done => done,
+        }
     }
 
     /// Approves (`approve`) or stops (`veto`) the recovery waiting in this epoch.
@@ -908,11 +1010,11 @@ fn recovery_members(
     Ok(members)
 }
 
-/// Rotates the recovery key without changing members. The replacement backup is durable
-/// before explicit plan submission, and the original request survives unknown outcomes.
+/// Rotates the recovery key through the remembered Node without changing members. The
+/// replacement backup is durable before explicit plan submission, and the original request
+/// survives unknown outcomes.
 pub async fn prepare_key_rotation(
     key: &ClientKey,
-    entry: Entry,
     recovery_file: &Path,
     password: &str,
     new_file: &Path,
@@ -928,7 +1030,15 @@ pub async fn prepare_key_rotation(
         "recovery file belongs to another personal network"
     );
     let root = Identity::from_secret_hex(&material.root_secret_key)?;
-    let mut session = key.connect(Some(&entry)).await?;
+    // A rotation always goes through the remembered endpoint; the journal only names its Node.
+    let entry = match key.entry() {
+        Some(entry) => entry.clone(),
+        None => Entry {
+            origin: String::new(),
+            node_id: key.remembered_endpoint()?.node_id().to_owned(),
+        },
+    };
+    let mut session = key.connect(None).await?;
     let directory = session.directory().await?;
     ensure!(
         directory.view.recovery_key == root.device_id(),

@@ -1000,7 +1000,13 @@ export function DeviceProvider({ platform, children, restart }: { platform: Plat
     try { event = JSON.parse(verified.governanceTemplate(own().deviceId, JSON.stringify({ type: 'revoke', device_id: deviceId, cutoff_seq: cutoff, cutoff_hash: cutoffHash }))) }
     finally { verified.free() }
     event.signature = await signClient('identity-governance', governancePayload(JSON.stringify(event)))
-    await request('revoke', { event }); await refreshDirectory()
+    try { await request('revoke', { event }) }
+    catch (cause) {
+      // Whether it landed is unknown; the signed directory tells, and nothing is signed again.
+      const after = await request('directory').then(value => { const read = record(value); return verifiedView(read.state, connection.principal.network_id, nodeNow(read)) }).catch(() => null)
+      if (!after?.revoked.some(item => item.device_id === deviceId)) throw cause
+    }
+    await refreshDirectory()
     for (const entry of savedEntries().filter(item => item.device_id === deviceId)) removeEntry(entry)
   }
   /** Takes this device out of its network, then drops its key here: coming back is a join with a new key. */

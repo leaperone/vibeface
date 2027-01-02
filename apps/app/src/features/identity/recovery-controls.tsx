@@ -4,11 +4,11 @@ import { defaultBrowserName } from '@/lib/device-name'
 import { useClipboard } from '@/lib/use-clipboard'
 import { cn } from '@/lib/utils'
 import { encodeQrCode } from '@/lib/qr-code'
-import { Link,useNavigate } from '@tanstack/react-router'
+import { Link } from '@tanstack/react-router'
 import { useDevice,useRecoveryCode } from '@vibeface/client/identity/context.tsx'
 import { passwordCopy,recoveryChanges,recoveryCopy,securityCopy,whenText } from '@vibeface/client/identity/copy.ts'
 import { recoveryEntry,recoveryLink } from '@vibeface/client/identity/recovery-link.ts'
-import { entryAddress,messageOf,parseEntry } from '@vibeface/client/lib/node.ts'
+import { entryAddress,messageOf,parseEntry,type PendingRecovery } from '@vibeface/client/lib/node.ts'
 import { passphrase,passwordStrength,recoveryFileStem } from '@vibeface/client/lib/secure.ts'
 import { useGenerationAction } from '@vibeface/client/lib/use-generation-action.ts'
 import { Button } from '@vibeface/uiarc/button/button.tsx'
@@ -19,8 +19,7 @@ import { Textarea } from '@vibeface/uiarc/textarea/textarea.tsx'
 import { ArchiveRestore,BellRing,CalendarClock,ChevronRight,CircleCheck,CircleMinus,CirclePlus,Copy,Download,FileKey,FileWarning,Hand,Hourglass,KeyRound,Laptop,LifeBuoy,ScanLine,Shield,ShieldAlert,ShieldCheck,ShieldX,Smartphone,WifiOff,type LucideIcon } from 'lucide-react'
 import { useEffect,useMemo,useRef,useState,type ReactNode } from 'react'
 
-/** Where the reminder to change the recovery password leads: settings with that form open. */
-const PASSWORD_HASH = 'recovery-password'
+const PASSWORD_FORM = 'recovery-password'
 
 function field(form: HTMLFormElement, name: string) { const element = form.elements.namedItem(name); return element instanceof HTMLInputElement || element instanceof HTMLTextAreaElement ? element.value : '' }
 /** A failed try keeps the chosen file and name; only typed passwords leave the page. */
@@ -72,13 +71,14 @@ export function PhoneRecovery() {
 }
 
 /** Someone is recovering the network with a recovery file; a manager here can stop it before it takes effect. */
-export function RecoveryPendingCard() {
+/** `reopened`: a recovery whose reminder was put away, opened again from settings. */
+export function RecoveryPendingCard({ reopened }: { reopened?: PendingRecovery }) {
   const device = useDevice()
   const { busy: action, error, run } = useGenerationAction(device.connectionGeneration)
   const busy = Boolean(action)
   // Either decision changes access, so both require confirmation, as on the phone.
   const [confirming, setConfirming] = useState<'confirm' | 'stop' | null>(null)
-  const pending = device.pendingRecovery
+  const pending = device.pendingRecovery ?? reopened
   if (!pending) return null
   const changes = recoveryChanges(pending, device.directory?.members ?? [])
   return <ActionCard icon={ShieldAlert} tone="danger" title={recoveryCopy.pending} meta={recoveryCopy.effectiveIn(pending.effective_at_ms - device.nodeClockOffset)} actions={confirming || busy ? <>
@@ -94,7 +94,7 @@ export function RecoveryPendingCard() {
     })}><BusyIcon busy={busy} icon={confirming === 'stop' ? Hand : ShieldCheck} />{confirming === 'stop' ? recoveryCopy.stop : recoveryCopy.confirm}</Button>
   </> : <>
     <Button type="button" onClick={() => setConfirming('confirm')}><ShieldCheck aria-hidden="true" />{recoveryCopy.confirm}</Button>
-    <Button type="button" variant="ghost" onClick={() => { device.dismissPendingRecovery(); toast(recoveryCopy.itsMeDone(pending.effective_at_ms - device.nodeClockOffset), { icon: Hourglass }) }}>{recoveryCopy.itsMe}</Button>
+    {device.pendingRecovery ? <Button type="button" variant="ghost" onClick={() => { device.dismissPendingRecovery(); toast(recoveryCopy.itsMeDone(pending.effective_at_ms - device.nodeClockOffset), { icon: Hourglass }) }}>{recoveryCopy.itsMe}</Button> : null}
     <Button type="button" variant="danger" onClick={() => setConfirming('stop')}><Hand aria-hidden="true" />{recoveryCopy.stop}</Button>
   </>}>
     {confirming || busy ? <div role="alert" className="grid gap-1 rounded-control bg-danger-subtle px-3 py-2">
@@ -116,13 +116,13 @@ export function RecoveryPendingCard() {
   </ActionCard>
 }
 
-/** Atop every page while a recovery waits: a manager sees it without going home, and one tap leads to 待处理 there. */
+/** Atop every page while a recovery waits: a manager sees it anywhere, and one tap leads to its card in settings. */
 export function RecoveryAlert() {
   const device = useDevice()
   const pending = device.pendingRecovery
   if (!pending) return null
   return <div className="mx-auto w-full max-w-(--page-width) shrink-0 px-4 pt-3 sm:px-6">
-    <Link to="/" className="flex min-h-11 min-w-0 items-center gap-2.5 rounded-panel border border-danger-border bg-surface py-1.5 ps-1.5 pe-3  transition-colors hover:bg-danger-subtle">
+    <Link to="/settings" className="flex min-h-11 min-w-0 items-center gap-2.5 rounded-panel border border-danger-border bg-surface py-1.5 ps-1.5 pe-3  transition-colors hover:bg-danger-subtle">
       <span className="grid size-8 shrink-0 place-items-center rounded-control bg-danger-subtle text-danger  ring-danger-border"><ShieldAlert aria-hidden="true" className="size-4" /></span>
       <span className="min-w-0 flex-1 truncate font-medium">{recoveryCopy.pending}</span>
       <span className="shrink-0 text-sm text-danger tabular-nums">{recoveryCopy.effectiveIn(pending.effective_at_ms - device.nodeClockOffset)}</span>
@@ -132,12 +132,12 @@ export function RecoveryAlert() {
 }
 
 /** Left after stopping a recovery: whoever started it holds the file, so a new password retires it. */
-export function RotateHintCard() {
+export function RotateHintCard({ onRotate }: { onRotate(): void }) {
   const device = useDevice()
-  const navigate = useNavigate()
+  if (!device.rotateHint) return null
   return <ActionCard icon={ShieldAlert} title={recoveryCopy.leaked} actions={<>
     <Button type="button" variant="ghost" onClick={device.dismissRotateHint}>{recoveryCopy.later}</Button>
-    <Button type="button" onClick={() => void navigate({ to: '/settings', hash: PASSWORD_HASH })}>{recoveryCopy.rotate}</Button>
+    <Button type="button" onClick={onRotate}>{recoveryCopy.rotate}</Button>
   </>}>
     <p className="flex items-center gap-2 text-sm text-secondary"><Hand aria-hidden="true" className="size-4 shrink-0" />{recoveryCopy.leakedNote}</p>
   </ActionCard>
@@ -264,7 +264,8 @@ export function RecoveryReview() {
 }
 
 /** Find devices again with the recovery file (connection page only), or re-seal that file with a new password. */
-export function RecoveryControls({ only }: { only?: 'restore' | 'passphrase' }) {
+/** `asked`: how often the reminder beside it asked for the password form; each ask opens it. */
+export function RecoveryControls({ only, asked = 0 }: { only?: 'restore' | 'passphrase'; asked?: number }) {
   const device = useDevice()
   const localEntry = device.localSetup?.entry
   const target = device.ready?.entry || device.entry || localEntry
@@ -273,9 +274,10 @@ export function RecoveryControls({ only }: { only?: 'restore' | 'passphrase' }) 
   const [password, setPassword] = useState('')
   const [tried, setTried] = useState(false)
   const [mismatch, setMismatch] = useState(false)
-  const [open, setOpen] = useState(only ?? (typeof location !== 'undefined' && location.hash === `#${PASSWORD_HASH}` ? 'passphrase' : undefined))
+  const [open, setOpen] = useState(only)
+  useEffect(() => { if (asked) setOpen('passphrase') }, [asked])
   // Opened from the reminder: the form may sit below the fold on a phone.
-  useEffect(() => { if (open === 'passphrase' && !only) document.getElementById(PASSWORD_HASH)?.scrollIntoView({ block: 'center' }) }, [])
+  useEffect(() => { if (asked && open === 'passphrase') document.getElementById(PASSWORD_FORM)?.scrollIntoView({ block: 'center' }) }, [asked, open])
   const row = useRef<HTMLButtonElement>(null)
   const fold = useRef<HTMLElement>(null)
   // Folding the form away takes the focused control with it; its row takes the focus back.
@@ -342,7 +344,7 @@ export function RecoveryControls({ only }: { only?: 'restore' | 'passphrase' }) 
         <InlineError error={error || null} />
         <div className="flex flex-wrap justify-end gap-2">{!only ? <Button type="button" variant="ghost" onClick={close}>取消</Button> : null}<Button type="submit" aria-busy={busy || undefined}><BusyIcon busy={busy} icon={Download} />换密码并下载新文件</Button></div>
       </fieldset></form>
-    </>, PASSWORD_HASH) : null
+    </>, PASSWORD_FORM) : null
   const done = status ? <p role="status" className={only ? 'text-sm text-success' : 'px-4 py-3 text-sm text-success'}>{status}</p> : null
   const unsaved = device.unsavedRecovery && !device.recovered ? <section className="grid gap-3 px-4 pt-1 pb-4 sm:ps-15"><UnsavedRecoveryFile landing={() => row.current} /></section> : null
   if (only) return <div className="grid gap-4">{restoreForm}{passphraseForm}{done}</div>

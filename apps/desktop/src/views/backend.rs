@@ -2,6 +2,8 @@
 //! `vibeface_client::Client` for persistent Bots, Tickets, and Devices, with per-Bot opt-in
 //! local HTTPS direct fallback (memory-only keys, scoped continuity, and once-only `bot_import_turn`
 //! / `bot_import_status` replication on reconnect).
+mod governance;
+
 use crate::{
     host::DesktopHost,
     ui::{
@@ -108,6 +110,10 @@ pub enum Command {
         code: String,
         manage: bool,
     },
+    Govern {
+        network_generation: u64,
+        command: crate::views::governance::GovernanceCommand,
+    },
 }
 
 /// The backend can be busy before it publishes an in-flight snapshot. Reserve the key
@@ -196,6 +202,11 @@ pub enum Event {
         bot_id: String,
     },
     WriteDiscarded(WriteKey),
+    GovernanceDone {
+        generation: u64,
+        text: Option<String>,
+        error: bool,
+    },
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -244,6 +255,7 @@ pub struct Backend {
     bot_thread_seq: BTreeMap<String, u64>,
     ticket_list_seq: u64,
     poll_ticks: u32,
+    hidden_recoveries: BTreeMap<String, String>,
     events: mpsc::UnboundedSender<Event>,
     snapshots: watch::Sender<Arc<DesktopState>>,
 }
@@ -285,6 +297,7 @@ impl Backend {
                 bot_thread_seq: BTreeMap::new(),
                 ticket_list_seq: 0,
                 poll_ticks: 0,
+                hidden_recoveries: BTreeMap::new(),
                 events: event_tx,
                 snapshots: snap_tx,
             };
@@ -671,6 +684,7 @@ impl Backend {
         self.identity = None;
         self.state.last_invite_link = None;
         self.state.pending_joins.clear();
+        self.state.governance = None;
         self.pushes = None;
         self.state.connected = false;
         self.state.status_label = "已断开".into();
@@ -742,6 +756,7 @@ impl Backend {
         );
         self.identity = Some(key);
         self.client = Some(client.clone());
+        self.refresh_governance().await;
         if !was_connected {
             self.sync_all_pending_direct_turns(&client).await;
         }
@@ -756,10 +771,17 @@ impl Backend {
                     return;
                 }
                 self.poll_ticks = 0;
+                if matches!(
+                    payload["payload"]["type"].as_str(),
+                    Some("changed" | "resync")
+                ) {
+                    self.refresh_governance().await;
+                }
                 self.refresh_live_state(false).await;
             }
             Err(broadcast::error::RecvError::Lagged(_)) => {
                 self.poll_ticks = 0;
+                self.refresh_governance().await;
                 self.refresh_live_state(false).await;
             }
             Err(broadcast::error::RecvError::Closed) => {
@@ -1746,7 +1768,14 @@ impl Backend {
                 self.state.tickets_loading = true;
                 self.publish();
                 let res: Result<()> = async {
+                    let was_open = self
+                        .client
+                        .as_ref()
+                        .is_some_and(|c| c.connection().is_open());
                     let client = self.ensure_client().await?;
+                    if was_open {
+                        self.refresh_governance().await;
+                    }
                     self.state.nodes = client.nodes().await?;
                     if let Err(err) = self.refresh_bots_read_only(&client).await {
                         self.state.bots_error = Some(format!("{err:#}"));
@@ -2279,6 +2308,10 @@ impl Backend {
                 }
                 self.state.pending_joins = read_join_reviews(&mut session).await?;
             }
+            Command::Govern {
+                network_generation,
+                command,
+            } => self.govern(network_generation, command).await,
         }
         Ok(())
     }

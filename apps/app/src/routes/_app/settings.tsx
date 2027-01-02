@@ -1,3 +1,4 @@
+import { SecuritySettings } from '@/features/identity/security-settings'
 import { Link, createFileRoute } from '@tanstack/react-router'
 import { useDevice } from '@vibeface/client/identity/context.tsx'
 import { Button } from '@vibeface/uiarc/button/button.tsx'
@@ -11,6 +12,8 @@ function SettingsPage() {
   return (
     <div className="flex flex-col gap-4">
       <h1 className="text-xl font-medium">设置</h1>
+
+      <SecuritySettings />
 
       <Card title="设备与网络">
         <div className="flex flex-wrap gap-3">

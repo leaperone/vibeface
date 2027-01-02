@@ -143,6 +143,10 @@ export const lostKeyText = (self: string) => `${self}保存的登录信息不见
 export const soleManager = (members: readonly Member[], me: string | undefined) =>
   members.some((member) => member.device_id === me && member.manage) && !members.some((member) => member.device_id !== me && member.manage)
 
+/** A manager may remove any other device, managers included; this device and the node it connects through stay. */
+export const removable = (deviceId: string, me: string | undefined, entry: string | undefined) =>
+  Boolean(me && entry) && deviceId !== me && deviceId !== entry
+
 /** Hours until `at`, at least one while it has not passed. */
 export const hoursUntil = (at: number, now = Date.now()) => Math.max(1, Math.ceil((at - now) / 3_600_000))
 
@@ -233,7 +237,15 @@ export function recoveryChanges(pending: PendingRecovery, current: Member[]) {
 
 export const deviceCopy = {
   offline: '确认它开着，并且已联网',
+  manage: '设为管理设备',
   manageHint: '能添加、移除设备，改设置，拦下找回',
+  members: '已加入的设备',
+  manager: '管理设备',
+  connected: '当前连接',
+  remove: '移除',
+  removeNamed: (name: string) => `移除「${name}」`,
+  removeAsk: (name: string) => `移除「${name}」？`,
+  removed: (name: string) => `已移除「${name}」`,
   /** Turning management off waits for a confirmation; `left`: management devices after it. */
   unmanageAsk: (name: string) => `取消「${name}」的管理权限？`,
   unmanageNote: (left: number) => left === 1 ? '之后只剩 1 台管理设备。它丢了或清了数据，就只能用恢复文件找回' : `之后还有 ${left} 台管理设备`,
@@ -264,7 +276,7 @@ export const deviceCopy = {
   /** This computer has a provider installed but no use of any turned on, as a computer that just joined starts. */
   aiOff: '这个节点的 AI 还没开',
   /** Ends on what removal cannot do: whatever already reached that device stays there. */
-  removeNotice: (bot: boolean) => `${['移除后它无法再连接，要再用需重新加入', bot ? '上面的 Bot 会停止' : null, '对话记录会保留'].filter(Boolean).join('，')}。它已经拿到的内容删不掉。`,
+  removeNotice: '移除后它无法再连接，要再用需重新加入。它已经拿到的内容删不掉。',
   /**
    * Plain-language explanation of the two jobs on a node: one AI handles conversation & coordination, any number execute tasks.
    */
@@ -434,6 +446,7 @@ export const securityCopy = {
   managers: '管理设备',
   managerCount: (count: number) => `${count} 台`,
   recovery: '找回',
+  reopen: '查看',
   noRecovery: '无待生效',
   recoveryIn: (at: number, now = Date.now()) => `${hoursUntil(at, now)} 小时后生效`,
   password: '恢复密码',

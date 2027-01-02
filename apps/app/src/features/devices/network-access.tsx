@@ -45,11 +45,8 @@ function Admission({ request, onJoined }: { request: JoinRequest; onJoined(): vo
       </p>
       {!elsewhere && request.code ? <SafetyCode code={request.code} /> : null}
       {!elsewhere && request.code && request.kind === 'client' ? (
-        <label className="flex min-h-11 items-center gap-2 text-sm">
-          <Checkbox aria-label="设为管理设备" checked={manage} disabled={!!busy}
-            onCheckedChange={(value) => setManage(value === true)} />
-          设为管理设备
-        </label>
+        <Checkbox label={deviceCopy.manage} description={deviceCopy.manageHint} checked={manage} disabled={!!busy}
+          onCheckedChange={(value) => setManage(value === true)} />
       ) : null}
       <InlineError error={error} />
     </ActionCard>

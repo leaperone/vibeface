@@ -2605,6 +2605,27 @@ test('a revoked browser stops reconnecting, forgets the network and goes to the 
 
 const leaves = (app: ReturnType<typeof deviceHarness>) => app.requests.filter(request => request.method === 'revoke').map(request => plain(request.params.event))
 
+for (const landed of [true, false]) test(`a lost reply to removing another device ${landed ? 'resolves from the signed directory' : 'keeps the error'} without signing again`, async () => {
+  const app = deviceHarness({ management: true, saved: true })
+  app.directory.view = { ...app.directory.view, members: [...app.directory.view.members, { device_id: remote, kind: 'client', name: 'phone', manage: true }] }
+  try {
+    app.render(); await settle(); app.render()
+    await assert.rejects(app.render().revoke(subject))
+    await assert.rejects(app.render().revoke(target))
+    const reply = deferred(); app.holds.set('revoke', reply)
+    const removing = app.render().revoke(remote)
+    await until(() => leaves(app).length === 1)
+    if (landed) app.directory.view = { ...app.directory.view, members: app.directory.view.members.filter(member => member.device_id !== remote), revoked: [{ device_id: remote, cutoff_seq: 0, cutoff_hash: null }] }
+    const cause = new Error('revoke reply lost')
+    reply.reject(cause)
+    if (landed) await removing
+    else await assert.rejects(removing, error => error === cause)
+    assert.equal(app.render().directory?.members.some(member => member.device_id === remote), !landed)
+    assert.deepEqual(app.signatures, ['identity-governance'])
+    assert.equal(leaves(app).length, 1)
+  } finally { app.close() }
+})
+
 test('断开 revokes this browser\'s own key, and the next join offers a new one', async () => {
   const app = deviceHarness({ saved: true })
   try {

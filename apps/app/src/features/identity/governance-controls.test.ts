@@ -1,0 +1,109 @@
+import assert from 'node:assert/strict'
+import test from 'node:test'
+import { fileURLToPath } from 'node:url'
+import { deviceCopy, recoveryCopy, securityCopy } from '@vibeface/client/identity/copy.ts'
+import { checkpoint, governanceDevice, governanceScreen, me, other, spare } from '../../lib/governance-test-harness.ts'
+
+const root = fileURLToPath(new URL('../../../', import.meta.url))
+class Field { value: string; files: unknown[]; constructor(value = '', files: unknown[] = []) { this.value = value; this.files = files } focus() {} }
+
+function screen(file: string, device: Record<string, any>, pathname = '/', name?: string) {
+  return governanceScreen(root, `src/${file}`, device, {
+    name,
+    live: ['identity/recovery-controls', 'identity/security-settings', 'devices/device-members', 'devices/network-access'],
+    globals: { window: { addEventListener() {}, removeEventListener() {} }, HTMLInputElement: Field, HTMLTextAreaElement: Field, document: { addEventListener() {}, removeEventListener() {}, activeElement: null, body: null, getElementById: () => null } },
+    modules: {
+      '@tanstack/react-router': { createFileRoute: () => (options: unknown) => options, useRouterState: () => pathname },
+      '@vibeface/client/bots-context.tsx': { useBotsStore: () => ({}) },
+      '@/components/arc/product-kit': { useAction: () => ({ busy: null, error: null, run: (_: string, work: () => unknown) => work() }) },
+      '@/lib/utils': { cn: () => '' },
+      '@/lib/qr-code': { encodeQrCode: () => ({ kind: 'empty' }) },
+      '@/lib/use-clipboard': { useClipboard: () => ({ state: { status: 'idle' } }) },
+    },
+  })
+}
+
+test('the devices page removes another device only after confirming', async () => {
+  const { device, calls } = governanceDevice()
+  const page = screen('routes/_app/devices.index.tsx', device)
+  assert.ok(page.find('SettingsRow', '我的设备'))
+  assert.equal(page.find('Button', deviceCopy.removeNamed('我的设备')), undefined)
+  assert.equal(page.find('Button', deviceCopy.removeNamed('书房')), undefined)
+  await page.press('Button', deviceCopy.removeNamed('旧手机'))
+  assert.ok(page.page().includes(deviceCopy.removeNotice))
+  await page.press('Button', '取消')
+  assert.deepEqual(calls, [])
+  for (const name of ['旧手机', '旧电脑']) {
+    await page.press('Button', deviceCopy.removeNamed(name))
+    assert.ok(page.find('SettingsRow', deviceCopy.removeAsk(name)))
+    const confirm = page.all().find(item => item.type === 'Button' && item.props.variant === 'danger')
+    assert.ok(confirm)
+    confirm.props.onClick()
+    await new Promise(setImmediate)
+    page.render()
+  }
+  assert.deepEqual(calls, [['revoke', other], ['revoke', spare]])
+  assert.deepEqual(page.toasts, [deviceCopy.removed('旧手机'), deviceCopy.removed('旧电脑')])
+})
+
+test('the join approval switch says what a manager can do', () => {
+  const { device } = governanceDevice()
+  device.joins = [{ join_id: 'j', status: 'confirming', kind: 'client', name: '新手机', admin_id: me, code: '123456' }]
+  const box = screen('routes/_app/devices.index.tsx', device).get('Checkbox', deviceCopy.manage)
+  assert.equal(box.description, deviceCopy.manageHint)
+})
+
+test('a waiting recovery shows on every page and leads to settings', () => {
+  const { device } = governanceDevice(true, true)
+  for (const pathname of ['/', '/devices', '/settings/logs']) {
+    const shell = screen('features/tickets/tickets-shell.tsx', device, pathname, 'TicketsShell')
+    assert.ok(shell.all().some(item => item.type === 'Link' && item.props.to === '/settings' && shell.text(item).includes(recoveryCopy.pending)))
+  }
+  assert.ok(!screen('features/tickets/tickets-shell.tsx', device, '/settings', 'TicketsShell').page().includes(recoveryCopy.pending))
+})
+
+for (const [action, call] of [[recoveryCopy.stop, 'veto'], [recoveryCopy.confirm, 'approve']]) test(`settings can ${call} a waiting recovery after confirming`, async () => {
+  const { device, calls } = governanceDevice(true, true)
+  const page = screen('routes/_app/settings.tsx', device)
+  await page.press('Button', action)
+  assert.deepEqual(calls, [])
+  await page.press('Button', action)
+  assert.deepEqual(calls, [[call, checkpoint]])
+})
+
+test('a put-away recovery opens again from settings', async () => {
+  const { device, calls } = governanceDevice(true, true)
+  const page = screen('routes/_app/settings.tsx', device)
+  await page.press('Button', recoveryCopy.itsMe)
+  assert.equal(page.find('Button', recoveryCopy.stop), undefined)
+  await page.press('SettingsRow', securityCopy.recovery)
+  assert.equal(page.find('Button', recoveryCopy.itsMe), undefined)
+  await page.press('Button', recoveryCopy.stop)
+  await page.press('Button', recoveryCopy.stop)
+  assert.deepEqual(calls, [['veto', checkpoint]])
+})
+
+test('settings and the reminder after a stop open the recovery password form', async () => {
+  const { device, calls } = governanceDevice()
+  const page = screen('routes/_app/settings.tsx', device)
+  assert.equal(page.find('form'), undefined)
+  await page.press('SettingsRow', securityCopy.password)
+  assert.ok(page.find('form'))
+  await page.press('Button', '取消')
+  assert.equal(page.find('form'), undefined)
+  device.rotateHint = true
+  page.render()
+  await page.press('Button', recoveryCopy.rotate)
+  const file = new File(['fixture'], 'recovery.json')
+  const fields: Record<string, Field> = { bundle: new Field('', [file]), old_password: new Field('old-passphrase'), password: new Field('new-passphrase-42'), confirm_password: new Field('new-passphrase-42') }
+  page.get('form').onSubmit({ preventDefault() {}, currentTarget: { elements: { namedItem: (name: string) => fields[name] }, querySelectorAll: () => [] } })
+  await new Promise(setImmediate)
+  assert.equal(calls.length, 1)
+  assert.equal(JSON.stringify(calls[0]), JSON.stringify(['replace', { file, oldPassword: 'old-passphrase', password: 'new-passphrase-42' }]))
+})
+
+test('a device without management sees none of these controls', () => {
+  const { device } = governanceDevice(false, true)
+  assert.equal(screen('routes/_app/devices.index.tsx', device).find('SettingsGroup'), undefined)
+  assert.equal(screen('routes/_app/settings.tsx', device).find('SettingsGroup'), undefined)
+})
