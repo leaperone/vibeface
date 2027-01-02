@@ -322,6 +322,7 @@ pub struct Runtime {
     project_cache: Mutex<projects::ProjectCache>,
     bot_slots: Arc<tokio::sync::Semaphore>,
     pub(crate) active_tickets: std::sync::Mutex<HashMap<String, watch::Sender<bool>>>,
+    ticket_drain: tickets::TicketDrain,
     pub maintenance: Arc<Gate>,
     pub local_access: Arc<crate::local_access::LocalAccess>,
     pub(crate) forwards: crate::client::Forwards,
@@ -450,6 +451,7 @@ impl Runtime {
             project_cache: Mutex::default(),
             bot_slots: Arc::new(tokio::sync::Semaphore::new(4)),
             active_tickets: std::sync::Mutex::new(HashMap::new()),
+            ticket_drain: tickets::TicketDrain::default(),
             maintenance: Arc::new(Gate::new(dir.join("update-pending.json").try_exists()?)),
             local_access,
             forwards,
@@ -659,10 +661,6 @@ impl Runtime {
     #[allow(dead_code)]
     pub(crate) async fn handle_system_wake(&self, _wake: crate::power::WakeEvent) {
         self.sync_wakeup.notify_one();
-    }
-
-    pub(crate) async fn maintenance_idle(&self) -> Result<()> {
-        Ok(())
     }
 
     pub(crate) fn spawn_background(
@@ -1199,16 +1197,7 @@ impl Runtime {
     }
 
     pub async fn shutdown(&self) {
-        let active: Vec<_> = self
-            .active_tickets
-            .lock()
-            .expect("active_tickets")
-            .values()
-            .cloned()
-            .collect();
-        for tx in active {
-            let _ = tx.send(true);
-        }
+        self.drain_tickets(tickets::TICKET_DRAIN_TIMEOUT).await;
         self.delivery.shutdown().await;
         self.background_tasks.shutdown().await;
         if let Ok(net) = self.net() {

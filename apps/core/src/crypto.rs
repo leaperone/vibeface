@@ -346,7 +346,10 @@ pub fn validate_entry(entry: &JournalEntry) -> Result<()> {
                 "ticket result_text exceeds maximum size"
             );
             if let Some(reason) = failure_reason {
-                ensure!(reason.len() <= 4096, "failure_reason too large");
+                ensure!(
+                    reason.len() <= MAX_TICKET_FAILURE_BYTES,
+                    "failure_reason too large"
+                );
             }
         }
         EntryBody::TicketCancelled {
@@ -358,7 +361,10 @@ pub fn validate_entry(entry: &JournalEntry) -> Result<()> {
             validate_ticket_id(ticket_id).map_err(anyhow::Error::msg)?;
             ensure!(is_hex64(cancelled_by), "invalid cancelled_by");
             if let Some(r) = reason {
-                ensure!(r.len() <= 1024, "cancel reason too large");
+                ensure!(
+                    r.len() <= MAX_TICKET_CANCEL_BYTES,
+                    "cancel reason too large"
+                );
             }
         }
     }
