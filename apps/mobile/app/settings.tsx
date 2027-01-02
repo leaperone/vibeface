@@ -6,11 +6,16 @@ import { Text } from '@/components/arc/text'
 import { SecuritySettings } from '@/features/recovery/security-settings'
 import { useDevice } from '@vibeface/client/identity/context.tsx'
 import { router } from 'expo-router'
-import { Pressable, ScrollView, View } from 'react-native'
+import { JoinRequests } from '@/features/devices/join-requests'
+import { Alert, Pressable, ScrollView, View } from 'react-native'
 import { SafeAreaView } from 'react-native-safe-area-context'
 
 export default function SettingsScreen() {
   const { ready, disconnect } = useDevice()
+  const confirmDisconnect = () => Alert.alert('断开当前网络？', '这台手机仍是这个网络的成员，数据不会被删除。之后可以在连接页点“重新连接”回来。', [
+    { text: '取消', style: 'cancel' },
+    { text: '断开', style: 'destructive', onPress: disconnect },
+  ])
   return (
     <SafeAreaView edges={['left', 'right']} style={{ flex: 1 }}>
       <ScrollView contentInsetAdjustmentBehavior="automatic" className="flex-1 px-4" contentContainerClassName="gap-4 pb-8 pt-3">
@@ -22,6 +27,8 @@ export default function SettingsScreen() {
           <Text className="flex-1 font-medium">工单</Text>
           <Icon as={ChevronRight} className="size-4 text-muted" />
         </Pressable>
+
+        <JoinRequests />
 
         <SettingsSection title="聊天">
           <Pressable accessibilityRole="button" onPress={() => router.push('/phone-api')}
@@ -60,8 +67,8 @@ export default function SettingsScreen() {
 
         <SettingsSection title="连接">
           <Card>
-            <Text className="text-sm text-secondary">断开后，本机将停止访问当前网络，数据不会被删除。</Text>
-            <Button variant="danger" onPress={disconnect} disabled={!ready}>
+            <Text className="text-sm text-secondary">断开后，本机将停止访问当前网络，数据不会被删除，随时可以重新连接。</Text>
+            <Button variant="danger" onPress={confirmDisconnect}>
               <Text>断开当前网络</Text>
             </Button>
           </Card>

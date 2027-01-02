@@ -8,6 +8,7 @@ import { botErrorMessage } from '@vibeface/client/bots.ts'
 import { useDevice } from '@vibeface/client/identity/context.tsx'
 import { listNodes, type NodeInfo } from '@vibeface/client/nodes.ts'
 import { router, useFocusEffect } from 'expo-router'
+import { JoinRequests } from '@/features/devices/join-requests'
 import { MonitorSmartphone } from 'lucide-react-native'
 import { useCallback, useEffect, useState } from 'react'
 import { Pressable, ScrollView, View } from 'react-native'
@@ -62,6 +63,7 @@ export default function DevicesScreen() {
           </Button>
         </View>
 
+        <JoinRequests />
         {ready?.principal.can_manage ? (
           <Button variant="secondary" onPress={() => router.push('/add-device')}>
             <Text>添加设备与审批入网</Text>

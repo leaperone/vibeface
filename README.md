@@ -59,7 +59,7 @@ The shell steps below are for Apple Silicon Macs and Linux x64 or ARM64 with gli
 
 3. Open `http://localhost:4790` in the browser on that computer.
 4. Create your personal network. Download the recovery file and keep its password somewhere safe.
-5. Open **设备与节点** in the web app, select the computer and click **探测代理**. Enable the Agent under **执行代理开关**. For project work, save an allowed root directory on the target computer.
+5. Open **设备与节点** in the web app, select the computer and click **检查可用性**. Enable the Agent under **执行代理**. For project work, save an allowed root directory on the target computer.
 6. In **Bot 对话**, create a Bot with that Agent and send a test message. To run work, review the Ticket draft and click **确认并派发**. You can also create an independent Ticket in **工单**.
 
 The default data directory is `~/.vibeface`. The first run initializes only a missing or empty directory. See the [quick start](packages/docs/quick-start.md) for the full walkthrough.

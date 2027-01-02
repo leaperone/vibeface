@@ -80,6 +80,11 @@ function entryTrace(ready: ConnectionOwner, session: NodeSessionPath | null, cli
   if (session?.kind === "websocket") return {
     pathLabel: "网页直达节点", hops: [client, { ...node, via: "网页连接", address: entry.address }], routeNotice: null, returnPath: null,
   }
+  if (session?.kind === "gateway") return {
+    pathLabel: "经转发节点",
+    hops: [client, { kind: "gateway", name: "转发节点", via: "网页连接", address: entry.address }, { ...node, via: "网页连接" }],
+    routeNotice: null, returnPath: null,
+  }
   if (session?.kind === "quic" && session.upstreamDeviceId !== entry.device_id) {
     const gateway: ConnectionHop = {
       kind: "gateway", name: nameFor(session.upstreamDeviceId) || "转发节点", via: "网页连接",

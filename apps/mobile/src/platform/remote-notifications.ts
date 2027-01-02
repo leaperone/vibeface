@@ -13,7 +13,6 @@ const MAX_TRACKED_KEYS = 64
 const states = new Map<string, RemoteNotificationState>()
 const listeners = new Set<() => void>()
 const work = new Map<string, Promise<RemoteNotificationState>>()
-const erasing = new Set<string>()
 const keyOf = (connection: ReadyConnection) => JSON.stringify([connection.principal.network_id, connection.principal.device_id, connection.entry.device_id])
 function publish(key: string, value: RemoteNotificationState) {
   states.delete(key)
@@ -37,7 +36,7 @@ export const remoteNotifications = {
     const key = keyOf(connection)
     const previous = work.get(key) ?? Promise.resolve<RemoteNotificationState>({ kind: 'off' })
     const next = previous.catch(() => ({ kind: 'off' as const })).then(async (): Promise<RemoteNotificationState> => {
-      if (!connection.isCurrent() || preferences.enabled && erasing.has(key)) return { kind: 'off' }
+      if (!connection.isCurrent()) return { kind: 'off' }
       try {
         if (!preferences.enabled || (await Notifications.getPermissionsAsync()).status !== 'granted') {
           await connection.rpc('unregister_push')
@@ -46,7 +45,7 @@ export const remoteNotifications = {
         const project = projectId()
         if (!project) return publish(key, { kind: 'unconfigured' })
         const token = await Notifications.getExpoPushTokenAsync({ projectId: project })
-        if (!connection.isCurrent() || erasing.has(key)) return { kind: 'off' }
+        if (!connection.isCurrent()) return { kind: 'off' }
         await connection.rpc('register_push', { token: token.data, sound: preferences.sound, badge: preferences.badge, muted_conversations: preferences.mutedConversations })
         return publish(key, { kind: 'registered' })
       } catch {
@@ -57,29 +56,9 @@ export const remoteNotifications = {
     void next.finally(() => { if (work.get(key) === next) work.delete(key) })
     return next
   },
-  async prepareErase(connection: ReadyConnection) {
-    const key = keyOf(connection)
-    erasing.delete(key)
-    if (erasing.size >= MAX_TRACKED_KEYS) {
-      const oldest = erasing.values().next().value
-      if (oldest !== undefined) erasing.delete(oldest)
-    }
-    erasing.add(key)
-    try {
-      const state = await remoteNotifications.sync(connection, { enabled: false, sound: false, badge: false, mutedConversations: [] })
-      if (state.kind === 'error') {
-        erasing.delete(key)
-        throw new Error('旧设备的后台提醒尚未关闭。请检查网络后重试清除。')
-      }
-    } catch (cause) {
-      erasing.delete(key)
-      throw cause
-    }
-  },
   reset() {
     const hadState = states.size > 0
     states.clear()
-    erasing.clear()
     if (hadState) for (const listener of listeners) listener()
   },
 }
