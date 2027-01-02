@@ -361,16 +361,17 @@ export function RecoveryWaiting() {
 
 /** After a recovery took effect, before anything else: its new file gets confirmed as kept apart from its password. */
 export function RecoveredStep() {
-  const { directory, finishRecovered, forgetUnsavedRecovery, savedRecovery, unsavedRecovery: file } = useDevice()
+  const { directory, finishRecovered, forgetUnsavedRecovery, savedRecovery, rotation, unsavedRecovery: file } = useDevice()
   const code = useRecoveryCode(directory?.recovery_key)
   const { save, error } = useSaveAgain()
   const [chosen, setSaved] = useState<boolean | null>(null)
+  const unsettled = !file && rotation.pending
   // Confirmed while the recovery waited counts here too.
-  const saved = !file && (chosen ?? savedRecovery !== null)
+  const saved = !file && !unsettled && (chosen ?? savedRecovery !== null)
   const [clearError, setClearError] = useState('')
   return <Panel icon={FileKey} title={recoveryCopy.saveNew}>
     {hint(CircleCheck, recoveryCopy.recovered, 'text-success')}
-    <SaveRecoveryFile code={file?.code ?? savedRecovery ?? code ?? ''} saved={saved} onSaved={(value) => { try { if (value) forgetUnsavedRecovery(); setSaved(value) } catch (cause) { setClearError(messageOf(cause)) } }} save={save} />
+    {unsettled ? null : <SaveRecoveryFile code={file?.code ?? savedRecovery ?? code ?? ''} saved={saved} onSaved={(value) => { try { if (value) forgetUnsavedRecovery(); setSaved(value) } catch (cause) { setClearError(messageOf(cause)) } }} save={save} />}
     {!file && !saved ? <ReplaceRecovery /> : null}
     <ErrorText error={error || clearError} />
     <Button className="self-end" disabled={!saved} onPress={finishRecovered}><Text>完成</Text></Button>
@@ -388,13 +389,13 @@ function PasswordStrength({ password, tried }: { password: string; tried: boolea
   </View>
 }
 
-/** A new recovery file under a new password; every older file stops working. */
+/** A new recovery file under a new password; every older file stops working. The file is offered once the change is in effect. */
 export function ReplaceRecovery() {
   const device = useDevice()
-  const { error, run, clear } = useRun()
-  // The share sheet can drop the connection, so progress and success outlive it.
-  const [busy, setBusy] = useState(false)
-  const [replaced, setReplaced] = useState(false)
+  const { rotation } = device
+  // Progress and outcome belong to this change, so they outlive a reconnect.
+  const [working, setBusy] = useState(false)
+  const [error, setError] = useState('')
   const [picked, setPicked] = useState<PickedFile | null>(null)
   const pickedRef = useRef(picked)
   const [cleanupError, setCleanupError] = useState('')
@@ -407,22 +408,42 @@ export function ReplaceRecovery() {
   const [password, setPassword] = useState('')
   const [tried, setTried] = useState(false)
   // A failed try keeps what was typed; a change to any field takes the old error away.
-  const change = <T,>(set: (value: T) => void) => (value: T) => { set(value); clear() }
-  const submit = () => void run('replace', async () => {
+  const change = <T,>(set: (value: T) => void) => (value: T) => { set(value); setError(''); device.clearRotationError() }
+  const act = async (work: () => Promise<void>) => {
+    if (working) return
+    setBusy(true); setError('')
+    try { await work() } catch (cause) { setError(messageOf(cause, '换密码')) } finally { setBusy(false) }
+  }
+  const submit = () => void act(async () => {
     const submitted = pickedRef.current, owner = selection.current
     if (!submitted || !owner) throw new Error(recoveryCopy.pickFile)
-    setTried(true); setBusy(true); setReplaced(false)
-    try {
-      await owner.use(async ([file]) => {
-        await device.replaceRecoveryFile({ file, oldPassword, password: passphrase(password) })
-        if (selection.current === owner && pickedRef.current === submitted && owner.replace([])) {
-          pickedRef.current = null; setPicked(null)
-          setOldPassword(''); setPassword(''); setTried(false); setReplaced(true)
-        }
-      })
-    } finally { setBusy(false) }
+    setTried(true)
+    await owner.use(async ([file]) => {
+      await device.replaceRecoveryFile({ file, oldPassword, password: passphrase(password) })
+      if (selection.current === owner && pickedRef.current === submitted && owner.replace([])) {
+        pickedRef.current = null; setPicked(null)
+        setOldPassword(''); setPassword(''); setTried(false)
+      }
+    })
   })
+  // A change settled later, by 继续换密码 or a reconnect, also spends what was typed.
+  const wasDone = useRef(rotation.done)
+  useEffect(() => {
+    if (working) return
+    const settled = rotation.done && !wasDone.current
+    wasDone.current = rotation.done
+    if (!settled) return
+    if (pickedRef.current && selection.current?.replace([])) { pickedRef.current = null; setPicked(null) }
+    setOldPassword(''); setPassword(''); setTried(false); setError('')
+  }, [rotation.done, working])
+  const busy = working || rotation.busy
   const locked = busy || Boolean(device.review)
+  const shown = rotation.error || error || cleanupError
+  if (rotation.pending && !busy) return <View className="gap-4">
+    <Text role="heading" className="font-medium">{recoveryCopy.rotatePending}</Text>
+    <ErrorText error={shown} />
+    <Button onPress={() => void act(device.resumeRotation)}><Text>{recoveryCopy.rotateResume}</Text></Button>
+  </View>
   return <View className="gap-4">
     <Text className="text-sm text-muted">{recoveryCopy.replaceHint}</Text>
     <FilePick picked={picked} selection={selection} onPick={change(pickFile)} disabled={locked} />
@@ -435,8 +456,8 @@ export function ReplaceRecovery() {
       <Input {...passwordProps} accessibilityLabel={recoveryCopy.newPassword} value={password} onChangeText={change(setPassword)} editable={!locked} />
       <PasswordStrength password={password} tried={tried} />
     </View>
-    {replaced ? <Text role="status" className="text-sm text-success">{recoveryCopy.replaced}</Text> : null}
-    <ErrorText error={error || cleanupError} />
+    {rotation.done ? <Text role="status" className="text-sm text-success">{recoveryCopy.replaced}</Text> : null}
+    <ErrorText error={shown} />
     <Button disabled={locked || !picked || !oldPassword || !password} onPress={submit}>
       <Text>{busy ? '处理中' : '换密码并保存新文件'}</Text>
     </Button>
