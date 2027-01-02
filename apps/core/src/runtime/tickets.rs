@@ -634,17 +634,11 @@ impl Runtime {
             drop(work);
             drop(inflight);
             if let Some(seq) = seq {
-                // Peers catch up through ordinary sync when shutdown cuts this short.
-                tokio::select! {
-                    biased;
-                    () = node.ticket_drain.stopped() => {}
-                    () = node.notify_ticket_have(&net_bg, &local_id, seq) => {}
-                }
+                node.announce_ticket_have(&net_bg, &local_id, seq);
             }
         });
 
-        self.notify_ticket_have(network, &created.entry.author, created.entry.seq)
-            .await;
+        self.announce_ticket_have(network, &created.entry.author, created.entry.seq);
         let net_get = network.to_owned();
         let tid_get = ticket_id;
         self.store
@@ -812,7 +806,7 @@ impl Runtime {
     }
 
     pub(crate) async fn ticket_cancel(
-        &self,
+        self: &Arc<Self>,
         network: &str,
         cancelled_by: &str,
         ticket_id: &str,
@@ -841,7 +835,7 @@ impl Runtime {
     }
 
     pub(crate) async fn cancel_local_ticket(
-        &self,
+        self: &Arc<Self>,
         network: &str,
         cancelled_by: &str,
         ticket_id: &str,
@@ -880,8 +874,7 @@ impl Runtime {
                     s.append_entry(&id, &net_owned, body)
                 })
                 .await?;
-            self.notify_ticket_have(network, &entry.entry.author, entry.entry.seq)
-                .await;
+            self.announce_ticket_have(network, &entry.entry.author, entry.entry.seq);
         }
         self.ticket_get(network, ticket_id)
             .await
@@ -1056,8 +1049,19 @@ impl Runtime {
         })
     }
 
-    pub(super) async fn notify_ticket_have(&self, network: &str, author: &str, seq: u64) {
+    /// Tells local clients now and other members in the background, so an unreachable member
+    /// never delays the reply to a recorded write. `have` is only a hint: members that miss
+    /// it catch up through ordinary sync.
+    pub(super) fn announce_ticket_have(self: &Arc<Self>, network: &str, author: &str, seq: u64) {
         self.publish_reread(network);
+        let node = self.clone();
+        let (network, author) = (network.to_owned(), author.to_owned());
+        let _ = self.spawn_background(async move {
+            node.notify_ticket_have(&network, &author, seq).await;
+        });
+    }
+
+    pub(super) async fn notify_ticket_have(&self, network: &str, author: &str, seq: u64) {
         let Ok(peers) = self.member_peers().await else {
             return;
         };
@@ -1067,18 +1071,20 @@ impl Runtime {
             "author": author,
             "seq": seq,
         });
-        for peer in peers.1 {
+        let have = &have;
+        futures_util::future::join_all(peers.1.iter().map(|peer| async move {
             let sent = self
                 .peer_transport_request(
-                    &peer,
+                    peer,
                     net::SYNC,
-                    &have,
+                    have,
                     std::time::Duration::from_secs(5),
                     std::convert::identity,
                 )
                 .await;
-            self.note_peer_answer(network, &peer, &sent);
-        }
+            self.note_peer_answer(network, peer, &sent);
+        }))
+        .await;
     }
 
     /// Names a target that could not be reached before anything was sent. Refusals from the
