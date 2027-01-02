@@ -44,11 +44,13 @@ import {
 import { router, usePreventRemove } from 'expo-router'
 import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
 import { Alert, View } from 'react-native'
+import { draftEditLabel } from './bot-settings-state'
 import { NodePicker } from './node-picker'
 
 interface MobileProposalCardProps {
   proposal: BotProposal
   prerequisite?: string | null
+  stepPrefix?: string
   edits?: Map<string, TicketDraft>
   editKey: string
   botDefaultNode?: string | null
@@ -75,6 +77,7 @@ const toneClass: Record<ReturnType<typeof ticketStatusBadge>['tone'], string> = 
 export function MobileProposalCard({
   proposal,
   prerequisite,
+  stepPrefix = '',
   edits,
   editKey,
   botDefaultNode,
@@ -170,7 +173,7 @@ export function MobileProposalCard({
   if (proposal.state === 'dismissed') {
     return (
       <View className="flex-row items-center justify-between gap-2 rounded-control border border-border bg-surface-muted px-3 py-2">
-        <Text className="min-w-0 flex-1 text-sm text-secondary">{proposal.draft.title || '未命名任务提议'}</Text>
+        <Text className="min-w-0 flex-1 text-sm text-secondary">{stepPrefix}{proposal.draft.title || '未命名任务提议'}</Text>
         <Text className="text-xs text-muted">已忽略</Text>
       </View>
     )
@@ -181,7 +184,7 @@ export function MobileProposalCard({
       <AlertPanel>
         <View className="flex-row items-center justify-between gap-2">
           <Text className="min-w-0 flex-1 text-sm font-medium text-foreground">
-            {proposal.draft.title || '任务工单'}
+            {stepPrefix}{proposal.draft.title || '任务工单'}
           </Text>
           <Text className="text-xs font-medium text-warning">等待同步确认</Text>
         </View>
@@ -332,7 +335,7 @@ export function MobileProposalCard({
       <Card>
         <View className="flex-row items-start justify-between gap-2">
           <View className="min-w-0 flex-1">
-            <Text className="text-sm font-medium text-foreground">{ticket.title}</Text>
+            <Text className="text-sm font-medium text-foreground">{stepPrefix}{ticket.title}</Text>
             <Text className="mt-1 text-xs text-secondary">
               节点：{ticketNode.kind === 'matched' ? ticketNode.label : ticket.target_node.slice(0, 12)} · 代理：
               {ticket.agent}
@@ -490,7 +493,8 @@ export function MobileProposalCard({
   }
 
   // Pending proposal: editable fields + resolved target summary + explicit confirm/dismiss.
-  const blocker = prerequisite ?? validateDispatchDraft(draft, nodes)
+  const draftProblem = validateDispatchDraft(draft, nodes)
+  const blocker = prerequisite ?? draftProblem
   const fieldsLocked = decisionState.busy || decisionState.uncertain || decisionState.reconciling
   const uncertainDecision = decisionState.uncertain ? decisionState.decision : null
   const canSubmitDispatch =
@@ -534,7 +538,7 @@ export function MobileProposalCard({
   return (
     <ApprovalPanel>
       <View className="flex-row items-center justify-between gap-2">
-        <Text className="text-sm font-medium text-foreground">工单草稿</Text>
+        <Text className="text-sm font-medium text-foreground">{stepPrefix}工单草稿</Text>
         <Text className={`text-xs font-medium ${decisionState.uncertain ? 'text-warning' : 'text-info'}`}>
           {decisionState.uncertain ? '确认中' : '待确认'}
         </Text>
@@ -659,7 +663,7 @@ export function MobileProposalCard({
 
       {!fieldsLocked ? (
         <Button variant="secondary" accessibilityState={{ expanded: editingDraft }} onPress={() => setEditingDraft(value => !value)}>
-          <Text>{editingDraft ? '收起编辑' : blocker ? '补全工单' : '编辑工单'}</Text>
+          <Text>{draftEditLabel(editingDraft, draftProblem)}</Text>
         </Button>
       ) : null}
 

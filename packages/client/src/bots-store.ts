@@ -52,6 +52,8 @@ export interface BotComposerState {
   pendingCallRef: string | null
   acceptingNode: string | null
   pendingRequest: BotSendInput | null
+  // A button-issued command leaves the unsent composer draft alone.
+  keepDraft?: boolean
 }
 
 export interface ProposalDecisionState {
@@ -128,6 +130,10 @@ const DEFAULT_POLL_INTERVAL_MS = 2500
 const DEFAULT_MAX_POLL_TICKS = 40
 const MAX_OLDER_PAGES_PER_REFRESH = 6
 const MAX_RECONCILE_PAGE_WALKS = 5
+
+function settledComposer(prev: BotComposerState): BotComposerState {
+  return { ...emptyComposerState(), intent: prev.intent, text: prev.keepDraft ? prev.text : '' }
+}
 
 export function emptyComposerState(): BotComposerState {
   return {
@@ -607,7 +613,7 @@ export interface BotsStore {
   setDraftIntent(botId: string, intent: BotSendIntent): void
   clearSendError(botId: string): void
   reconcileSend(botId: string): Promise<'applied' | 'not_found' | 'failed'>
-  sendMessage(botId: string, work?: BotSendInput['work']): Promise<BotThread | null>
+  sendMessage(botId: string, work?: BotSendInput['work'], command?: string): Promise<BotThread | null>
   decideProposal(
     botId: string,
     proposalId: string,
@@ -1065,10 +1071,7 @@ export function createBotsStore(options: BotsStoreOptions = {}): BotsStore {
         (message) => message.role === 'user' && message.call_ref === composer.pendingRequest?.call_ref,
       )
       if (received) {
-        updateComposer(botId, (prev) => ({
-          ...emptyComposerState(),
-          intent: prev.intent,
-        }))
+        updateComposer(botId, settledComposer)
       } else if (allowMarkNotFound) {
         if (composer.acceptingNode && transport && composer.acceptingNode !== transport.nodeId) {
           updateComposer(botId, (prev) => ({
@@ -1733,7 +1736,7 @@ export function createBotsStore(options: BotsStoreOptions = {}): BotsStore {
     }))
   }
 
-  async function sendMessage(botId: string, work?: BotSendInput['work']): Promise<BotThread | null> {
+  async function sendMessage(botId: string, work?: BotSendInput['work'], command?: string): Promise<BotThread | null> {
     const active = transport
     const epoch = sessionEpoch
     if (!active || !active.isCurrent()) {
@@ -1742,6 +1745,8 @@ export function createBotsStore(options: BotsStoreOptions = {}): BotsStore {
     }
     const current = getComposer(botId)
     if (inFlightSends.has(botId) || current.sending || current.reconciling) return null
+    // Only the composer's explicit retry may replay an uncertain send.
+    if (command && current.uncertain) return null
 
     let request: BotSendInput
 
@@ -1763,13 +1768,13 @@ export function createBotsStore(options: BotsStoreOptions = {}): BotsStore {
       // Replay exact original request & call_ref without modification.
       request = { ...current.pendingRequest }
     } else {
-      const content = current.text.trim()
+      const content = (command ?? current.text).trim()
       if (!content) return null
       request = {
         bot_id: botId,
         content,
         call_ref: nextCallRef(),
-        intent: current.intent,
+        intent: command ? 'chat' : current.intent,
         ...(work ? { work: { ...work } } : {}),
       }
     }
@@ -1785,6 +1790,7 @@ export function createBotsStore(options: BotsStoreOptions = {}): BotsStore {
       acceptingNode: prev.uncertain && prev.acceptingNode ? prev.acceptingNode : active.nodeId,
       pendingCallRef: request.call_ref,
       pendingRequest: request,
+      keepDraft: prev.uncertain ? prev.keepDraft : Boolean(command),
     }))
 
     try {
@@ -1793,10 +1799,7 @@ export function createBotsStore(options: BotsStoreOptions = {}): BotsStore {
       const writeSeq = ++seq
       pollTicks = 0
       applyAuthoritativeThreadWrite(botId, returned, writeSeq, request.call_ref)
-      updateComposer(botId, (prev) => ({
-        ...emptyComposerState(),
-        intent: prev.intent,
-      }))
+      updateComposer(botId, settledComposer)
       return returned
     } catch (error) {
       if (!isActiveSession(epoch, active)) return null

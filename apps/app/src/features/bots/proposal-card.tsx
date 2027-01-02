@@ -1,4 +1,5 @@
 import { Link } from '@tanstack/react-router'
+import { draftEdited } from '@vibeface/client/bot-work.ts'
 import { changeAgent, changeTarget } from '@vibeface/client/execution-target.ts'
 import {
   botErrorMessage,
@@ -48,6 +49,9 @@ import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'reac
 interface ProposalCardProps {
   proposal: BotProposal
   prerequisite?: string | null
+  stepPrefix?: string
+  edits?: Set<string>
+  editKey?: string
   botDefaultNode?: string | null
   nodes: readonly NodeInfo[]
   nodesLoading?: boolean
@@ -65,6 +69,9 @@ interface ProposalCardProps {
 export function ProposalCard({
   proposal,
   prerequisite,
+  stepPrefix = '',
+  edits,
+  editKey = '',
   botDefaultNode,
   nodes,
   nodesLoading = false,
@@ -85,7 +92,7 @@ export function ProposalCard({
 
   // Local draft edits live independently of server refreshes so background updates never overwrite edits.
   // Do not silently fall back an empty/unauthorized agent to codex.
-  const [localDraft, setDraft] = useState<TicketDraft>(() => ({
+  const [initialDraft] = useState<TicketDraft>(() => ({
     title: proposal.draft.title,
     prompt: proposal.draft.prompt,
     cwd: proposal.draft.cwd,
@@ -93,6 +100,15 @@ export function ProposalCard({
     agent: proposal.draft.agent,
     model: proposal.draft.model ?? null,
   }))
+  const [localDraft, setDraft] = useState(initialDraft)
+  const edited = proposal.state === 'pending' && draftEdited(initialDraft, localDraft)
+  useEffect(() => {
+    if (!edits || !edited) return
+    edits.add(editKey)
+    return () => {
+      edits.delete(editKey)
+    }
+  }, [edits, editKey, edited])
   const draft = proposalDraftForReview(localDraft, decisionState)
   const [validationError, setValidationError] = useState<string | null>(null)
   const [ticketActionBusy, setTicketActionBusy] = useState(false)
@@ -153,7 +169,7 @@ export function ProposalCard({
   if (proposal.state === 'dismissed') {
     return (
       <div className="flex flex-wrap items-center justify-between gap-2 rounded-control border border-border bg-surface-muted px-3 py-2 text-sm text-secondary">
-        <span className="min-w-0 break-words">{proposal.draft.title || '未命名任务提议'}</span>
+        <span className="min-w-0 break-words">{stepPrefix}{proposal.draft.title || '未命名任务提议'}</span>
         <Badge tone="neutral" size="sm">
           已忽略
         </Badge>
@@ -166,7 +182,7 @@ export function ProposalCard({
       <div className="flex flex-col gap-3 rounded-panel border border-border bg-surface p-4">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="min-w-0">
-            <h4 className="text-sm font-medium text-foreground">{proposal.draft.title || '任务工单'}</h4>
+            <h4 className="text-sm font-medium text-foreground">{stepPrefix}{proposal.draft.title || '任务工单'}</h4>
             <p className="mt-0.5 text-xs text-secondary">
               {proposal.ticket_id
                 ? `已关联工单 ${proposal.ticket_id.slice(0, 14)}…。继续派发会先检查目标设备，只在它未收到工单时补发。`
@@ -321,7 +337,7 @@ export function ProposalCard({
       <div className="flex flex-col gap-3 rounded-panel border border-border bg-surface p-4">
         <div className="flex flex-wrap items-start justify-between gap-2">
           <div className="min-w-0 flex-1">
-            <h4 className="break-words text-sm font-medium text-foreground">{ticket.title}</h4>
+            <h4 className="break-words text-sm font-medium text-foreground">{stepPrefix}{ticket.title}</h4>
             <p className="mt-1 break-all text-xs text-secondary">
               节点：{ticketNode.kind === 'matched' ? ticketNode.label : ticket.target_node.slice(0, 12)} · 代理：
               {ticket.agent}
@@ -557,7 +573,7 @@ export function ProposalCard({
   return (
     <div className="flex flex-col gap-3 rounded-panel border border-border bg-surface p-4">
       <div className="flex flex-wrap items-center justify-between gap-2">
-        <h4 className="text-sm font-medium text-foreground">待确认工单草稿</h4>
+        <h4 className="text-sm font-medium text-foreground">{stepPrefix}待确认工单草稿</h4>
         <Badge tone={decisionState.uncertain ? 'warning' : 'info'} size="sm">
           {decisionState.uncertain ? '确认中' : '待确认'}
         </Badge>
