@@ -135,15 +135,22 @@ impl NodeSettings {
     }
 }
 
+#[derive(Clone, Debug, Default)]
+struct Outcome {
+    error: Option<String>,
+    notice: Option<&'static str>,
+}
+
 /// The settings panel open for one Node.
 #[derive(Clone, Debug, Default)]
 pub struct NodeSettingsPanel {
     pub node: String,
     settings: Option<NodeSettings>,
     busy: Option<&'static str>,
-    error: Option<String>,
-    notice: Option<&'static str>,
-    /// Whether the latest action was about folders, so its outcome shows under them.
+    /// Each section keeps its own outcome, so acting in one never moves the other's controls.
+    roots: Outcome,
+    providers: Outcome,
+    /// Whether the latest action was about folders.
     in_roots: bool,
 }
 
@@ -157,8 +164,18 @@ impl NodeSettingsPanel {
         }
         self.busy = Some(action.progress());
         self.in_roots = matches!(action, SettingsAction::SaveRoots(_));
-        self.error = None;
-        self.notice = None;
+        if matches!(action, SettingsAction::Load) {
+            self.roots = Outcome::default();
+        }
+        *self.outcome() = Outcome::default();
+    }
+
+    fn outcome(&mut self) -> &mut Outcome {
+        if self.in_roots {
+            &mut self.roots
+        } else {
+            &mut self.providers
+        }
     }
 
     pub fn finish(&mut self, action: &SettingsAction, result: Result<Value>) {
@@ -179,8 +196,8 @@ impl NodeSettingsPanel {
             Ok(())
         });
         match applied {
-            Ok(()) => self.notice = action.done(),
-            Err(err) => self.error = Some(error_text(action, &format!("{err:#}"))),
+            Ok(()) => self.outcome().notice = action.done(),
+            Err(err) => self.outcome().error = Some(error_text(action, &format!("{err:#}"))),
         }
     }
 
@@ -188,7 +205,8 @@ impl NodeSettingsPanel {
     pub fn unconfirmed(&mut self, current: Option<Value>) {
         self.busy = None;
         self.settings = current.and_then(|value| NodeSettings::parse(value).ok());
-        self.error = Some("这次修改的结果还没确认。请看刷新后的设置，再决定是否重试。".into());
+        self.outcome().error =
+            Some("这次修改的结果还没确认。请看刷新后的设置，再决定是否重试。".into());
     }
 }
 
@@ -225,7 +243,6 @@ impl Desktop {
     ) -> AnyElement {
         let locked = panel.busy.is_some() || !self.state.connected;
         let button = |id: String, label: String, action: SettingsAction| {
-            // Above the list, so a folder added or removed never moves 移除 to where 添加 was.
             let node = panel.node.clone();
             Button::new(SharedString::from(id))
                 .label(label)
@@ -263,20 +280,27 @@ impl Desktop {
             .flex_col()
             .gap_2();
         // Shown below the controls it answers, so they stay put under the pointer.
-        let outcome = if let Some(progress) = panel.busy {
-            Some(hint(progress.into()))
-        } else if let Some(error) = &panel.error {
-            Some(
-                div()
-                    .text_sm()
-                    .text_color(palette.danger)
-                    .child(error.clone()),
-            )
-        } else {
-            panel.notice.map(|notice| hint(notice.into()))
+        let outcome = |in_roots: bool| {
+            let outcome = if in_roots {
+                &panel.roots
+            } else {
+                &panel.providers
+            };
+            if let Some(progress) = panel.busy.filter(|_| panel.in_roots == in_roots) {
+                Some(hint(progress.into()))
+            } else if let Some(error) = &outcome.error {
+                Some(
+                    div()
+                        .text_sm()
+                        .text_color(palette.danger)
+                        .child(error.clone()),
+                )
+            } else {
+                outcome.notice.map(|notice| hint(notice.into()))
+            }
         };
         let Some(settings) = &panel.settings else {
-            body = body.children(outcome);
+            body = body.children(outcome(panel.in_roots));
             if panel.busy.is_none() {
                 body = body.child(div().flex().child(button(
                     "node-settings-retry".into(),
@@ -292,35 +316,38 @@ impl Desktop {
             .child(hint("执行代理只能在这些目录里工作。".into()));
         let node = panel.node.clone();
         let current = settings.clone();
-        body = body.child(
-            row()
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .child(Input::new(&self.node_roots_input).aria_label("添加目录")),
-                )
-                .child(
-                    Button::new("node-root-add")
-                        .label("添加")
-                        .primary()
-                        .small()
-                        .w_auto()
-                        .disabled(locked)
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            let path = this.node_roots_input.read(cx).value().to_string();
-                            if !path.trim().is_empty() {
-                                this.send(
-                                    command(
-                                        &node,
-                                        SettingsAction::SaveRoots(current.roots_with(&path)),
-                                    ),
-                                    cx,
-                                );
-                            }
-                        })),
-                ),
-        );
+        // Above the list, so a folder added or removed never moves 移除 to where 添加 was.
+        body = body
+            .child(
+                row()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .child(Input::new(&self.node_roots_input).aria_label("添加目录")),
+                    )
+                    .child(
+                        Button::new("node-root-add")
+                            .label("添加")
+                            .primary()
+                            .small()
+                            .w_auto()
+                            .disabled(locked)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                let path = this.node_roots_input.read(cx).value().to_string();
+                                if !path.trim().is_empty() {
+                                    this.send(
+                                        command(
+                                            &node,
+                                            SettingsAction::SaveRoots(current.roots_with(&path)),
+                                        ),
+                                        cx,
+                                    );
+                                }
+                            })),
+                    ),
+            )
+            .children(outcome(true));
         if settings.settings.roots.is_empty() {
             body = body.child(hint("还没有允许的工作目录。".into()));
         }
@@ -361,13 +388,7 @@ impl Desktop {
             body = body.child(suggested);
         }
 
-        let (roots_outcome, outcome) = if panel.in_roots {
-            (outcome, None)
-        } else {
-            (None, outcome)
-        };
         body = body
-            .children(roots_outcome)
             .child(row().pt_2().child(heading("执行代理")).child(button(
                 "node-settings-probe".into(),
                 "检查可用性".into(),
@@ -420,7 +441,7 @@ impl Desktop {
                 )),
             );
         }
-        body.children(outcome).into_any_element()
+        body.children(outcome(false)).into_any_element()
     }
 
     pub(crate) fn open_node_settings(
@@ -487,7 +508,7 @@ mod tests {
         assert!(settings.providers[0].execution);
         assert_eq!(settings.providers[0].readiness.status(), ("就绪", None));
         assert_eq!(settings.settings.roots.len(), 1);
-        assert!(panel.notice.is_some());
+        assert!(panel.providers.notice.is_some());
     }
 
     #[test]
@@ -499,20 +520,29 @@ mod tests {
         panel.begin("n1", &save);
         panel.finish(&save, Err(anyhow::anyhow!("project root does not exist")));
         assert_eq!(
-            panel.error.as_deref(),
+            panel.roots.error.as_deref(),
             Some("文件夹不存在，或不是这个节点上的绝对路径。")
         );
         assert!(panel.settings.is_some());
 
+        panel.begin("n1", &SettingsAction::Probe);
+        panel.finish(&SettingsAction::Probe, Ok(json!({"providers": []})));
+        assert!(panel.roots.error.is_some() && panel.providers.notice.is_some());
+
         panel.begin("n1", &save);
+        assert!(panel.providers.notice.is_some());
         panel.unconfirmed(None);
         assert!(panel.settings.is_none() && panel.busy.is_none());
-        assert!(panel.error.as_deref().unwrap().contains("还没确认"));
+        assert!(panel.roots.error.as_deref().unwrap().contains("还没确认"));
 
+        panel.begin("n1", &SettingsAction::Load);
+        assert!(panel.roots.error.is_none() && panel.providers.notice.is_none());
         panel.begin("n2", &SettingsAction::Load);
-        assert!(panel.error.is_none());
         panel.finish(&SettingsAction::Load, Ok(json!({})));
-        assert_eq!(panel.error.as_deref(), Some("节点返回的设置格式不对。"));
+        assert_eq!(
+            panel.providers.error.as_deref(),
+            Some("节点返回的设置格式不对。")
+        );
     }
 }
 
@@ -533,7 +563,7 @@ mod layout_tests {
     use tokio::sync::{mpsc, watch};
 
     #[gpui_kit::test]
-    fn outcomes_leave_the_folder_buttons_in_place(cx: &mut TestAppContext) {
+    fn outcomes_leave_the_add_and_provider_buttons_in_place(cx: &mut TestAppContext) {
         cx.update(gpui_kit::init);
         let (tx, mut commands) = mpsc::unbounded_channel();
         let (_events, event_rx) = mpsc::unbounded_channel();
@@ -587,10 +617,17 @@ mod layout_tests {
 
         let before = show(cx, &panel);
         let save = SettingsAction::SaveRoots(vec![]);
+        panel.begin("n1", &SettingsAction::Probe);
+        assert_eq!(show(cx, &panel), before);
+        panel.finish(&SettingsAction::Probe, Err(anyhow::anyhow!("down")));
+        assert_eq!(show(cx, &panel), before);
+
         panel.begin("n1", &save);
-        assert_eq!(show(cx, &panel)[..2], before[..2]);
+        assert_eq!(show(cx, &panel)[0], before[0]);
         panel.finish(&save, Err(anyhow::anyhow!("project root does not exist")));
-        assert_eq!(show(cx, &panel)[..2], before[..2]);
+        let failed = show(cx, &panel);
+        assert_eq!(failed[0], before[0]);
+        assert!(failed[1].origin.y > before[1].origin.y);
 
         while commands.try_recv().is_ok() {}
         window
@@ -603,8 +640,9 @@ mod layout_tests {
         ));
 
         panel.begin("n1", &SettingsAction::Probe);
+        assert_eq!(show(cx, &panel), failed);
         panel.finish(&SettingsAction::Probe, Err(anyhow::anyhow!("down")));
-        assert_eq!(show(cx, &panel), before);
+        assert_eq!(show(cx, &panel), failed);
 
         panel.begin("n1", &save);
         panel.finish(&save, Ok(reply(&["/srv", "/more"])));

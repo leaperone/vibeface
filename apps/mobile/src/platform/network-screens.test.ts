@@ -14,12 +14,13 @@ const link = 'vibeface://join/vibeface1ticket'
 function open(file: string, device: Record<string, any>, modules: Record<string, Record<string, unknown>> = {}, extra: { name?: string; props?: Record<string, unknown> } = {}) {
   const asked: { title: string; buttons: { text: string; onPress?: () => void }[] }[] = []
   const went: unknown[] = []
+  const keyboard = { dismissed: 0 }
   const router = { push: (to: unknown) => went.push(to), back() {} }
   const page = screen(root, file, device, {
     ...extra,
     live: ['lib/use-run', 'lib/join-link', 'lib/factory-reset', 'devices/join-requests', 'platform/remote-notifications'],
     modules: {
-      'react-native': { Alert: { alert: (title: string, _: string, buttons: { text: string }[]) => { asked.push({ title, buttons }) } }, Appearance: { setColorScheme() {} }, useWindowDimensions: () => ({ width: 400, height: 800 }) },
+      'react-native': { Alert: { alert: (title: string, _: string, buttons: { text: string }[]) => { asked.push({ title, buttons }) } }, Appearance: { setColorScheme() {} }, Keyboard: { dismiss: () => { keyboard.dismissed++ } }, useWindowDimensions: () => ({ width: 400, height: 800 }) },
       'expo-router': { router, useRouter: () => router, usePathname: () => '/', useFocusEffect() {}, useLocalSearchParams: () => ({ deviceId: nodeId, link }) },
       'expo-linking': { useLinkingURL: () => null },
       'react-native-reanimated': { default: { View: 'View' }, useReducedMotion: () => true },
@@ -32,7 +33,7 @@ function open(file: string, device: Record<string, any>, modules: Record<string,
       ...modules,
     },
   })
-  return { ...page, asked, went }
+  return { ...page, asked, went, keyboard }
 }
 
 const member = (extra: Record<string, unknown> = {}) => ({
@@ -125,8 +126,12 @@ test('node settings show the name, loading, per-agent switches and failures', as
   assert.doesNotMatch(page.page(), /只有管理设备/)
 
   state.fail = new Error('project root does not exist')
-  await page.press('Button', '/srv')
-  assert.match(page.page(), /添加~\/work.*\/srv文件夹不存在.*执行代理/, 'the outcome shows below the folder controls')
+  await page.act(() => page.get('Input', copy.rootInput).onChangeText('/missing'))
+  await page.press('Button', copy.add)
+  assert.equal(page.keyboard.dismissed, 1)
+  assert.match(page.page(), /添加文件夹不存在.*~\/work.*\/srv.*执行代理.*已保存。/, 'the outcome shows between the add button and the folders')
+  await page.act(() => page.get('Switch', '启用 Codex').onValueChange(false))
+  assert.match(page.page(), /添加文件夹不存在/, 'switching an agent keeps the folder outcome')
   await page.press('Button', '/srv')
   assert.deepEqual(calls.at(-1), ['configure_node', { roots: ['/home/me/work', '/srv'], target_node: nodeId }])
   await page.press('Button', copy.probe)

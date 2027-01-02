@@ -23,14 +23,17 @@ function NodeSettingsPage({ deviceId }: { deviceId: string }) {
   const page = useNodeSettings(ready, directory, deviceId)
   const { settings, busy } = page
   const locked = busy !== null || !ready
-  const outcome = <>
-    {page.error ? (
-      <Alert tone="danger" title="操作没有完成" onDismiss={settings ? page.dismiss : undefined}>
-        {page.error}
-      </Alert>
-    ) : null}
-      {page.notice ? <p role="status" className="text-sm text-secondary">{page.notice}</p> : null}
-  </>
+  const outcome = (section: typeof page.latest) => {
+    const { error, notice } = page.outcomes[section]
+    return <>
+      {error ? (
+        <Alert tone="danger" title="操作没有完成" onDismiss={settings ? () => page.dismiss(section) : undefined}>
+          {error}
+        </Alert>
+      ) : null}
+      {notice ? <p role="status" className="text-sm text-secondary">{notice}</p> : null}
+    </>
+  }
 
   return (
     <div className="flex flex-col gap-4">
@@ -46,7 +49,7 @@ function NodeSettingsPage({ deviceId }: { deviceId: string }) {
         </Button>
       </div>
 
-      {settings ? null : outcome}
+      {settings ? null : outcome(page.latest)}
       {!ready && !settings ? <p className="text-sm text-secondary">连接恢复后会读取节点设置。</p> : null}
       {page.loading ? <Skeleton label={copy.loading} lines={5} /> : null}
 
@@ -59,6 +62,7 @@ function NodeSettingsPage({ deviceId }: { deviceId: string }) {
               </div>
               <Button type="submit" disabled={locked || !page.draft.trim()} loading={busy === 'roots'}>{copy.add}</Button>
             </form>
+            {outcome('roots')}
             {settings.roots.length ? <ul className="flex flex-col gap-1">
               {settings.roots.map(root => <li key={root} className="flex items-center justify-between gap-2">
                 <span className="min-w-0 break-all font-mono text-sm">{page.shown(root)}</span>
@@ -69,7 +73,6 @@ function NodeSettingsPage({ deviceId }: { deviceId: string }) {
               <span className="text-sm text-secondary">{copy.suggested}</span>
               {settings.suggested.map(root => <Button key={root} variant="secondary" size="sm" disabled={locked} onClick={() => void page.addRoot(root)}>{page.shown(root)}</Button>)}
             </div> : null}
-            {page.inRoots ? outcome : null}
           </div>
         </Card>
 
@@ -93,7 +96,7 @@ function NodeSettingsPage({ deviceId }: { deviceId: string }) {
                 {busy === 'probe' ? copy.probing : copy.probe}
               </Button>
             </div>
-            {page.inRoots ? null : outcome}
+            {outcome('providers')}
           </div>
         </Card>
       </> : null}

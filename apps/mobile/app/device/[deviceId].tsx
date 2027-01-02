@@ -9,7 +9,7 @@ import { useDevice } from '@vibeface/client/identity/context.tsx'
 import { nodeSettingsCopy as copy } from '@vibeface/client/node-settings.ts'
 import { useNodeSettings } from '@vibeface/client/use-node-settings.ts'
 import { useLocalSearchParams } from 'expo-router'
-import { View } from 'react-native'
+import { Keyboard, View } from 'react-native'
 import { KeyboardAwareScrollView } from 'react-native-keyboard-controller'
 import { SafeAreaView } from 'react-native-safe-area-context'
 
@@ -30,14 +30,19 @@ function NodeSettings({ deviceId }: { deviceId: string }) {
   const page = useNodeSettings(ready, directory, deviceId)
   const { settings, busy } = page
   const locked = busy !== null
-  const outcome = <>
-    {page.error ? (
-      <AlertPanel accessibilityLiveRegion="polite">
-        <Text className="text-sm text-danger">{page.error}</Text>
-      </AlertPanel>
-    ) : null}
-    {page.notice ? <Text role="status" accessibilityLiveRegion="polite" className="text-sm text-secondary">{page.notice}</Text> : null}
-  </>
+  const outcome = (section: typeof page.latest) => {
+    const { error, notice } = page.outcomes[section]
+    return <>
+      {error ? (
+        <AlertPanel accessibilityLiveRegion="polite">
+          <Text className="text-sm text-danger">{error}</Text>
+        </AlertPanel>
+      ) : null}
+      {notice ? <Text role="status" accessibilityLiveRegion="polite" className="text-sm text-secondary">{notice}</Text> : null}
+    </>
+  }
+  // The keyboard would cover the outcome below the add button.
+  const addRoot = (path: string) => { Keyboard.dismiss(); void page.addRoot(path) }
 
   return (
     <SafeAreaView edges={['left', 'right', 'bottom']} style={{ flex: 1 }}>
@@ -47,7 +52,7 @@ function NodeSettings({ deviceId }: { deviceId: string }) {
           <Button variant="ghost" size="sm" disabled={locked} onPress={() => void page.refresh()}><Text>{copy.refresh}</Text></Button>
         </View>
 
-        {settings ? null : outcome}
+        {settings ? null : outcome(page.latest)}
         {page.loading ? <View accessible accessibilityLabel={copy.loading} className="gap-4">
           <Text className="text-sm text-secondary">{copy.loading}</Text>
           <Skeleton className="h-32 rounded-panel" />
@@ -62,23 +67,23 @@ function NodeSettings({ deviceId }: { deviceId: string }) {
             </View>
             <View className="gap-2">
               <Input accessibilityLabel={copy.rootInput} value={page.draft} onChangeText={page.setDraft} placeholder={copy.rootPlaceholder} autoCapitalize="none" autoCorrect={false} />
-              <Button className="self-end" disabled={locked || !page.draft.trim()} onPress={() => void page.addRoot(page.draft)}>
+              <Button className="self-end" disabled={locked || !page.draft.trim()} onPress={() => addRoot(page.draft)}>
                 <Text>{busy === 'roots' ? '正在保存…' : copy.add}</Text>
               </Button>
             </View>
+            {outcome('roots')}
             {settings.roots.length ? <View>
               {settings.roots.map(root => <View key={root} className="flex-row items-center justify-between gap-2">
                 <Text selectable className="min-w-0 flex-1 font-mono text-sm">{page.shown(root)}</Text>
-                <Button variant="ghost" size="sm" accessibilityLabel={`${copy.remove} ${page.shown(root)}`} disabled={locked} onPress={() => void page.removeRoot(root)}><Text>{copy.remove}</Text></Button>
+                <Button variant="ghost" size="sm" accessibilityLabel={`${copy.remove} ${page.shown(root)}`} disabled={locked} onPress={() => { Keyboard.dismiss(); void page.removeRoot(root) }}><Text>{copy.remove}</Text></Button>
               </View>)}
             </View> : <Text className="text-sm text-secondary">{copy.noRoots}</Text>}
             {settings.suggested.length ? <View className="gap-2">
               <Text className="text-xs text-secondary">{copy.suggested}</Text>
               <View className="flex-row flex-wrap gap-2">
-                {settings.suggested.map(root => <Button key={root} variant="secondary" size="sm" disabled={locked} onPress={() => void page.addRoot(root)}><Text>{page.shown(root)}</Text></Button>)}
+                {settings.suggested.map(root => <Button key={root} variant="secondary" size="sm" disabled={locked} onPress={() => addRoot(root)}><Text>{page.shown(root)}</Text></Button>)}
               </View>
             </View> : null}
-            {page.inRoots ? outcome : null}
           </Card>
 
           <Card>
@@ -102,7 +107,7 @@ function NodeSettings({ deviceId }: { deviceId: string }) {
             <Button variant="secondary" className="self-end" disabled={locked} onPress={() => void page.probe()}>
               <Text>{busy === 'probe' ? copy.probing : copy.probe}</Text>
             </Button>
-            {page.inRoots ? null : outcome}
+            {outcome('providers')}
           </Card>
         </> : null}
       </KeyboardAwareScrollView>
