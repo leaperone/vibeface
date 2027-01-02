@@ -1,7 +1,7 @@
 import { PopoverPanel } from '@/components/arc/popover'
 import { useRouter, usePathname } from 'expo-router'
 import * as Network from 'expo-network'
-import { ArrowRightLeft, Copy, LifeBuoy, LoaderCircle, Lock, Route, RotateCw, ShieldCheck, WifiOff, type LucideIcon } from 'lucide-react-native'
+import { ArrowRightLeft, LifeBuoy, LoaderCircle, Route, RotateCw, ShieldCheck, WifiOff, type LucideIcon } from 'lucide-react-native'
 import { useEffect, useRef, useState } from 'react'
 import { useReducedMotion } from 'react-native-reanimated'
 import { Alert, Modal, Pressable, useWindowDimensions, View, type HostInstance } from 'react-native'
@@ -14,7 +14,6 @@ import { Icon } from '@/components/arc/icon'
 import { Text } from '@/components/arc/text'
 import { toneText, type Tone } from '@/components/kit'
 import { useWorkspace } from '@/data/context'
-import { useLive } from '@/data/live'
 import type { Connection } from '@/data/types'
 import { diagnosticSummary, prepareConnectionDiagnosis } from '@/features/bots/connection-diagnostics'
 import { usePhoneBots } from '@/features/bots/phone-context'
@@ -102,9 +101,10 @@ function useConnectionDiagnosis(connection: Connection) {
 /** The connection as a header icon tinted by state; tapping drops the full pill below it. */
 export function ConnectionMenu({ connection }: { connection: Connection }) {
   const router = useRouter()
-  const { members } = useWorkspace()
+  const device = useDevice()
   const { canDiagnose, startDiagnosis } = useConnectionDiagnosis(connection)
-  const entry = members.find(member => member.entry && member.kind === 'node')
+  const entryId = device.ready?.entry.device_id ?? device.displayScope?.entry_device_id
+  const entry = device.directory?.members.find(member => member.device_id === entryId && member.kind === 'node')
   const look = looks[connection.state]
   const button = useRef<HostInstance>(null)
   const window = useWindowDimensions()
@@ -155,21 +155,5 @@ export function OfflineBar({ chat, className }: { chat?: boolean; className?: st
     <Text numberOfLines={2} className={cn('min-w-0 text-sm font-medium', chat ? 'shrink' : 'flex-1')}>{chat ? title : `${title}，${offlineCopy.hint}`}</Text>
     <Button variant="ghost" size="sm" onPress={device.retryNow}><Icon as={RotateCw} className="size-4" /><Text>{chat ? offlineCopy.retryConnect : offlineCopy.retry}</Text></Button>
     {canDiagnose ? <Button variant="ghost" size="sm" onPress={startDiagnosis}><Icon as={LifeBuoy} className="size-4" /><Text>排查连接</Text></Button> : null}
-  </View>
-}
-
-/** Compact system status pill shown alongside OfflineBar when the node is read-only or has forked data conflicts. */
-export function WriteStateBar({ className }: { className?: string }) {
-  const shared = useLive()
-  const write = shared?.writeState
-  if (!write) return null
-  const label = write.state === 'read_only' ? '这个节点暂时只读'
-    : write.state === 'forked' ? '这个节点的数据被复制过'
-    : write.conflicts.length ? '有设备的数据被复制过'
-    : null
-  if (!label) return null
-  return <View role="status" className={cn('min-h-11 flex-row items-center gap-2 rounded-pill border border-border bg-surface px-3', className)}>
-    <Icon as={write.state === 'read_only' ? Lock : Copy} className="size-4 text-warning" />
-    <Text numberOfLines={2} className="min-w-0 flex-1 text-sm font-medium">{label}</Text>
   </View>
 }

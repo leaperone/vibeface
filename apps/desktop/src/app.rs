@@ -72,6 +72,7 @@ pub struct Desktop {
     pub tx: mpsc::UnboundedSender<Command>,
     queued_writes: WriteQueue,
     pub(crate) manage_join: Option<(String, String)>,
+    pub(crate) governance: crate::views::governance_view::GovernanceUi,
     events: mpsc::UnboundedReceiver<Event>,
     snapshots: watch::Receiver<Arc<DesktopState>>,
     pub(crate) state: Arc<DesktopState>,
@@ -309,6 +310,7 @@ impl Desktop {
             tx,
             queued_writes: WriteQueue::default(),
             manage_join: None,
+            governance: crate::views::governance_view::GovernanceUi::new(window, cx),
             events,
             snapshots,
             state,
@@ -406,6 +408,7 @@ impl Desktop {
 
         if self.state.network_generation != self.observed_network_generation {
             self.manage_join = None;
+            self.governance.reset();
             self.drafts.clear_network(&self.observed_network_scope);
             self.observed_network_generation = self.state.network_generation;
             self.observed_network_scope = self.state.network_scope_key();
@@ -452,6 +455,23 @@ impl Desktop {
                     self.notice_is_error = error;
                 }
                 Event::StateUpdated => {}
+                Event::GovernanceDone {
+                    generation,
+                    text,
+                    error,
+                } => {
+                    if self.snapshots.has_changed().unwrap_or(false) {
+                        self.state = self.snapshots.borrow_and_update().clone();
+                        snapshot_changed = true;
+                    }
+                    if generation == self.observed_network_generation {
+                        self.governance.done(text.clone(), error);
+                        if text.is_some() {
+                            self.notice = text;
+                            self.notice_is_error = error;
+                        }
+                    }
+                }
                 Event::WriteProcessed(generation, key) => {
                     // A completion can arrive between the snapshot check and this event.
                     if self.snapshots.has_changed().unwrap_or(false) {
@@ -610,6 +630,7 @@ impl Desktop {
     }
 
     fn flush_pending_input_syncs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.governance.flush(window, cx);
         if self.pending_local_key_clear {
             self.local_api_key_input
                 .update(cx, |s, cx| s.set_value("", window, cx));
@@ -776,7 +797,10 @@ impl Desktop {
             for proposal in &msg.proposals {
                 if proposal.state == ProposalState::Pending {
                     active_pending_ids.insert(proposal.proposal_id.clone());
-                    if !self.proposal_inputs.contains_key(&proposal.proposal_id) {
+                    // Seed the editor from the live draft only.
+                    if !self.proposal_inputs.contains_key(&proposal.proposal_id)
+                        && !self.state.cached_bot_threads.contains(&bot_id)
+                    {
                         let draft = &proposal.draft;
                         let title = cx
                             .new(|cx| InputState::new(window, cx).placeholder("工单标题（必填）"));
@@ -1532,7 +1556,7 @@ impl Desktop {
             }
         }
         let (Some(thread), Some(latest_profile)) = (
-            self.state.bot_threads.get(&bot_id),
+            self.state.live_bot_thread(&bot_id),
             latest_bot_profile(&self.state, &bot_id),
         ) else {
             return;
@@ -1772,7 +1796,7 @@ impl Desktop {
         }
         let work = if intent == BotIntent::Chat {
             if let (Some(thread), Some(latest_profile)) = (
-                self.state.bot_threads.get(&bot_id),
+                self.state.live_bot_thread(&bot_id),
                 latest_bot_profile(&self.state, &bot_id),
             ) {
                 let edited = self.edited_pending_proposal_ids(&bot_id, cx);
@@ -2455,6 +2479,7 @@ impl Render for Desktop {
                     ),
             );
         }
+        right = right.children(self.render_recovery_alert(palette, cx));
         right = right.child(div().flex_1().min_h_0().overflow_hidden().child(content));
 
         div()
@@ -2467,3 +2492,6 @@ impl Render for Desktop {
             .child(right)
     }
 }
+
+#[cfg(all(test, feature = "native-ui-tests"))]
+mod governance_tests;

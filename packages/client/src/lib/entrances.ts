@@ -143,6 +143,18 @@ export function mergeEntrances(saved: Entrance[], fresh: Entrance[], view: Membe
   return [...merged.values()]
 }
 
+/**
+ * The entrances left for `client` after a Node was removed, most recently reached first. A member Node with no
+ * record yet is listed without an address, so it is still tried through a Gateway. Empty when `client` is no member.
+ */
+export function remainingEntrances(saved: Entrance[], view: MembershipView, client: string): Entrance[] {
+  if (!view.members.some(member => member.device_id === client && member.kind === 'client') || view.revoked.some(item => item.device_id === client)) return []
+  const kept = mergeEntrances(saved, [], view)
+  const unlisted = [...members(view)].filter(id => !kept.some(item => item.device_id === id))
+    .map(device_id => ({ device_id, seq: 0, gateway_url: null, public: false, direct: [], last_ok_ms: 0 }))
+  return [...kept, ...unlisted].sort((a, b) => b.last_ok_ms - a.last_ok_ms)
+}
+
 /** Dial origins derived from each latest descriptor; the signed/cache descriptor stays untouched. */
 export const openEntrances = (list: Entrance[]): OpenEntrance[] => list.flatMap(item => {
   const url = parseHttpOrigin(item.gateway_url)

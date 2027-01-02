@@ -1,3 +1,4 @@
+import { DeviceMembers } from '@/features/devices/device-members'
 import { NetworkAccess } from '@/features/devices/network-access'
 import { Link, createFileRoute } from '@tanstack/react-router'
 import { useDevice } from '@vibeface/client/identity/context.tsx'
@@ -12,7 +13,7 @@ import { useCallback, useEffect, useState } from 'react'
 export const Route = createFileRoute('/_app/devices/')({ component: DevicesPage })
 
 function DevicesPage() {
-  const { ready, refreshDirectory } = useDevice()
+  const { ready, directory, refreshDirectory } = useDevice()
   const [nodes, setNodes] = useState<NodeInfo[]>([])
   const [error, setError] = useState<string | null>(null)
   const [busy, setBusy] = useState(false)
@@ -61,7 +62,7 @@ function DevicesPage() {
 
       {ready && <NetworkAccess key={ready.generation} onJoined={() => void refresh()} />}
       <div className="flex flex-col gap-3">
-        {nodes.map((node) => (
+        {nodes.filter((node) => !directory?.revoked.some((item) => item.device_id === node.device_id)).map((node) => (
           <Link
             key={node.device_id}
             to="/devices/$deviceId"
@@ -76,6 +77,7 @@ function DevicesPage() {
           </Link>
         ))}
       </div>
+      <DeviceMembers />
     </div>
   )
 }

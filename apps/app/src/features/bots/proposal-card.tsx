@@ -1,4 +1,5 @@
 import { Link } from '@tanstack/react-router'
+import { draftEdited } from '@vibeface/client/bot-work.ts'
 import { changeAgent, changeTarget } from '@vibeface/client/execution-target.ts'
 import {
   botErrorMessage,
@@ -36,6 +37,7 @@ import {
   type RpcCaller,
   type TicketSummary,
 } from '@vibeface/client/tickets.ts'
+import { useDispatchSettling, useLiveProposalRpc } from '@vibeface/client/proposal-card-state.ts'
 import { Alert } from '@vibeface/uiarc/alert/alert.tsx'
 import { Badge } from '@vibeface/uiarc/badge/badge.tsx'
 import { Button } from '@vibeface/uiarc/button/button.tsx'
@@ -48,6 +50,9 @@ import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'reac
 interface ProposalCardProps {
   proposal: BotProposal
   prerequisite?: string | null
+  stepPrefix?: string
+  edits?: Set<string>
+  editKey?: string
   botDefaultNode?: string | null
   nodes: readonly NodeInfo[]
   nodesLoading?: boolean
@@ -65,12 +70,15 @@ interface ProposalCardProps {
 export function ProposalCard({
   proposal,
   prerequisite,
+  stepPrefix = '',
+  edits,
+  editKey = '',
   botDefaultNode,
   nodes,
   nodesLoading = false,
   nodesError = null,
   decisionState,
-  rpc,
+  rpc: connection,
   onDispatch,
   onDismiss,
   onRefresh,
@@ -79,13 +87,14 @@ export function ProposalCard({
   onClearError,
 }: ProposalCardProps) {
   const { ready, displayScope } = useDevice()
+  const rpc = useLiveProposalRpc(proposal, connection)
   const networkId = ready?.principal.network_id ?? null
   const activeNetworkId = networkId ?? displayScope?.network_id ?? null
   const linkedTicketId = proposal.state === 'linked' && proposal.ticket ? proposal.ticket.ticket_id : null
 
   // Local draft edits live independently of server refreshes so background updates never overwrite edits.
   // Do not silently fall back an empty/unauthorized agent to codex.
-  const [localDraft, setDraft] = useState<TicketDraft>(() => ({
+  const [initialDraft] = useState<TicketDraft>(() => ({
     title: proposal.draft.title,
     prompt: proposal.draft.prompt,
     cwd: proposal.draft.cwd,
@@ -93,6 +102,15 @@ export function ProposalCard({
     agent: proposal.draft.agent,
     model: proposal.draft.model ?? null,
   }))
+  const [localDraft, setDraft] = useState(initialDraft)
+  const edited = proposal.state === 'pending' && draftEdited(initialDraft, localDraft)
+  useEffect(() => {
+    if (!edits || !edited) return
+    edits.add(editKey)
+    return () => {
+      edits.delete(editKey)
+    }
+  }, [edits, editKey, edited])
   const draft = proposalDraftForReview(localDraft, decisionState)
   const [validationError, setValidationError] = useState<string | null>(null)
   const [ticketActionBusy, setTicketActionBusy] = useState(false)
@@ -149,13 +167,28 @@ export function ProposalCard({
 
   const agentOptions = useMemo(() => ticketAgentSelectOptions(draft.agent), [draft.agent])
   const nodeOptions = useMemo(() => ticketNodeSelectOptions(nodes, draft.target_node), [nodes, draft.target_node])
+  const settling = useDispatchSettling(proposal, decisionState)
 
   if (proposal.state === 'dismissed') {
     return (
       <div className="flex flex-wrap items-center justify-between gap-2 rounded-control border border-border bg-surface-muted px-3 py-2 text-sm text-secondary">
-        <span className="min-w-0 break-words">{proposal.draft.title || '未命名任务提议'}</span>
+        <span className="min-w-0 break-words">{stepPrefix}{proposal.draft.title || '未命名任务提议'}</span>
         <Badge tone="neutral" size="sm">
           已忽略
+        </Badge>
+      </div>
+    )
+  }
+
+  if (settling && rpc) {
+    return (
+      <div role="status" className="flex flex-wrap items-center justify-between gap-2 rounded-panel border border-border bg-surface p-4">
+        <div className="min-w-0">
+          <h4 className="text-sm font-medium text-foreground">{stepPrefix}{proposal.draft.title || '任务工单'}</h4>
+          <p className="mt-0.5 text-xs text-secondary">{ticketCopy.syncingDispatch}</p>
+        </div>
+        <Badge tone="info" size="sm">
+          {ticketCopy.dispatching}
         </Badge>
       </div>
     )
@@ -166,7 +199,7 @@ export function ProposalCard({
       <div className="flex flex-col gap-3 rounded-panel border border-border bg-surface p-4">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="min-w-0">
-            <h4 className="text-sm font-medium text-foreground">{proposal.draft.title || '任务工单'}</h4>
+            <h4 className="text-sm font-medium text-foreground">{stepPrefix}{proposal.draft.title || '任务工单'}</h4>
             <p className="mt-0.5 text-xs text-secondary">
               {proposal.ticket_id
                 ? `已关联工单 ${proposal.ticket_id.slice(0, 14)}…。继续派发会先检查目标设备，只在它未收到工单时补发。`
@@ -178,7 +211,7 @@ export function ProposalCard({
           </Badge>
         </div>
         <div className="flex flex-wrap items-center gap-2">
-          <Button type="button" variant="secondary" size="sm" onClick={onRefresh}>
+          <Button type="button" variant="secondary" size="sm" onClick={onRefresh} disabled={!rpc}>
             <RefreshCw className="h-3.5 w-3.5" />
             {ticketCopy.refreshStatus}
           </Button>
@@ -321,7 +354,7 @@ export function ProposalCard({
       <div className="flex flex-col gap-3 rounded-panel border border-border bg-surface p-4">
         <div className="flex flex-wrap items-start justify-between gap-2">
           <div className="min-w-0 flex-1">
-            <h4 className="break-words text-sm font-medium text-foreground">{ticket.title}</h4>
+            <h4 className="break-words text-sm font-medium text-foreground">{stepPrefix}{ticket.title}</h4>
             <p className="mt-1 break-all text-xs text-secondary">
               节点：{ticketNode.kind === 'matched' ? ticketNode.label : ticket.target_node.slice(0, 12)} · 代理：
               {ticket.agent}
@@ -372,12 +405,19 @@ export function ProposalCard({
         ) : null}
 
         <div className="flex flex-wrap items-center gap-2">
-          <Link to="/tickets/$ticketId" params={{ ticketId: ticket.ticket_id }}>
-            <Button type="button" variant="secondary" size="sm">
+          {rpc ? (
+            <Link to="/tickets/$ticketId" params={{ ticketId: ticket.ticket_id }}>
+              <Button type="button" variant="secondary" size="sm">
+                查看结果与日志
+                <ArrowUpRight className="h-3.5 w-3.5" />
+              </Button>
+            </Link>
+          ) : (
+            <Button type="button" variant="secondary" size="sm" disabled>
               查看结果与日志
               <ArrowUpRight className="h-3.5 w-3.5" />
             </Button>
-          </Link>
+          )}
           {ticket.state === 'open' ? (
             <Button
               type="button"
@@ -509,6 +549,25 @@ export function ProposalCard({
     )
   }
 
+  if (!rpc) {
+    return (
+      <div className="flex flex-col gap-3 rounded-panel border border-border bg-surface p-4">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <h4 className="text-sm font-medium text-foreground">{stepPrefix}待确认工单草稿</h4>
+          <Badge tone="info" size="sm">待确认</Badge>
+        </div>
+        <div className="flex flex-col gap-1 text-sm text-foreground">
+          <p className="break-words font-medium">{draft.title || '未填写标题'}</p>
+          <p className="whitespace-pre-wrap break-words">{draft.prompt || '未填写任务说明'}</p>
+        </div>
+        <p className="break-all text-xs text-secondary">
+          代理：{draft.agent || '未选择'} · 模型：{draft.model || '节点默认'} · 目录：{draft.cwd || '未填写'}
+        </p>
+        <p className="text-xs text-secondary">重新连接后可以处理这张草稿。</p>
+      </div>
+    )
+  }
+
   // Pending proposal: editable draft + resolved target summary + explicit confirm/dismiss.
   const dispatchBlocker = prerequisite ?? validateDispatchDraft(draft, nodes)
   const fieldsLocked = decisionState.busy || decisionState.uncertain || decisionState.reconciling
@@ -557,7 +616,7 @@ export function ProposalCard({
   return (
     <div className="flex flex-col gap-3 rounded-panel border border-border bg-surface p-4">
       <div className="flex flex-wrap items-center justify-between gap-2">
-        <h4 className="text-sm font-medium text-foreground">待确认工单草稿</h4>
+        <h4 className="text-sm font-medium text-foreground">{stepPrefix}待确认工单草稿</h4>
         <Badge tone={decisionState.uncertain ? 'warning' : 'info'} size="sm">
           {decisionState.uncertain ? '确认中' : '待确认'}
         </Badge>

@@ -1,13 +1,13 @@
 import * as Clipboard from 'expo-clipboard'
 import * as DocumentPicker from 'expo-document-picker'
 import * as Haptics from 'expo-haptics'
-import { ArchiveRestore, BellRing, CalendarClock, ChevronRight, CircleCheck, CircleMinus, CirclePlus, ClipboardPaste, Download, FileCheck, FileKey, FileWarning, Hand, Hourglass, KeyRound, Laptop, LifeBuoy, QrCode, Shield, ShieldAlert, ShieldCheck, ShieldX, X, type LucideIcon } from 'lucide-react-native'
+import { ArchiveRestore, BellRing, CalendarClock, ChevronRight, CircleCheck, CircleMinus, CirclePlus, ClipboardPaste, Download, FileCheck, FileKey, FileWarning, Hand, Hourglass, KeyRound, Laptop, LifeBuoy, QrCode, Shield, ShieldAlert, ShieldCheck, ShieldX, Smartphone, X, type LucideIcon } from 'lucide-react-native'
 import { useEffect, useRef, useState } from 'react'
 import { Alert, Pressable, View } from 'react-native'
 import { Link, useRouter } from 'expo-router'
 import { useDevice, useRecoveryCode } from '@vibeface/client/identity/context.tsx'
 import { passwordCopy, recoveryChanges, recoveryCopy, whenText } from '@vibeface/client/identity/copy.ts'
-import { entryAddress, messageOf, type ConnectionEntry } from '@vibeface/client/lib/node.ts'
+import { entryAddress, messageOf, type ConnectionEntry, type PendingRecovery } from '@vibeface/client/lib/node.ts'
 import { recoveryTarget } from '@vibeface/client/identity/recovery-link.ts'
 import { passphrase, passwordStrength, recoveryFileStem } from '@vibeface/client/lib/secure.ts'
 import { ErrorText } from '@/components/action'
@@ -28,13 +28,18 @@ import { useSelectionOwner } from '@/lib/use-selection-owner'
 
 type PickedFile = { name: string; file: OwnedPickedFile }
 
-/** Picks the recovery file from Files; the picked copy reads as the `RecoveryFile` the shared provider opens. */
-function FilePick({ picked, onPick, disabled }: { picked: PickedFile | null; onPick(file: PickedFile): void; disabled?: boolean }) {
-  const device = useDevice()
-  const connectionGeneration = device.connectionGeneration()
-  const latest = useRef({ picked, onPick, disabled, device, connectionGeneration, generation: 0, mounted: true })
-  if (latest.current.picked !== picked || latest.current.disabled !== disabled || latest.current.connectionGeneration !== connectionGeneration) latest.current.generation++
-  latest.current = { ...latest.current, picked, onPick, disabled, device, connectionGeneration }
+type Selection = ReturnType<typeof useSelectionOwner<OwnedPickedFile>>
+const dropped = () => new Error('选择文件期间页面或所连的设备已变化，这个文件没有用上。请重新选择。')
+
+/**
+ * Picks the recovery file from Files; the picked copy reads as the `RecoveryFile` the shared provider opens.
+ * The system picker can put the app in the background and drop its connection, so the choice belongs to the
+ * selection owner, which outlives a reconnect and ends with its page or network.
+ */
+function FilePick({ picked, selection, onPick, disabled }: { picked: PickedFile | null; selection: Selection; onPick(file: PickedFile): void; disabled?: boolean }) {
+  const latest = useRef({ picked, onPick, disabled, generation: 0, mounted: true })
+  if (latest.current.picked !== picked || latest.current.disabled !== disabled) latest.current.generation++
+  latest.current = { ...latest.current, picked, onPick, disabled }
   const picking = useRef(false)
   useEffect(() => {
     latest.current.mounted = true
@@ -43,26 +48,27 @@ function FilePick({ picked, onPick, disabled }: { picked: PickedFile | null; onP
   const choose = async () => {
     if (picking.current || !latest.current.mounted || latest.current.disabled) return
     picking.current = true
-    const previous = latest.current.picked, request = ++latest.current.generation, connection = latest.current.device.connectionGeneration()
-    const current = () => latest.current.mounted && !latest.current.disabled && latest.current.picked === previous && latest.current.generation === request && latest.current.device.connectionGeneration() === connection
-    let fileCurrent = () => false
+    const owner = selection.current, previous = latest.current.picked, request = ++latest.current.generation
+    const check = (active: () => boolean) => {
+      if (!active() || !owner || selection.current !== owner || !latest.current.mounted || latest.current.disabled || latest.current.picked !== previous || latest.current.generation !== request) throw dropped()
+      return owner
+    }
     try { await privateFiles.run(async (active) => {
-      fileCurrent = active
       const result = await DocumentPicker.getDocumentAsync({ type: ['application/json', 'public.json', '*/*'], copyToCacheDirectory: true })
       const asset = result.assets?.[0]
-      if (result.canceled || !asset) return
+      if (result.canceled) return
+      if (!asset) throw new Error('系统没有返回所选文件。请重新选择。')
       let candidate: OwnedPickedFile | undefined, handedOff = false
       let retained: Awaited<ReturnType<typeof privateFiles.retain>> | undefined
       const errors: unknown[] = []
       try {
-        if (!current() || !fileCurrent()) return
+        check(active)
         retained = await privateFiles.retain(asset.uri)
-        if (!current() || !fileCurrent()) return
+        const held = check(active)
         candidate = privateFiles.ownedFile(retained)
-        const replacement = { name: asset.name, file: candidate }
-        if (!current() || !fileCurrent()) return
-        latest.current.onPick(replacement)
-        handedOff = true
+        handedOff = held.replace([candidate])
+        if (!handedOff) throw dropped()
+        latest.current.onPick({ name: asset.name, file: candidate })
       } catch (cause) { errors.push(cause) }
       finally {
         if (retained && !handedOff) {
@@ -71,7 +77,7 @@ function FilePick({ picked, onPick, disabled }: { picked: PickedFile | null; onP
         try { privateFiles.releasePicker(asset.uri) } catch (cause) { errors.push(cause) }
         if (errors.length) throw errors.length === 1 ? errors[0] : new AggregateError(errors, '未能读取恢复文件或清理选择副本。')
       }
-    }) } catch (cause) { if (current() && fileCurrent()) Alert.alert('未能读取恢复文件', messageOf(cause)) }
+    }) } catch (cause) { Alert.alert('未能读取恢复文件', messageOf(cause)) }
     finally { picking.current = false }
   }
   return <Button variant="secondary" className="self-start" disabled={disabled} onPress={() => void choose()}>
@@ -83,28 +89,30 @@ function FilePick({ picked, onPick, disabled }: { picked: PickedFile | null; onP
 const passwordProps = { secureTextEntry: true, autoCapitalize: 'none', autoCorrect: false } as const
 const hint = (icon: LucideIcon, text: string, tone = 'text-muted') => <View className="flex-row items-center gap-2"><Icon as={icon} className={`size-4 ${tone}`} /><Text className={`min-w-0 flex-1 text-sm ${tone}`}>{text}</Text></View>
 
-/** Find devices again with the recovery file: the computer to go through from its QR code or link, then the file and its password. */
+/** Find devices again with the recovery file and its password, through a Node the file lists or one named by a QR code or link. */
 export function RecoveryRestore({ link }: { link?: string | null }) {
   const device = useDevice()
-  const known = [device.entry, ...device.entries].flatMap(item => item && item.kind !== 'lan' ? [item] : [])[0] ?? null
-  const { busy, error, run } = useRun()
-  const [target, setTarget] = useState<ConnectionEntry | null>(() => (link && recoveryTarget(link)) || known)
+  const { busy, error, run, clear } = useRun()
+  const [target, setTarget] = useState<ConnectionEntry | null>(() => (link && recoveryTarget(link)) || null)
+  const [choosing, setChoosing] = useState(false)
+  // Another Node or file takes the last try's error away.
+  const aim = (entry: ConnectionEntry | null) => { setTarget(entry); setChoosing(false); clear() }
   // Every recovery link the camera opens again fills in its computer.
-  useEffect(() => { const found = link ? recoveryTarget(link) : null; if (found) setTarget(found) }, [link])
+  useEffect(() => { const found = link ? recoveryTarget(link) : null; if (found) aim(found) }, [link])
   const [picked, setPicked] = useState<PickedFile | null>(null)
   const pickedRef = useRef(picked)
   const [cleanupError, setCleanupError] = useState('')
   const selection = useSelectionOwner<OwnedPickedFile>('recovery-input', () => { pickedRef.current = null; setPicked(null) }, (cause) => setCleanupError(messageOf(cause)))
   const pickFile = (next: PickedFile) => {
-    if (!selection.current?.replace([next.file])) return
     pickedRef.current = next
     setPicked(next)
+    clear()
   }
   const [password, setPassword] = useState('')
   const [name, setName] = useState(defaultName)
   const submit = () => void run('restore', async ({ current, rebind }) => {
     const submitted = pickedRef.current, owner = selection.current
-    if (!submitted || !target || !owner) throw new Error(recoveryCopy.pickFile)
+    if (!submitted || !owner) throw new Error(recoveryCopy.pickFile)
     const typed = password
     // A failed try keeps the chosen file and name; only the typed password leaves the screen.
     setPassword('')
@@ -114,29 +122,29 @@ export function RecoveryRestore({ link }: { link?: string | null }) {
     })
   })
   const locked = busy !== null || Boolean(device.review)
-  if (!target) return <PickTarget onPicked={setTarget} />
   return <View className="gap-4">
     <Text className="text-sm text-muted">{recoveryCopy.scope}</Text>
-    <View className="min-h-11 flex-row items-center gap-2 rounded-control bg-surface-muted/60 ps-3">
+    <FilePick picked={picked} selection={selection} onPick={pickFile} disabled={locked} />
+    <Input {...passwordProps} accessibilityLabel="恢复密码" placeholder="恢复密码" value={password} onChangeText={setPassword} editable={!locked} />
+    <Input accessibilityLabel={`${self}叫什么？`} placeholder={`${self}叫什么？`} value={name} onChangeText={setName} maxLength={128} editable={!locked} />
+    {choosing ? <PickTarget onPicked={aim} /> : <View className="min-h-11 flex-row items-center gap-2 rounded-control bg-surface-muted/60 ps-3">
       <Icon as={Laptop} className="size-4 text-muted" />
       <View className="min-w-0 flex-1 py-1.5">
         <Text className="text-sm text-muted">{recoveryCopy.target}</Text>
-        <Text numberOfLines={1} ellipsizeMode="middle">{entryAddress(target)}</Text>
+        <Text numberOfLines={1} ellipsizeMode="middle">{target ? entryAddress(target) : recoveryCopy.autoTarget}</Text>
       </View>
-      <Button variant="ghost" iconOnly accessibilityLabel="换一个节点" disabled={locked} onPress={() => setTarget(null)}><Icon as={X} /></Button>
-    </View>
-    <FilePick picked={picked} onPick={pickFile} disabled={locked} />
-    <Input {...passwordProps} accessibilityLabel="恢复密码" placeholder="恢复密码" value={password} onChangeText={setPassword} editable={!locked} />
-    <Input accessibilityLabel={`${self}叫什么？`} placeholder={`${self}叫什么？`} value={name} onChangeText={setName} maxLength={128} editable={!locked} />
+      {target ? <Button variant="ghost" iconOnly accessibilityLabel={recoveryCopy.useAutoTarget} disabled={locked} onPress={() => aim(null)}><Icon as={X} /></Button>
+        : <Button variant="ghost" disabled={locked} onPress={() => { setChoosing(true); clear() }}><Text>{recoveryCopy.pickTarget}</Text></Button>}
+    </View>}
     <ErrorText error={error || cleanupError} />
-    <Button disabled={locked || !picked || !password || !name.trim()} onPress={submit}>
+    <Button disabled={locked || choosing || !picked || !password || !name.trim()} onPress={submit}>
       <Text>{busy ? '打开中' : '下一步'}</Text>
     </Button>
   </View>
 }
 
 /** Which computer to recover through: scanned from the QR code its web page shows under 在手机上完成找回, or pasted as that link. */
-function PickTarget({ onPicked }: { onPicked(entry: ConnectionEntry): void }) {
+function PickTarget({ onPicked }: { onPicked(entry: ConnectionEntry | null): void }) {
   const [scanning, setScanning] = useState(false)
   const [text, setText] = useState('')
   const [wrong, setWrong] = useState(false)
@@ -147,7 +155,7 @@ function PickTarget({ onPicked }: { onPicked(entry: ConnectionEntry): void }) {
   }
   if (scanning) return <Scanner title={recoveryCopy.scan} onCancel={() => setScanning(false)} onScanned={(value) => { setScanning(false); take(value) }} />
   return <View className="gap-4">
-    <Text className="text-sm text-muted">{recoveryCopy.scope}</Text>
+    <Text className="text-sm text-muted">{recoveryCopy.scanWhere}</Text>
     <Button onPress={() => setScanning(true)}><Icon as={QrCode} /><Text>{recoveryCopy.scan}</Text></Button>
     <View className="gap-2">
       <Textarea accessibilityLabel={recoveryCopy.pasteLabel} placeholder={recoveryCopy.paste} autoCapitalize="none" autoCorrect={false} numberOfLines={3}
@@ -159,6 +167,7 @@ function PickTarget({ onPicked }: { onPicked(entry: ConnectionEntry): void }) {
       </Button>
     </View>
     {wrong ? <ErrorText error={recoveryCopy.notRecoveryLink} /> : null}
+    <Button variant="ghost" className="-ms-3 self-start" onPress={() => onPicked(null)}><Text>{recoveryCopy.useAutoTarget}</Text></Button>
   </View>
 }
 
@@ -205,7 +214,7 @@ function SaveRecoveryFile({ code, saved, onSaved, save }: { code: string; saved:
   const done = saved || save?.done === true
   return <>
     {hint(LifeBuoy, recoveryCopy.why)}
-    {hint(FileWarning, recoveryCopy.onlyCopy)}
+    {save ? hint(FileWarning, recoveryCopy.onlyCopy) : null}
     {done ? <View className="min-h-11 flex-row items-center gap-2 rounded-control bg-surface-muted/60 ps-3">
       <Icon as={CircleCheck} className="size-4 text-success" />
       {/* The code is what tells files apart; on a narrow screen the shared prefix gives way first. */}
@@ -213,11 +222,12 @@ function SaveRecoveryFile({ code, saved, onSaved, save }: { code: string; saved:
         <Text className="font-mono text-sm text-muted">{recoveryFileStem('')}</Text><Text className="font-mono text-sm font-medium tracking-wide">{code}</Text>
       </Text>
       {save ? <Button variant="ghost" onPress={save.run}><Text>重新分享</Text></Button> : null}
-    </View> : save ? <Button className="self-start" onPress={save.run}><Icon as={Download} /><Text>另存恢复文件</Text></Button> : <ErrorText error="应用内恢复副本已丢失。请用你已另存的恢复文件重新打开，或连接管理设备后更换恢复文件。" />}
+    </View> : save ? <Button className="self-start" onPress={save.run}><Icon as={Download} /><Text>另存恢复文件</Text></Button> : <Text className="text-sm text-muted">{recoveryCopy.noCopy}</Text>}
     {save ? <Text className="text-sm text-muted">应用内保留密封副本。关闭分享不会自动另存，请确认已保存到应用外。</Text> : null}
     <View className="min-h-11 flex-row items-center justify-between gap-3">
-      <Text className={`min-w-0 flex-1 ${done ? '' : 'text-muted'}`}>{recoveryCopy.keptApart}</Text>
-      <Switch accessibilityLabel={recoveryCopy.keptApart} value={saved} disabled={!done} onValueChange={onSaved} />
+      <Text className={`min-w-0 flex-1 ${done || !save ? '' : 'text-muted'}`}>{recoveryCopy.keptApart}</Text>
+      {/* With no copy left, the person's word is the way on. */}
+      <Switch accessibilityLabel={recoveryCopy.keptApart} value={saved} disabled={!done && !!save} onValueChange={onSaved} />
     </View>
   </>
 }
@@ -231,24 +241,25 @@ function useSaveAgain() {
 }
 
 /** A new file this phone made and still holds, offered again until it is confirmed kept apart from its password. */
-function UnsavedRecoveryFile() {
+function UnsavedRecoveryFile({ rotated = false }: { rotated?: boolean }) {
   const { unsavedRecovery, forgetUnsavedRecovery } = useDevice()
   const { save, error } = useSaveAgain()
   const [clearError, setClearError] = useState('')
   if (!unsavedRecovery || !save) return null
   return <View className="gap-3 border-t border-border pt-4">
     <View className="flex-row items-center gap-2"><Icon as={FileKey} className="size-4 text-muted" /><Text role="heading" className="font-medium">{recoveryCopy.saveNew}</Text></View>
-    {hint(KeyRound, recoveryCopy.samePassword)}
+    {rotated ? null : hint(KeyRound, recoveryCopy.samePassword)}
     <SaveRecoveryFile code={unsavedRecovery.code} saved={false} onSaved={(saved) => { if (saved) { try { forgetUnsavedRecovery() } catch (cause) { setClearError(messageOf(cause)) } } }} save={save} />
     <ErrorText error={error || clearError} />
   </View>
 }
 
 /** Someone is recovering the network with a recovery file; this managing phone can stop it before it takes effect. */
-export function RecoveryPendingCard() {
+/** `reopened`: a recovery whose reminder was put away, opened again from settings. */
+export function RecoveryPendingCard({ reopened }: { reopened?: PendingRecovery }) {
   const device = useDevice()
   const { busy, error, run } = useRun()
-  const pending = device.pendingRecovery
+  const pending = device.pendingRecovery ?? reopened
   if (!pending) return null
   const changes = recoveryChanges(pending, device.directory?.members ?? [])
   const confirm = () => Alert.alert(recoveryCopy.confirmAsk, recoveryCopy.confirmNote, [
@@ -257,14 +268,14 @@ export function RecoveryPendingCard() {
   ])
   const stop = () => Alert.alert(recoveryCopy.stopAsk, recoveryCopy.stopNote, [
     { text: '取消', style: 'cancel' },
-    { text: recoveryCopy.stop, style: 'destructive', onPress: () => void run('stop', async ({ current }) => { await device.vetoRecovery(pending.checkpoint); if (current()) void Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success) }) },
+    { text: recoveryCopy.stop, style: 'destructive', onPress: () => void run('stop', async ({ current }) => { await device.vetoRecovery(pending.checkpoint); if (current()) { toast(recoveryCopy.stopDone, 'success'); void Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success) } }) },
   ])
   // Stopping is the safe answer, so it leads at full weight; letting it take effect early comes last and quietest.
   return <ActionCard icon={ShieldAlert} tone="danger" title={recoveryCopy.pending} actions={<View className="w-full gap-2">
     <Button variant="danger" disabled={busy !== null} onPress={stop}>
       <Icon as={Hand} /><Text>{busy ? '处理中' : recoveryCopy.stop}</Text>
     </Button>
-    <Button variant="secondary" disabled={busy !== null} onPress={() => { device.dismissPendingRecovery(); toast(recoveryCopy.itsMeDone(pending.effective_at_ms - device.nodeClockOffset)) }}><Text>{recoveryCopy.itsMe}</Text></Button>
+    {device.pendingRecovery ? <Button variant="secondary" disabled={busy !== null} onPress={() => { device.dismissPendingRecovery(); toast(recoveryCopy.itsMeDone(pending.effective_at_ms - device.nodeClockOffset)) }}><Text>{recoveryCopy.itsMe}</Text></Button> : null}
     <Button variant="ghost" disabled={busy !== null} onPress={confirm}><Icon as={ShieldCheck} /><Text>{recoveryCopy.confirm}</Text></Button>
   </View>}>
     {hint(Hourglass, recoveryCopy.effectiveIn(pending.effective_at_ms - device.nodeClockOffset), 'text-danger')}
@@ -341,7 +352,7 @@ export function RecoveryWaiting() {
       {hint(CalendarClock, `${whenText(at)} ${recoveryCopy.autoEnter}`)}
     </>}
     {hint(BellRing, recoveryCopy.managersSee)}
-    {hint(Laptop, recoveryCopy.closeOk)}
+    {hint(Smartphone, recoveryCopy.closeAppOk)}
     {/* Saving the new file is a separate thing to do now, not part of the wait. */}
     <UnsavedRecoveryFile />
     {at === null ? <Button variant="ghost" className="self-start" onPress={pauseRecovery}><Text>返回</Text></Button> : null}
@@ -350,14 +361,16 @@ export function RecoveryWaiting() {
 
 /** After a recovery took effect, before anything else: its new file gets confirmed as kept apart from its password. */
 export function RecoveredStep() {
-  const { directory, finishRecovered, forgetUnsavedRecovery, unsavedRecovery: file } = useDevice()
+  const { directory, finishRecovered, forgetUnsavedRecovery, savedRecovery, unsavedRecovery: file } = useDevice()
   const code = useRecoveryCode(directory?.recovery_key)
   const { save, error } = useSaveAgain()
-  const [saved, setSaved] = useState(false)
+  const [chosen, setSaved] = useState<boolean | null>(null)
+  // Confirmed while the recovery waited counts here too.
+  const saved = !file && (chosen ?? savedRecovery !== null)
   const [clearError, setClearError] = useState('')
   return <Panel icon={FileKey} title={recoveryCopy.saveNew}>
     {hint(CircleCheck, recoveryCopy.recovered, 'text-success')}
-    <SaveRecoveryFile code={file?.code ?? code ?? ''} saved={saved} onSaved={(value) => { try { if (value) forgetUnsavedRecovery(); setSaved(value) } catch (cause) { setClearError(messageOf(cause)) } }} save={save} />
+    <SaveRecoveryFile code={file?.code ?? savedRecovery ?? code ?? ''} saved={saved} onSaved={(value) => { try { if (value) forgetUnsavedRecovery(); setSaved(value) } catch (cause) { setClearError(messageOf(cause)) } }} save={save} />
     {!file && !saved ? <ReplaceRecovery /> : null}
     <ErrorText error={error || clearError} />
     <Button className="self-end" disabled={!saved} onPress={finishRecovered}><Text>完成</Text></Button>
@@ -378,13 +391,15 @@ function PasswordStrength({ password, tried }: { password: string; tried: boolea
 /** A new recovery file under a new password; every older file stops working. */
 export function ReplaceRecovery() {
   const device = useDevice()
-  const { busy, error, status, run, clear } = useRun()
+  const { error, run, clear } = useRun()
+  // The share sheet can drop the connection, so progress and success outlive it.
+  const [busy, setBusy] = useState(false)
+  const [replaced, setReplaced] = useState(false)
   const [picked, setPicked] = useState<PickedFile | null>(null)
   const pickedRef = useRef(picked)
   const [cleanupError, setCleanupError] = useState('')
   const selection = useSelectionOwner<OwnedPickedFile>(device.ready?.principal.network_id, () => { pickedRef.current = null; setPicked(null) }, (cause) => setCleanupError(messageOf(cause)))
   const pickFile = (next: PickedFile) => {
-    if (!selection.current?.replace([next.file])) return
     pickedRef.current = next
     setPicked(next)
   }
@@ -393,22 +408,24 @@ export function ReplaceRecovery() {
   const [tried, setTried] = useState(false)
   // A failed try keeps what was typed; a change to any field takes the old error away.
   const change = <T,>(set: (value: T) => void) => (value: T) => { set(value); clear() }
-  const submit = () => void run('replace', async ({ current }) => {
+  const submit = () => void run('replace', async () => {
     const submitted = pickedRef.current, owner = selection.current
     if (!submitted || !owner) throw new Error(recoveryCopy.pickFile)
-    setTried(true)
-    await owner.use(async ([file]) => {
-      await device.replaceRecoveryFile({ file, oldPassword, password: passphrase(password) })
-      if (current() && selection.current === owner && pickedRef.current === submitted && owner.replace([])) {
-        pickedRef.current = null; setPicked(null)
-        setOldPassword(''); setPassword(''); setTried(false)
-      }
-    })
-  }, recoveryCopy.replaced)
-  const locked = busy !== null || Boolean(device.review)
+    setTried(true); setBusy(true); setReplaced(false)
+    try {
+      await owner.use(async ([file]) => {
+        await device.replaceRecoveryFile({ file, oldPassword, password: passphrase(password) })
+        if (selection.current === owner && pickedRef.current === submitted && owner.replace([])) {
+          pickedRef.current = null; setPicked(null)
+          setOldPassword(''); setPassword(''); setTried(false); setReplaced(true)
+        }
+      })
+    } finally { setBusy(false) }
+  })
+  const locked = busy || Boolean(device.review)
   return <View className="gap-4">
     <Text className="text-sm text-muted">{recoveryCopy.replaceHint}</Text>
-    <FilePick picked={picked} onPick={change(pickFile)} disabled={locked} />
+    <FilePick picked={picked} selection={selection} onPick={change(pickFile)} disabled={locked} />
     <View className="gap-1.5">
       <Text className="text-sm font-medium">{recoveryCopy.oldPassword}</Text>
       <Input {...passwordProps} accessibilityLabel={recoveryCopy.oldPassword} value={oldPassword} onChangeText={change(setOldPassword)} editable={!locked} />
@@ -418,11 +435,11 @@ export function ReplaceRecovery() {
       <Input {...passwordProps} accessibilityLabel={recoveryCopy.newPassword} value={password} onChangeText={change(setPassword)} editable={!locked} />
       <PasswordStrength password={password} tried={tried} />
     </View>
-    {status ? <Text role="status" className="text-sm text-success">{status}</Text> : null}
+    {replaced ? <Text role="status" className="text-sm text-success">{recoveryCopy.replaced}</Text> : null}
     <ErrorText error={error || cleanupError} />
     <Button disabled={locked || !picked || !oldPassword || !password} onPress={submit}>
       <Text>{busy ? '处理中' : '换密码并保存新文件'}</Text>
     </Button>
-    {device.recovered ? null : <UnsavedRecoveryFile />}
+    {device.recovered ? null : <UnsavedRecoveryFile rotated />}
   </View>
 }

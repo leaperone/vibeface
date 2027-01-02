@@ -32,8 +32,8 @@ import {
   toTicketSubmissionConnection,
 } from '@vibeface/client/ticket-submission.ts'
 import {
+  awaitTicket,
   cancelTicket,
-  getTicket,
   getTicketLogs,
   type TicketDetail,
   type TicketLogsResponse,
@@ -63,6 +63,7 @@ export default function TicketDetailScreen() {
   const [nodes, setNodes] = useState<NodeInfo[]>([])
   const [logs, setLogs] = useState<TicketLogsResponse | null>(null)
   const [loading, setLoading] = useState(false)
+  const [syncing, setSyncing] = useState(false)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
 
@@ -113,7 +114,13 @@ export default function TicketDetailScreen() {
         setError(null)
       }
       try {
-        const [ticket, nodeList] = await Promise.all([getTicket(rpc, ticketId), listNodes(rpc)])
+        const [ticket, nodeList] = await Promise.all([
+          awaitTicket(rpc, ticketId, {
+            current: () => current === reqSeq.current && ready.isCurrent(),
+            onWait: () => setSyncing(true),
+          }),
+          listNodes(rpc),
+        ])
         if (current !== reqSeq.current || activeScopeRef.current !== startScope || !ready.isCurrent()) return
         setDetail(ticket)
         setNodes(nodeList)
@@ -122,7 +129,10 @@ export default function TicketDetailScreen() {
         if (current !== reqSeq.current || activeScopeRef.current !== startScope || !ready.isCurrent()) return
         setError(botErrorMessage(err, background ? '刷新工单详情' : '读取工单详情'))
       } finally {
-        if (current === reqSeq.current) setLoading(false)
+        if (current === reqSeq.current) {
+          setLoading(false)
+          setSyncing(false)
+        }
       }
     },
     [ready, rpc, ticketId],
@@ -135,6 +145,7 @@ export default function TicketDetailScreen() {
   useEffect(() => {
     reqSeq.current += 1
     actionSeq.current += 1
+    setSyncing(false)
     setDetail(null)
     setLogs(null)
     setError(null)
@@ -159,6 +170,9 @@ export default function TicketDetailScreen() {
     })
     return () => {
       stop()
+      reqSeq.current += 1
+      setLoading(false)
+      setSyncing(false)
       if (timer) clearTimeout(timer)
     }
   }, [ready, load, ticketId])
@@ -375,8 +389,11 @@ export default function TicketDetailScreen() {
           </AlertPanel>
         ) : null}
 
-        {loading && !detail ? (
-          <Skeleton className="h-32 rounded-panel" />
+        {(loading || syncing) && !detail ? (
+          <View className="gap-2">
+            {syncing ? <Text role="status" className="text-sm text-secondary">{ticketCopy.syncingTicket}</Text> : null}
+            <Skeleton className="h-32 rounded-panel" />
+          </View>
         ) : detail && status ? (
           <Card>
             <View className="flex-row items-start justify-between gap-2">

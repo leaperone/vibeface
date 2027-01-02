@@ -1,7 +1,7 @@
 //! UI state types for Vibeface Desktop (GPUI).
 use crate::host::HostSnapshot;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use vibeface_client::{
     BotCreateRequest, BotDecideRequest, BotDecision, BotIntent, BotProfile, BotSendRequest,
     BotThread, BotUpdateRequest, NodeInfo, TicketCreateRequest, TicketDetail, TicketLogsResponse,
@@ -229,7 +229,7 @@ impl FrozenWritePayload {
             Self::BotSend(req) => {
                 let intent_label = match req.intent {
                     BotIntent::Chat => "普通对话（chat）",
-                    BotIntent::Ticket => "生成工单草稿（ticket，不调用模型）",
+                    BotIntent::Ticket => "生成工单草稿（ticket，由模型起草）",
                 };
                 vec![
                     format!(
@@ -496,6 +496,12 @@ pub struct DesktopState {
     pub bot_threads: BTreeMap<String, BotThread>,
     pub bot_thread_loading: BTreeMap<String, bool>,
     pub bot_thread_error: BTreeMap<String, String>,
+    /// Threads restored from local storage and not yet read from a node.
+    pub cached_bot_threads: BTreeSet<String>,
+    /// Proposals whose dispatch is most likely still syncing.
+    pub settling_dispatches: BTreeSet<String>,
+    /// A just-dispatched ticket the detail view is waiting for.
+    pub syncing_ticket: Option<String>,
     pub tickets: Vec<TicketSummary>,
     pub tickets_loading: bool,
     pub ticket_filter: Option<TicketState>,
@@ -510,6 +516,7 @@ pub struct DesktopState {
     pub probe_results_json: BTreeMap<String, String>,
     pub last_invite_link: Option<String>,
     pub pending_joins: Vec<JoinReview>,
+    pub governance: Option<crate::views::governance::Governance>,
 }
 
 impl DesktopState {
@@ -573,6 +580,9 @@ impl DesktopState {
         self.bot_threads.clear();
         self.bot_thread_loading.clear();
         self.bot_thread_error.clear();
+        self.cached_bot_threads.clear();
+        self.settling_dispatches.clear();
+        self.syncing_ticket = None;
         self.tickets.clear();
         self.tickets_loading = false;
         self.selected_ticket = None;
@@ -585,7 +595,16 @@ impl DesktopState {
         self.probe_results_json.clear();
         self.last_invite_link = None;
         self.pending_joins.clear();
+        self.governance = None;
         self.last_error = None;
+    }
+
+    /// Only a thread read from the connected node can be acted on.
+    pub fn live_bot_thread(&self, bot_id: &str) -> Option<&BotThread> {
+        if !self.connected || self.cached_bot_threads.contains(bot_id) {
+            return None;
+        }
+        self.bot_threads.get(bot_id)
     }
 
     pub fn network_scope_key(&self) -> String {

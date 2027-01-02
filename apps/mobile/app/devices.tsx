@@ -2,6 +2,8 @@ import { Button } from '@/components/arc/button'
 import { Skeleton } from '@/components/arc/feedback'
 import { AlertPanel, Card, Empty } from '@/components/arc/surface'
 import { Text } from '@/components/arc/text'
+import { DeviceMembers } from '@/features/devices/device-members'
+import { RecoveryBanner } from '@/features/recovery/recovery'
 import { botErrorMessage } from '@vibeface/client/bots.ts'
 import { useDevice } from '@vibeface/client/identity/context.tsx'
 import { listNodes, type NodeInfo } from '@vibeface/client/nodes.ts'
@@ -12,7 +14,7 @@ import { Pressable, ScrollView, View } from 'react-native'
 import { SafeAreaView } from 'react-native-safe-area-context'
 
 export default function DevicesScreen() {
-  const { ready } = useDevice()
+  const { ready, directory } = useDevice()
   const canManage = ready?.principal.can_manage === true || ready?.principal.source === 'local_session'
   const [nodes, setNodes] = useState<NodeInfo[]>([])
   const [loading, setLoading] = useState(false)
@@ -50,6 +52,7 @@ export default function DevicesScreen() {
   return (
     <SafeAreaView edges={['left', 'right']} style={{ flex: 1 }}>
       <ScrollView contentInsetAdjustmentBehavior="automatic" className="flex-1 px-4" contentContainerClassName="gap-4 pb-10 pt-3">
+        <RecoveryBanner />
         <View className="flex-row items-center justify-between gap-2">
           <Text className="min-w-0 flex-1 text-xs text-secondary">
             {canManage ? '查看当前设备组中的节点，管理允许的目录与执行代理' : '可以查看节点状态。请在管理设备上修改设置。'}
@@ -75,7 +78,7 @@ export default function DevicesScreen() {
         ) : nodes.length === 0 ? (
           <Empty title="暂无已连接节点" glyph={<MonitorSmartphone size={22} />} />
         ) : (
-          nodes.map((node) => (
+          nodes.filter((node) => !directory?.revoked.some((item) => item.device_id === node.device_id)).map((node) => (
             <Pressable
               key={node.device_id}
               disabled={!canManage}
@@ -97,6 +100,7 @@ export default function DevicesScreen() {
             </Pressable>
           ))
         )}
+        <DeviceMembers />
       </ScrollView>
     </SafeAreaView>
   )

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { cancelTicket, createTicket, getTicket, getTicketLogs, listTickets, validateTicketId } from './tickets.ts'
+import { TICKET_SYNC_GRACE_MS, awaitTicket, expectTicketSync, cancelTicket, createTicket, getTicket, getTicketLogs, listTickets, validateTicketId } from './tickets.ts'
 import { sendAssistantMessage, DEFAULT_ASSISTANT_CONFIG } from './assistant-chat.ts'
 
 const validId = `tkt-${'a'.repeat(64)}`
@@ -60,4 +60,33 @@ test('direct Bot chat rejects unsafe endpoints and never retries a refused reque
   assert.equal(request.mock.callCount(), 0)
   await assert.rejects(sendAssistantMessage(config, messages), /429/)
   assert.equal(request.mock.callCount(), 1)
+})
+
+test('awaitTicket waits only for a just-dispatched ticket that has not synced, within its deadline', async (t) => {
+  const id = `tkt-${'b'.repeat(64)}`
+  let reads = 0, waits = 0
+  const lagging = async () => {
+    if (++reads < 3) throw new Error('ticket not found')
+    return { ticket_id: id }
+  }
+  const wait = { current: () => true, onWait: () => { waits++ }, intervalMs: 0 }
+  await assert.rejects(awaitTicket(lagging, id, wait), /ticket not found/)
+  assert.equal(waits, 0, 'an unknown ticket fails at once')
+  await createTicket(async () => ({ ticket_id: id }), { title: 'Test', prompt: 'Run', cwd: '/tmp' })
+  reads = 0
+  await assert.rejects(awaitTicket(lagging, id, { ...wait, current: () => false }), /ticket not found/)
+  await assert.rejects(awaitTicket(async () => { throw new Error('connection closed') }, id, wait), /closed/)
+  assert.equal(waits, 0)
+  reads = 0
+  assert.equal((await awaitTicket(lagging, id, wait)).ticket_id, id)
+  assert.equal(waits, 2)
+  reads = 0
+  await assert.rejects(awaitTicket(lagging, id, wait), /ticket not found/)
+  assert.equal(waits, 2, 'a synced ticket is no longer awaited')
+  t.mock.timers.enable({ apis: ['Date'], now: 1_000_000 })
+  expectTicketSync(id)
+  t.mock.timers.tick(TICKET_SYNC_GRACE_MS)
+  reads = 0
+  await assert.rejects(awaitTicket(lagging, id, wait), /ticket not found/)
+  assert.equal(waits, 2)
 })

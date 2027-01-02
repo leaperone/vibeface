@@ -1,4 +1,4 @@
-import { openEntrances, type Entrance } from '../lib/entrances.ts'
+import { openEntrances, PUBLIC_GATEWAY, type Entrance } from '../lib/entrances.ts'
 import { parseEntry, type ConnectionEntry } from '../lib/node.ts'
 
 const loopback = /^https?:\/\/(localhost|127\.|0\.0\.0\.0|\[::1?\])/i
@@ -29,7 +29,8 @@ export function recoveryTarget(value: string): ConnectionEntry | null {
 
 /**
  * Where another phone can reach this network to recover: a public web entrance first, the connected Node's before
- * others, then any web address that is not this computer's loopback, then where the connected Node listens on the LAN.
+ * others, then any web address that is not this computer's loopback, then where the connected Node listens on the LAN,
+ * and last the connected Node through the public Gateway.
  */
 export function recoveryEntry(entrances: Entrance[], current: ConnectionEntry | null): ConnectionEntry | null {
   const own = (item: { device_id: string }) => Number(item.device_id === current?.device_id)
@@ -39,5 +40,7 @@ export function recoveryEntry(entrances: Entrance[], current: ConnectionEntry | 
   if (current?.kind === 'gateway' && !loopback.test(current.address)) return current
   if (web[0]) return { kind: 'gateway', address: web[0].gateway_url, device_id: web[0].device_id }
   const lan = entrances.filter(item => item.direct.length).sort((a, b) => own(b) - own(a))[0]
-  return lan ? { kind: 'lan', addrs: lan.direct, device_id: lan.device_id } : current?.kind === 'lan' ? current : null
+  if (lan) return { kind: 'lan', addrs: lan.direct, device_id: lan.device_id }
+  if (!current || current.kind === 'lan') return current
+  return { kind: 'gateway', address: PUBLIC_GATEWAY, device_id: current.device_id }
 }

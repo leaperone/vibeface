@@ -4,7 +4,7 @@ import {
   nodeCanReply,
   phoneReplies,
 } from '@vibeface/client/bot-history.ts'
-import { prerequisiteHint, resolveWork, workCopy } from '@vibeface/client/bot-work.ts'
+import { planCommand, planStepPrefix, prerequisiteHint, resolveWork, workCopy } from '@vibeface/client/bot-work.ts'
 import {
   resolveTargetNode,
   type BotSendIntent,
@@ -49,7 +49,7 @@ import { ProposalCard } from './proposal-card'
 
 const INTENT_OPTIONS = [
   { value: 'chat', label: '对话讨论' },
-  { value: 'ticket', label: '生成工单草稿（不调模型）' },
+  { value: 'ticket', label: '生成工单草稿' },
 ]
 
 const NEAR_BOTTOM_THRESHOLD_PX = 96
@@ -90,6 +90,7 @@ export function BotsHome() {
     prevHeadId: string | null
   } | null>(null)
   const sendInFlightRef = useRef(false)
+  const editedProposals = useRef(new Set<string>())
   const [isNearBottom, setIsNearBottom] = useState(true)
   const [hasUnreadBelow, setHasUnreadBelow] = useState(false)
 
@@ -344,9 +345,31 @@ export function BotsHome() {
         else if (nodeComposer.intent === 'ticket') directBots?.history.saveTicketDraft(id, composer.text)
       }
       if (sent) {
-        if (nodeComposer.intent === 'ticket') store.setDraftIntent(id, 'chat')
+        if (nodeComposer.intent === 'ticket' && !nodeComposer.keepDraft) store.setDraftIntent(id, 'chat')
         scrollToLatest('smooth')
       }
+    } finally {
+      sendInFlightRef.current = false
+    }
+  }
+
+  function proposalLocked(id: string) {
+    const key = `${activeBot?.bot_id}:${id}`
+    const decision = store.getState().proposalDecisions[key]
+    return Boolean(editedProposals.current.has(key) || decision?.busy || decision?.uncertain || decision?.reconciling)
+  }
+
+  async function handleRunPlan(command: string) {
+    if (!activeBot || !canRunPlan || sendInFlightRef.current) return
+    const resolved = resolveWork(command, thread, proposalLocked)
+    if (!resolved) return
+    if ('problem' in resolved) {
+      window.alert(resolved.problem)
+      return
+    }
+    sendInFlightRef.current = true
+    try {
+      if (await store.sendMessage(activeBot.bot_id, resolved.action, command)) scrollToLatest('smooth')
     } finally {
       sendInFlightRef.current = false
     }
@@ -355,11 +378,7 @@ export function BotsHome() {
   async function handleComposerSubmit() {
     if (!activeBot || !canSendNow || sendInFlightRef.current) return
     if (!composer.uncertain && composer.intent !== 'ticket') {
-      const resolved = resolveWork(composer.text, state.connected ? thread : null, id => {
-        const key = `${activeBot.bot_id}:${id}`
-        const decision = state.proposalDecisions[key]
-        return Boolean(decision?.busy || decision?.uncertain || decision?.reconciling)
-      })
+      const resolved = resolveWork(composer.text, state.connected ? thread : null, proposalLocked)
       if (resolved) {
         if ('problem' in resolved) {
           window.alert(resolved.problem)
@@ -405,6 +424,7 @@ export function BotsHome() {
       : state.connected &&
         !local?.pending &&
         (composer.uncertain ? composer.reconciled : Boolean(composer.text.trim())))
+  const canRunPlan = state.connected && !composerLocked && !local?.pending && !thread?.pending
 
   return (
     <div className="flex h-full min-h-0 flex-col gap-4 lg:flex-row">
@@ -816,7 +836,7 @@ export function BotsHome() {
                     title={`开始与 ${activeBot.name} 对话`}
                     description={
                       state.connected || direct
-                        ? '正常发送消息进行讨论；如需直接整理待确认工单而不调用模型，可切换下方「生成工单草稿」。'
+                        ? '正常发送消息进行讨论；如需让模型结合对话起草待确认工单，可切换下方「生成工单草稿」。'
                         : '当前离线。可点上方「回复方式」授权本地 HTTPS API Key 继续聊天，重连后自动同步。'
                     }
                   />
@@ -824,6 +844,7 @@ export function BotsHome() {
                   messages.map((message) => {
                     const isUser = message.role === 'user'
                     const isError = message.role === 'error'
+                    const runPlan = planCommand(thread, message.proposals)
                     return (
                       <article
                         key={message.message_id}
@@ -856,7 +877,7 @@ export function BotsHome() {
                                 {message.proposals.length > 1 ? workCopy.planHint : workCopy.draftHint}
                               </p>
                             ) : null}
-                            {message.proposals.map((proposal) => {
+                            {message.proposals.map((proposal, index) => {
                               const key = `${activeBot.bot_id}:${proposal.proposal_id}`
                               const decisionState =
                                 state.proposalDecisions[key] ?? emptyProposalDecisionState()
@@ -865,6 +886,9 @@ export function BotsHome() {
                                   key={`${state.networkId ?? 'offline'}:${activeBot.bot_id}:${proposal.proposal_id}`}
                                   proposal={proposal}
                                   prerequisite={prerequisiteHint(proposal, message.proposals)}
+                                  stepPrefix={planStepPrefix(index, message.proposals.length)}
+                                  edits={editedProposals.current}
+                                  editKey={key}
                                   botDefaultNode={activeBot.target_node}
                                   nodes={state.nodes}
                                   nodesLoading={state.nodesLoading}
@@ -897,6 +921,13 @@ export function BotsHome() {
                                 />
                               )
                             })}
+                            {runPlan ? (
+                              <div>
+                                <Button type="button" size="sm" disabled={!canRunPlan} onClick={() => void handleRunPlan(runPlan)}>
+                                  {runPlan}
+                                </Button>
+                              </div>
+                            ) : null}
                           </div>
                         ) : null}
                       </article>
@@ -1120,7 +1151,7 @@ export function BotsHome() {
                         ? '暂时没看到这条消息，可以重试发送'
                         : '内容已保留，请先刷新状态。'
                       : composer.intent === 'ticket'
-                        ? '不调用模型，直接整理为待确认工单草稿'
+                        ? workCopy.ticketDraftHint
                         : 'Enter 发送，Shift+Enter 换行'}
                 </span>
               </div>
@@ -1141,7 +1172,7 @@ export function BotsHome() {
                         : !state.connected
                           ? '当前离线，点上方「回复方式」可授权直连 API 继续聊天…'
                           : composer.intent === 'ticket'
-                            ? '输入任务内容，系统将生成可编辑的待确认工单草稿…'
+                            ? '输入任务内容，模型将生成可编辑的待确认工单草稿…'
                             : '讨论问题，或说明需要在哪台电脑执行什么工作…'
                     }
                     disabled={composerLocked}

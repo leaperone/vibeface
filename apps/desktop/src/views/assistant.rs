@@ -1044,7 +1044,7 @@ impl Desktop {
                         .border_color(palette.border)
                         .text_sm()
                         .text_color(palette.text_muted)
-                        .child("暂无对话记录。在下方输入消息即可开始对话，或点击「生成工单草稿」直接生成可审核的任务提案。"),
+                        .child("暂无对话记录。在下方输入消息即可开始对话，或点击「生成工单草稿」，由模型结合对话起草可审核的任务提案。"),
                 );
             } else {
                 for msg in &thread.messages {
@@ -1219,6 +1219,73 @@ impl Desktop {
         };
         let dep_banner = format_proposal_dependencies(deps);
         let deps_satisfied = deps.iter().all(|d| d.satisfied);
+        let live = self.state.live_bot_thread(bot_id).is_some();
+        let or = |value: &str, fallback: &'static str| {
+            if value.trim().is_empty() {
+                fallback.to_owned()
+            } else {
+                value.to_owned()
+            }
+        };
+        let quiet_card = |title: String, badge: &'static str, lines: Vec<String>| {
+            div()
+                .p_3()
+                .rounded_md()
+                .bg(palette.surface_muted)
+                .border_1()
+                .border_color(palette.border)
+                .flex()
+                .flex_col()
+                .gap_2()
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .justify_between()
+                        .gap_2()
+                        .child(
+                            div()
+                                .text_sm()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(palette.foreground)
+                                .child(title),
+                        )
+                        .child(div().text_xs().text_color(palette.accent).child(badge)),
+                )
+                .children(
+                    lines
+                        .into_iter()
+                        .map(|line| div().text_xs().text_color(palette.text_muted).child(line)),
+                )
+                .into_any_element()
+        };
+
+        if live && self.state.settling_dispatches.contains(&pid) {
+            return quiet_card(
+                format!("{step_prefix}{}", or(&proposal.draft.title, "任务工单")),
+                "派发中…",
+                vec!["正在派发并同步工单，稍后会自动更新。".into()],
+            );
+        }
+        if !live
+            && proposal.state == ProposalState::Pending
+            && !write_status.is_some_and(WriteStatus::is_uncertain)
+        {
+            let draft = &proposal.draft;
+            let mut lines = vec![
+                or(&draft.title, "未填写标题"),
+                or(&draft.prompt, "未填写任务说明"),
+                format!(
+                    "代理：{} · 模型：{} · 目录：{}",
+                    or(&draft.agent, "未选择"),
+                    or(draft.model.as_deref().unwrap_or_default(), "节点默认"),
+                    or(&draft.cwd, "未填写"),
+                ),
+            ];
+            lines.extend(dep_banner);
+            lines.push("重新连接后可以处理这张草稿。".into());
+            return quiet_card(format!("{step_prefix}待确认工单草稿"), "待确认", lines);
+        }
 
         match proposal.state {
             ProposalState::Pending => {
@@ -1713,7 +1780,7 @@ impl Desktop {
                                 .label("刷新状态")
                                 .small()
                                 .w_auto()
-                                .disabled(!self.state.connected)
+                                .disabled(!live)
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.send(
                                         Command::LoadBotThread {
@@ -1735,7 +1802,7 @@ impl Desktop {
                                     })
                                     .small()
                                     .w_auto()
-                                    .disabled(!self.state.connected || in_flight)
+                                    .disabled(!live || in_flight)
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.resume_dispatching_proposal(req.clone(), cx);
                                     })),
@@ -1858,6 +1925,7 @@ impl Desktop {
                                 .label("查看详情")
                                 .small()
                                 .w_auto()
+                                .disabled(!live)
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.open_ticket_detail(tid_detail.clone(), cx);
                                 })),
@@ -1868,7 +1936,7 @@ impl Desktop {
                                 .ghost()
                                 .small()
                                 .w_auto()
-                                .disabled(!self.state.connected)
+                                .disabled(!live)
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.open_ticket_logs(tid_logs.clone(), cx);
                                 })),
@@ -1885,7 +1953,7 @@ impl Desktop {
                                 .danger()
                                 .small()
                                 .w_auto()
-                                .disabled(!self.state.connected || cancel_busy)
+                                .disabled(!live || cancel_busy)
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.cancel_ticket(
                                         tid_cancel.clone(),
@@ -1900,7 +1968,7 @@ impl Desktop {
                                 .label("重试为新工单")
                                 .small()
                                 .w_auto()
-                                .disabled(!self.state.connected)
+                                .disabled(!live)
                                 .on_click(cx.listener(move |this, _, window, cx| {
                                     this.request_ticket_retry(tid_retry.clone(), window, cx);
                                 })),
@@ -1966,7 +2034,7 @@ impl Desktop {
                                     .label("刷新对账")
                                     .small()
                                     .w_auto()
-                                    .disabled(!self.state.connected)
+                                    .disabled(!live)
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.send(
                                             Command::LoadBotThread {
@@ -1989,6 +2057,7 @@ impl Desktop {
                                     .ghost()
                                     .small()
                                     .w_auto()
+                                    .disabled(!live)
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.open_ticket_detail(tid_open.clone(), cx);
                                     }))
@@ -2308,7 +2377,8 @@ impl Desktop {
                 && !use_direct
                 && !direct_unsaved
                 && !changed
-                && let (Some(t), Some(profile)) = (thread, latest_profile)
+                && let (Some(t), Some(profile)) =
+                    (self.state.live_bot_thread(bot_id), latest_profile)
             {
                 let candidates = collect_bot_work_candidates(t, profile);
                 let has_any_action = candidates.single_pending.is_some()

@@ -5,6 +5,7 @@ use crate::ui::{
     PendingDirectTurn, WriteKey, WriteStatus,
 };
 use std::collections::{BTreeMap, HashSet};
+use std::time::{Duration, Instant};
 use vibeface_client::{
     BotCreateRequest, BotDecideRequest, BotDecision, BotImportTurnRequest, BotIntent, BotMessage,
     BotProfile, BotProposal, BotRole, BotSendRequest, BotThread, BotUpdateRequest, BotWork,
@@ -2302,6 +2303,116 @@ pub fn next_older_refresh_cursor(
     None
 }
 
+/// The recent messages kept for offline reading, ticket cards included.
+pub fn recent_thread_snapshot(thread: &BotThread) -> BotThread {
+    let start = thread.messages.len().saturating_sub(24);
+    BotThread {
+        bot: thread.bot.clone(),
+        messages: thread.messages[start..].to_vec(),
+        next_before: None,
+        pending: None,
+    }
+}
+
+/// Merges a page read from a node. Saved proposals never carry over into the live thread.
+pub fn merge_live_bot_thread(
+    state: &mut DesktopState,
+    bot_id: &str,
+    fetched: BotThread,
+    mode: ThreadMergeMode,
+) -> BotThread {
+    if state.cached_bot_threads.remove(bot_id)
+        && let Some(cached) = state.bot_threads.get_mut(bot_id)
+    {
+        for message in &mut cached.messages {
+            message.proposals.clear();
+        }
+    }
+    merge_bot_thread_with_mode(state.bot_threads.get(bot_id), fetched, mode)
+}
+
+/// How long a just-dispatched ticket may take to reach the connected node.
+pub const TICKET_SYNC_GRACE: Duration = Duration::from_secs(30);
+
+fn thread_proposals(thread: &BotThread) -> impl Iterator<Item = &BotProposal> {
+    thread.messages.iter().flat_map(|m| m.proposals.iter())
+}
+
+fn proposal_awaiting_sync(proposal: &BotProposal) -> bool {
+    match proposal.state {
+        ProposalState::Dispatching => true,
+        ProposalState::Linked => proposal.ticket_id.is_some() && proposal.ticket.is_none(),
+        ProposalState::Pending | ProposalState::Dismissed => false,
+    }
+}
+
+/// Grace periods for tickets on their way to the connected node.
+#[derive(Default)]
+pub struct TicketSyncGrace {
+    /// Kept after expiry, so rereading a conversation does not restart the wait.
+    proposals: BTreeMap<String, Instant>,
+    tickets: BTreeMap<String, Instant>,
+}
+
+impl TicketSyncGrace {
+    /// Only a receipt from another node can show a ticket the connected node lacks.
+    pub fn expect_ticket(&mut self, ticket_id: &str, now: Instant) {
+        self.tickets.retain(|_, until| now < *until);
+        self.tickets
+            .insert(ticket_id.to_owned(), now + TICKET_SYNC_GRACE);
+    }
+
+    pub fn expect_thread(&mut self, thread: &BotThread, now: Instant) {
+        for proposal in thread_proposals(thread) {
+            if let Some(id) = proposal
+                .ticket_id
+                .as_deref()
+                .or(proposal.ticket.as_ref().map(|t| t.ticket_id.as_str()))
+            {
+                self.expect_ticket(id, now);
+            }
+        }
+    }
+
+    pub fn ticket_synced(&mut self, ticket_id: &str) {
+        self.tickets.remove(ticket_id);
+    }
+
+    pub fn awaits_ticket(&self, ticket_id: &str, error: &str, now: Instant) -> bool {
+        error.contains("ticket not found")
+            && self
+                .tickets
+                .get(ticket_id)
+                .is_some_and(|until| now < *until)
+    }
+
+    /// Publishes which dispatches are still settling. Returns whether that changed.
+    pub fn update_settling(&mut self, state: &mut DesktopState, now: Instant) -> bool {
+        let mut settling = std::collections::BTreeSet::new();
+        for (bot_id, thread) in &state.bot_threads {
+            if state.live_bot_thread(bot_id).is_none() {
+                continue;
+            }
+            for proposal in thread_proposals(thread).filter(|p| proposal_awaiting_sync(p)) {
+                let until = *self
+                    .proposals
+                    .entry(proposal.proposal_id.clone())
+                    .or_insert(now + TICKET_SYNC_GRACE);
+                let key = WriteKey::BotDecide {
+                    bot_id: bot_id.clone(),
+                    proposal_id: proposal.proposal_id.clone(),
+                };
+                if now < until && !state.writes.contains_key(&key) {
+                    settling.insert(proposal.proposal_id.clone());
+                }
+            }
+        }
+        let changed = settling != state.settling_dispatches;
+        state.settling_dispatches = settling;
+        changed
+    }
+}
+
 /// Returns true when bounded background polling should refresh read-only state (e.g. a bot reply
 /// is pending, a proposal is dispatching/awaiting reconciliation, or an open ticket is running).
 pub fn should_poll_active(state: &DesktopState) -> bool {
@@ -2415,6 +2526,105 @@ mod tests {
         }
     }
 
+    fn thread_with(proposal: BotProposal) -> BotThread {
+        BotThread {
+            bot: sample_bot("bot-1", "Bot", "1", 100),
+            messages: vec![BotMessage {
+                call_ref: None,
+                message_id: "reply-1".into(),
+                role: BotRole::Assistant,
+                content: "ok".into(),
+                created_at_ms: 110,
+                proposals: vec![proposal],
+            }],
+            next_before: None,
+            pending: None,
+        }
+    }
+
+    fn dispatching() -> BotProposal {
+        BotProposal {
+            decision_ref: Some("ref-dec".into()),
+            proposal_id: "prop-1".into(),
+            draft: sample_draft(),
+            state: ProposalState::Dispatching,
+            ticket_id: Some("tkt-1".into()),
+            ticket: None,
+        }
+    }
+
+    #[test]
+    fn saved_proposals_stay_read_only_and_never_enter_the_live_thread() {
+        let saved = recent_thread_snapshot(&thread_with(dispatching()));
+        let saved: BotThread =
+            serde_json::from_str(&serde_json::to_string(&saved).unwrap()).unwrap();
+        assert_eq!(saved.messages[0].proposals, vec![dispatching()]);
+
+        let mut state = DesktopState::default();
+        state.bot_threads.insert("bot-1".into(), saved);
+        state.cached_bot_threads.insert("bot-1".into());
+        assert!(state.live_bot_thread("bot-1").is_none());
+        state.connected = true;
+        assert!(state.live_bot_thread("bot-1").is_none());
+
+        let mut live = thread_with(dispatching());
+        live.messages[0].proposals.clear();
+        let merged = merge_live_bot_thread(&mut state, "bot-1", live, ThreadMergeMode::Latest);
+        assert!(merged.messages[0].proposals.is_empty());
+        state.bot_threads.insert("bot-1".into(), merged);
+        assert!(state.live_bot_thread("bot-1").is_some());
+        state.connected = false;
+        assert!(state.live_bot_thread("bot-1").is_none());
+    }
+
+    #[test]
+    fn dispatch_settles_before_recovery_is_offered() {
+        let now = Instant::now();
+        let mut grace = TicketSyncGrace::default();
+        let mut state = DesktopState {
+            connected: true,
+            ..Default::default()
+        };
+        state
+            .bot_threads
+            .insert("bot-1".into(), thread_with(dispatching()));
+        assert!(grace.update_settling(&mut state, now));
+        assert!(state.settling_dispatches.contains("prop-1"));
+
+        let key = WriteKey::BotDecide {
+            bot_id: "bot-1".into(),
+            proposal_id: "prop-1".into(),
+        };
+        state.writes.insert(
+            key.clone(),
+            WriteStatus::Refused {
+                message: "no".into(),
+            },
+        );
+        grace.update_settling(&mut state, now);
+        assert!(state.settling_dispatches.is_empty());
+        state.writes.remove(&key);
+
+        grace.update_settling(&mut state, now + TICKET_SYNC_GRACE);
+        assert!(state.settling_dispatches.is_empty());
+        assert!(!grace.update_settling(&mut state, now + TICKET_SYNC_GRACE * 2));
+    }
+
+    #[test]
+    fn only_just_dispatched_tickets_wait_for_sync() {
+        let now = Instant::now();
+        let missing = "ticket not found";
+        let mut grace = TicketSyncGrace::default();
+        assert!(!grace.awaits_ticket("tkt-1", missing, now));
+        grace.expect_thread(&thread_with(dispatching()), now);
+        assert!(grace.awaits_ticket("tkt-1", missing, now));
+        assert!(!grace.awaits_ticket("tkt-1", "connection closed", now));
+        assert!(!grace.awaits_ticket("tkt-2", missing, now));
+        assert!(!grace.awaits_ticket("tkt-1", missing, now + TICKET_SYNC_GRACE));
+        grace.ticket_synced("tkt-1");
+        assert!(!grace.awaits_ticket("tkt-1", missing, now));
+    }
+
     #[test]
     fn composer_submit_key_honors_shift_and_ime() {
         assert!(submit_key(false, false, false));
@@ -2514,6 +2724,9 @@ mod tests {
             intent: vibeface_client::BotIntent::Ticket,
         });
         let key = send_payload.write_key();
+        let summary = send_payload.summary_lines("node-a").join("\n");
+        assert!(summary.contains("生成工单草稿（ticket，由模型起草）"));
+        assert!(!summary.contains("不调用模型"));
 
         let frozen = begin_new_write(&mut writes, send_payload, "node-a".into(), 1).unwrap();
         // Duplicate submit while in-flight is rejected.

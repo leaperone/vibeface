@@ -16,7 +16,7 @@ import { useBots } from '@vibeface/client/bots-context.tsx'
 import { useRouter } from 'expo-router'
 import { KeyRound, ArrowUp, Check, ChevronDown, CircleX, LoaderCircle, Pin, X } from 'lucide-react-native'
 import { useState, type ReactNode, type Ref, type ComponentRef } from 'react'
-import { Alert, Keyboard, Modal, Platform, Pressable, ScrollView, View, type AccessibilityActionEvent, type AccessibilityActionInfo, type TextInput } from 'react-native'
+import { Alert, Keyboard, Modal, Pressable, ScrollView, View, type AccessibilityActionEvent, type AccessibilityActionInfo, type TextInput } from 'react-native'
 import { KeyboardAvoidingView } from 'react-native-keyboard-controller'
 import { useReducedMotion } from 'react-native-reanimated'
 import { useSafeAreaInsets } from 'react-native-safe-area-context'
@@ -52,9 +52,11 @@ export async function requestPhoneModeConsent(options: {
   )
 }
 
+// KeyboardProvider turns off Android's own window resize, so both platforms need the padding.
+// It covers only the overlap with the keyboard, which already excludes the safe area below this view.
 export function ChatLayout({ children }: { children: ReactNode }) {
   return (
-    <KeyboardAvoidingView style={{ flex: 1 }} automaticOffset behavior={Platform.OS === 'ios' ? 'padding' : undefined}>
+    <KeyboardAvoidingView style={{ flex: 1 }} automaticOffset behavior="padding">
       {children}
     </KeyboardAvoidingView>
   )
