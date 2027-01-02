@@ -1,11 +1,12 @@
 //! Bot records share the Node's signed sequence with tickets. A turn and all decisions
 //! on its proposals belong to the Node that accepted the question.
-use super::validate_model;
+use super::{TicketOutcome, TicketState, validate_model};
 use crate::crypto::{digest, is_hex64};
 use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
 use vibeface_protocol::bots::{
-    BotCreateRequest, BotDecideRequest, BotImportTurnRequest, BotSendRequest, TicketDraft,
+    BotCreateRequest, BotDecideRequest, BotImportTurnRequest, BotProposal, BotSendRequest,
+    ProposalState, TicketDraft,
 };
 
 pub use vibeface_protocol::bots::MAX_BOT_MESSAGE_BYTES as MAX_MESSAGE_BYTES;
@@ -43,6 +44,7 @@ pub enum PlanPause {
     Changed,
     Unknown,
     TimedOut,
+    Interrupted,
 }
 
 impl PlanPause {
@@ -54,8 +56,69 @@ impl PlanPause {
             }
             Self::Unknown => "派发结果尚未确认。请先在原卡片核对工单，再继续计划。",
             Self::TimedOut => "等待工单结果超时。请先核对已有工单，再发送“继续执行计划”。",
+            Self::Interrupted => {
+                "节点重启中断了计划，后续步骤不会自动派发。请先核对已有工单，再发送“继续执行计划”。"
+            }
         }
     }
+}
+
+pub(crate) enum Next {
+    Dispatch(usize),
+    Wait,
+    Done,
+    Blocked,
+}
+
+/// What advancing this plan does next. `Blocked` means it cannot continue.
+pub(crate) fn next_step(cards: &[BotProposal]) -> Next {
+    let mut waiting = false;
+    for (i, card) in cards.iter().enumerate() {
+        if card.state != ProposalState::Pending {
+            continue;
+        }
+        let mut ready = true;
+        for &step in &card.draft.depends_on {
+            let Some(parent) = step
+                .checked_sub(1)
+                .and_then(|index| cards.get(..i)?.get(index))
+            else {
+                return Next::Blocked;
+            };
+            if step_failed(parent) {
+                return Next::Blocked;
+            }
+            ready &= parent
+                .ticket
+                .as_ref()
+                .is_some_and(|t| t.state.is_terminal());
+        }
+        if ready {
+            return Next::Dispatch(i);
+        }
+        waiting = true;
+    }
+    if waiting { Next::Wait } else { Next::Done }
+}
+
+fn step_failed(card: &BotProposal) -> bool {
+    card.state == ProposalState::Dismissed
+        || card.ticket.as_ref().is_some_and(|t| {
+            t.state.is_terminal()
+                && (t.state != TicketState::Finished || t.outcome != Some(TicketOutcome::Completed))
+        })
+}
+
+/// Whether a prerequisite did not succeed. Unlike `Next::Blocked`, this stays true after the
+/// remaining steps are dismissed.
+pub(crate) fn prerequisite_failed(cards: &[BotProposal]) -> bool {
+    cards.iter().enumerate().any(|(i, card)| {
+        card.draft.depends_on.iter().any(|step| {
+            step.checked_sub(1)
+                .and_then(|index| cards[..i].get(index))
+                .is_some_and(step_failed)
+        })
+    })
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

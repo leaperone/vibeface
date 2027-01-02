@@ -781,6 +781,15 @@ export function botErrorMessage(error: unknown, action = '这次操作'): string
   return humanError(raw, code, action) || messageOf(error, action)
 }
 
+// Sent by Core only when the target was not reached and nothing was created.
+const TARGET_UNREACHABLE = '无法连接目标节点，工单未创建。请确认该节点在线后重试。'
+
+/** Copy for a definite refusal to create or dispatch a ticket. */
+export function ticketRejectionMessage(error: unknown, fallback = '工单创建失败。'): string {
+  const raw = error instanceof Error ? error.message : String(error ?? '')
+  return raw === TARGET_UNREACHABLE ? TARGET_UNREACHABLE : fallback
+}
+
 /** Detect whether an RPC failure leaves the server write outcome uncertain (network/timeout/disconnect). */
 export function isUncertainWriteError(error: unknown): boolean {
   if (isRecord(error) && error.code === 'outcome_unknown') return true

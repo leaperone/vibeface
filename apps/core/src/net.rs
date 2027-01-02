@@ -1384,11 +1384,22 @@ impl Net {
         }
     }
 
-    /// Drops connections to a peer that restarted. QUIC cannot tell they are dead until its
-    /// idle timeout, so requests on them would hang that long.
-    pub fn peer_restarted(&self, device_id: &str) {
+    /// Drops connections to a peer that restarted, except `current`, which its new process
+    /// answered on. QUIC cannot tell they are dead until its idle timeout, so requests on them
+    /// would hang that long.
+    pub fn peer_restarted(&self, device_id: &str, current: Option<&Connection>) {
         if let Ok(id) = endpoint_id(device_id) {
-            self.close_connections(id, b"peer restarted");
+            let current = current.map(Connection::stable_id);
+            self.connections
+                .lock()
+                .expect("connection cache")
+                .retain(|(peer, _), connection| {
+                    let keep = *peer != id || Some(connection.stable_id()) == current;
+                    if !keep {
+                        connection.close(0u32.into(), b"peer restarted");
+                    }
+                    keep
+                });
         }
     }
 

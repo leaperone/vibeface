@@ -240,6 +240,7 @@ async fn shutdown_waits_for_cancelled_tickets_to_settle() -> Result<()> {
         .ticket_get(&f.network, &ticket.ticket_id)?
         .context("ticket missing")?;
     assert_eq!(done.state, TicketState::Cancelled);
+    assert_eq!(done.cancel_reason.as_deref(), Some(SHUTDOWN_CANCELLED));
     drop(store);
     f.finish().await;
     Ok(())
@@ -278,6 +279,10 @@ async fn shutdown_stops_retrying_and_restart_does_not_rerun() -> Result<()> {
         .ticket_get(&f.network, &ticket.ticket_id)?
         .context("ticket missing")?;
     assert_eq!(done.outcome, Some(TicketOutcome::Failed));
+    assert_eq!(
+        done.failure_reason.as_deref(),
+        Some(crate::store::tickets::RESTART_INTERRUPTED)
+    );
     assert_eq!(f.attempts(), 1);
     drop(store);
     f.finish().await;
@@ -332,5 +337,187 @@ fn terminal_records_fit_journal_limits() -> Result<()> {
         })?;
         assert!(!signed.canonical_body.contains("abcd"));
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn user_cancellation_keeps_its_first_reason() -> Result<()> {
+    let f = Fixture::new().await?;
+    for (key, reason, expected) in [
+        ("plain", None, USER_CANCELLED),
+        ("custom", Some("换个方案"), "换个方案"),
+    ] {
+        let before = f.attempts();
+        let ticket = f.create(key, "hold").await?;
+        eventually(|| async { Ok((f.attempts() > before).then_some(())) }).await?;
+        f.node
+            .ticket_cancel(&f.network, &f.id, &ticket.ticket_id, reason.map(Into::into))
+            .await?;
+        // A later cancellation does not rewrite the first.
+        f.node
+            .cancel_local_ticket(&f.network, &f.id, &ticket.ticket_id, Some("late".into()))
+            .await
+            .ok();
+        let done = f.settled(&ticket.ticket_id).await?;
+        assert_eq!(done.state, TicketState::Cancelled);
+        assert_eq!(done.cancel_reason.as_deref(), Some(expected));
+    }
+    f.finish().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn unreachable_target_is_explained_and_shown_offline() -> Result<()> {
+    let dir = std::env::temp_dir().join(format!("vf-unreachable-{}", uuid::Uuid::new_v4()));
+    let mut cfg = Config::local("127.0.0.1:0".parse()?, vec![], false);
+    cfg.web_enabled = false;
+    cfg.network.bind = Some("127.0.0.1:0".parse()?);
+    cfg.network.mesh.enabled = false;
+    let identity = init_test_node(&dir, &cfg)?;
+    let id = identity.device_id()?;
+    let peer = crate::crypto::LocalIdentity::generate().device_id()?;
+    let state = identity.sign_network_fixture(1, vec![id.clone(), peer.clone()])?;
+    let network = state.genesis.network_id.clone();
+    let node = Arc::new(Runtime::open(&dir).await?);
+    node.install_membership(state).await?;
+    node.start_network().await?;
+    node.sync_peers
+        .lock()
+        .unwrap()
+        .entry(peer.clone())
+        .or_default()
+        .last_synced_at_ms = Some(now_ms());
+    let online = || async {
+        let nodes = node.nodes_list(&network).await?;
+        let found = nodes["nodes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|n| n["device_id"] == peer.as_str())
+            .cloned()
+            .context("peer missing")?;
+        Ok::<_, anyhow::Error>(found["online"] == true)
+    };
+    assert!(online().await?);
+    let params = serde_json::from_value(
+        json!({"title": "Work", "prompt": "run", "cwd": dir, "target_node": peer}),
+    )?;
+    let error = node.ticket_create(&network, &id, params).await.unwrap_err();
+    assert_eq!(format!("{error:#}"), TARGET_UNREACHABLE);
+    assert!(!online().await?);
+
+    let unknown = net::Unanswered::error("late".into())
+        .context(vibeface_protocol::OutcomeUnknown("unknown".into()));
+    assert!(
+        node.explain_unreachable(&network, &peer, unknown)
+            .is::<vibeface_protocol::OutcomeUnknown>()
+    );
+    let refused = node.explain_unreachable(&network, &peer, anyhow::anyhow!("cwd is invalid"));
+    assert_eq!(refused.to_string(), "cwd is invalid");
+    node.shutdown().await;
+    let _ = std::fs::remove_dir_all(dir);
+    Ok(())
+}
+
+#[tokio::test]
+async fn restart_during_a_plan_adds_a_notice_and_dispatches_nothing() -> Result<()> {
+    use crate::model::bots::*;
+    use vibeface_protocol::bots::*;
+    let f = Fixture::new().await?;
+    let cwd = f.ws.canonicalize()?.to_string_lossy().into_owned();
+    let bot: BotProfile = serde_json::from_value(
+        f.node
+            .bot_rpc(
+                &f.network,
+                "bot_create",
+                json!({"name": "Builder", "call_ref": "new", "cwd": cwd, "target_node": f.id, "agent": "codex"}),
+            )
+            .await?,
+    )?;
+    let step = |depends_on| TicketDraft {
+        depends_on,
+        title: "Step".into(),
+        prompt: "hold".into(),
+        cwd: cwd.clone(),
+        target_node: Some(f.id.clone()),
+        agent: "codex".into(),
+        model: None,
+    };
+    let drafts = vec![step(vec![]), step(vec![1])];
+    let (identity, net, id) = (
+        f.node.identity.clone(),
+        f.network.clone(),
+        bot.bot_id.clone(),
+    );
+    let origin = turn_id_for(&f.id, &id, "draft");
+    let turn_id = origin.clone();
+    f.node
+        .store
+        .call("fixture.plan", move |s| {
+            s.append_bot(
+                &identity,
+                &net,
+                BotRecord::Question {
+                    position: 0,
+                    request: BotSendRequest {
+                        work: None,
+                        bot_id: id.clone(),
+                        content: "plan".into(),
+                        call_ref: "draft".into(),
+                        intent: BotIntent::Ticket,
+                    },
+                },
+            )?;
+            s.append_bot(
+                &identity,
+                &net,
+                BotRecord::Reply {
+                    replaces: None,
+                    bot_id: id,
+                    turn_id,
+                    text: "Review".into(),
+                    failed: false,
+                    drafts,
+                },
+            )
+        })
+        .await?;
+    let work = BotWork::RunPlan {
+        proposal_id: proposal_id_for(&origin, 0),
+        revision: bot.revision.clone(),
+    };
+    f.node
+        .bot_rpc(
+            &f.network,
+            "bot_send",
+            json!({"bot_id": bot.bot_id, "content": "run", "call_ref": "run", "work": work}),
+        )
+        .await?;
+    f.started().await?;
+    f.node.shutdown().await;
+
+    let node = Arc::new(Runtime::open(&f.dir).await?);
+    node.start().await?;
+    let thread: BotThread = serde_json::from_value(
+        node.bot_rpc(&f.network, "bot_get", json!({"bot_id": bot.bot_id}))
+            .await?,
+    )?;
+    let run = format!("reply-{}", turn_id_for(&f.id, &bot.bot_id, "run"));
+    let at = thread
+        .messages
+        .iter()
+        .position(|m| m.message_id == run)
+        .context("missing plan reply")?;
+    assert_eq!(thread.messages[at].content, PlanPause::Blocked.message());
+    let report = &thread.messages[at + 1];
+    assert!(report.message_id.starts_with("report-"));
+    assert!(report.content.contains(SHUTDOWN_CANCELLED));
+    assert_eq!(
+        thread.messages[1].proposals[1].state,
+        ProposalState::Pending
+    );
+    assert_eq!(f.attempts(), 1);
+    node.shutdown().await;
+    f.finish().await;
     Ok(())
 }

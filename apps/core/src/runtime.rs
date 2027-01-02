@@ -740,16 +740,15 @@ impl Runtime {
             let online = if local {
                 true
             } else {
-                self.net()
+                let linked = self
+                    .net()
                     .ok()
-                    .is_some_and(|n| n.link(&device_id).0.is_some())
-                    || self
-                        .sync_peers
-                        .lock()
-                        .expect("sync peers")
-                        .get(&device_id)
-                        .and_then(|s| s.last_synced_at_ms)
-                        .is_some_and(|ts| now_ms().saturating_sub(ts) <= 120_000)
+                    .is_some_and(|n| n.link(&device_id).0.is_some());
+                let peers = self.sync_peers.lock().expect("sync peers");
+                match peers.get(&device_id) {
+                    Some(state) => state.online(linked, now_ms()),
+                    None => linked,
+                }
             };
             nodes.push(json!({
                 "device_id": device_id,

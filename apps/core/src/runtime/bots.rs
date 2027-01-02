@@ -156,7 +156,14 @@ impl Runtime {
                         ))
                     },
                 )
-                .await?;
+                .await
+                .map_err(|err| {
+                    if req.decision == BotDecision::Dispatch {
+                        self.explain_unreachable(network, &issuer, err)
+                    } else {
+                        err
+                    }
+                })?;
             Ok(value)
         }
     }
@@ -560,7 +567,8 @@ impl Runtime {
                 let mut payload = json!({"type":"check_draft_target","cwd":draft.cwd,"agent":draft.agent,"model":draft.model,"bound_cwd":bound});
                 let response = self
                     .peer_rpc_readonly(network, target, &mut payload)
-                    .await?;
+                    .await
+                    .map_err(|error| self.explain_unreachable(network, target, error))?;
                 ensure!(response["ready"] == true, "target Node is not ready");
             }
         }

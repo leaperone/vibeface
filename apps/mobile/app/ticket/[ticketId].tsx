@@ -240,7 +240,7 @@ export default function TicketDetailScreen() {
     setBusy(true)
     setError(null)
     try {
-      const updated = await cancelTicket(rpc, ticketId, 'cancelled from mobile')
+      const updated = await cancelTicket(rpc, ticketId)
       if (seq !== actionSeq.current || activeScopeRef.current !== startScope || !ready.isCurrent()) return
       setDetail(updated)
     } catch (err) {

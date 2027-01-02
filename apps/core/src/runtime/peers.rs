@@ -44,6 +44,8 @@ pub(crate) struct PeerSync {
     pub(crate) boot: Option<String>,
     pub(crate) last_synced_at_ms: Option<i64>,
     pub(crate) syncing: bool,
+    pub(crate) unreachable: bool,
+    watched_link: Option<usize>,
 }
 
 pub(crate) struct RemovedSyncLimits {
@@ -477,9 +479,25 @@ impl Runtime {
         self.sync_wakeup.notify_one();
     }
 
-    pub(crate) fn note_boot(&self, peer: &str, boot: &str) {
+    /// A peer announcing a new boot has restarted. Its old connections are dropped here, before
+    /// any caller can show it online, so the next request dials the new process.
+    fn note_boot(&self, peer: &str, message: &Value, current: Option<&Connection>) {
+        let Some(boot) = message["boot"].as_str() else {
+            return;
+        };
         let mut peers = self.sync_peers.lock().expect("sync peers");
-        peers.entry(peer.to_owned()).or_default().boot = Some(boot.to_owned());
+        let known = &mut peers.entry(peer.to_owned()).or_default().boot;
+        if known.as_deref() == Some(boot) {
+            return;
+        }
+        let restarted = known.replace(boot.to_owned()).is_some();
+        if restarted {
+            // Still under the lock: a concurrent exchange must not pass this point early.
+            if let Ok(net) = self.net() {
+                net.peer_restarted(peer, current);
+            }
+            self.wake_sync(peer);
+        }
     }
 
     pub(crate) async fn member_peers(&self) -> Result<(String, Vec<String>)> {
@@ -589,11 +607,10 @@ impl Runtime {
     }
 
     async fn handle_sync(&self, network: &str, origin: &str, input: &Value) -> Result<Value> {
-        if let Some(boot) = input["boot"].as_str() {
-            self.note_boot(origin, boot);
-        }
+        self.note_boot(origin, input, None);
         match field(input, "type")? {
             "hello" => {
+                self.note_peer_reachability(network, origin, true);
                 let ours = self.hello(network).await?;
                 let theirs: BTreeMap<String, (u64, String)> =
                     serde_json::from_value(input["vector"].clone()).context("invalid vector")?;
@@ -651,7 +668,7 @@ impl Runtime {
                 if local.get(author).map_or(0, |h| h.0) < seq {
                     self.wake_sync(origin);
                 }
-                Ok(json!({}))
+                Ok(json!({ "boot": self.boot }))
             }
             _ => bail!("unknown sync request"),
         }
@@ -882,7 +899,7 @@ impl Runtime {
         peer: &str,
     ) -> Result<bool> {
         let ours = self.hello(network).await?;
-        let theirs = self
+        let answer = self
             .peer_transport_request(
                 peer,
                 net::SYNC,
@@ -890,8 +907,12 @@ impl Runtime {
                 PROBE_TIMEOUT,
                 std::convert::identity,
             )
-            .await?
-            .0;
+            .await;
+        self.note_peer_answer(network, peer, &answer);
+        let (theirs, connection) = answer?;
+        if let Some(connection) = connection {
+            self.watch_peer_link(network, peer, connection);
+        }
         if theirs["type"] == "revoked" {
             let incoming: NetworkState = serde_json::from_value(theirs["state"].clone())?;
             ensure!(incoming.genesis.network_id == network, "wrong network");
@@ -967,13 +988,14 @@ impl Runtime {
                 changed = true;
             }
         }
-        self.sync_peers
-            .lock()
-            .expect("sync peers")
-            .entry(peer.to_owned())
-            .or_default()
-            .last_synced_at_ms = Some(now_ms());
-        if changed {
+        let returned = {
+            let mut peers = self.sync_peers.lock().expect("sync peers");
+            let state = peers.entry(peer.to_owned()).or_default();
+            let was_online = state.recently_synced(now_ms());
+            state.last_synced_at_ms = Some(now_ms());
+            !was_online
+        };
+        if changed || returned {
             self.publish_reread(network);
         }
         if let Ok((caps, _)) = self
@@ -1174,6 +1196,10 @@ impl Runtime {
     }
 
     pub(crate) async fn run_sync_loop(self: Arc<Self>) {
+        tokio::join!(self.clone().run_liveness_loop(), self.run_hello_loop());
+    }
+
+    async fn run_hello_loop(self: Arc<Self>) {
         let mut tick = tokio::time::interval(HELLO_INTERVAL);
         loop {
             tokio::select! {
@@ -1230,6 +1256,8 @@ impl Runtime {
         Ok(json!({ "providers": results }))
     }
 }
+
+mod liveness;
 
 #[cfg(test)]
 mod tests;

@@ -1691,11 +1691,8 @@ test('older paginated proposal beyond 30 turns updates through pending -> dispat
   assert.equal(getOldProposal()?.ticket?.state, 'finished')
   assert.equal(getOldProposal()?.ticket?.outcome, 'completed')
 
-  // Terminal report must be present immediately after reply-u-2 (not dropped despite newer created_at_ms),
-  // and newer tail turn u-36 must also be present!
-  const replyIdx = finalThread.messages.findIndex((m) => m.message_id === 'reply-u-2')
-  assert.ok(replyIdx >= 0)
-  assert.equal(finalThread.messages[replyIdx + 1]?.message_id, `report-${ticketId}`)
+  // The ticket ended after every loaded turn, so its report closes the thread across pages.
+  assert.equal(finalThread.messages.at(-1)?.message_id, `report-${ticketId}`)
   assert.ok(finalThread.messages.some((m) => m.message_id === 'u-36'))
 
   // 4. Once settled (terminal + report), further refreshes do ZERO older-page fetches and zero duplicate decides.
@@ -2022,4 +2019,79 @@ test('a button command keeps the composer draft through success, rejection and r
   } finally {
     store.dispose()
   }
+})
+
+test('a report stays with its proposal when that turn slides out of the latest page', async () => {
+  const store = createBotsStore({ pollIntervalMs: 5000, subscribeDebounceMs: 10 })
+  const bot = makeBot('bot-1')
+  const ticket = makeTicket({ state: 'finished', outcome: 'completed', finished_at_ms: 350 })
+  const draft = { title: '部署检查', prompt: 'check', cwd: '/work', target_node: 'node-1', agent: 'codex', model: null }
+  const message = (message_id: string, role: 'user' | 'assistant', created_at_ms: number): BotThread['messages'][number] =>
+    ({ message_id, role, content: message_id, created_at_ms, proposals: [] })
+  const turn = (n: number) => [
+    message(`u-${n}`, 'user', n * 100),
+    {
+      ...message(`reply-u-${n}`, 'assistant', n * 100 + 1),
+      proposals: n === 2
+        ? [{ proposal_id: 'p-2', decision_ref: 'd-2', draft, state: 'linked' as const, ticket_id: ticket.ticket_id, ticket }]
+        : [],
+    },
+  ]
+  const report = message(`report-${ticket.ticket_id}`, 'assistant', 350)
+  let slid = false
+  const fake = createFakeTransport('net-1', async (method, params) => {
+    if (method === 'nodes') return { nodes: [] }
+    if (method === 'bot_list') return { bots: [bot] }
+    if (method === 'bot_get') {
+      if (params.before === 'u-2') return { bot, messages: turn(1), next_before: null, pending: null }
+      if (params.before) throw new Error(`unexpected cursor ${params.before}`)
+      return slid
+        ? { bot, messages: [...turn(3), ...turn(4), ...turn(5)], next_before: 'u-3', pending: null }
+        : { bot, messages: [...turn(2), ...turn(3), report, ...turn(4)], next_before: 'u-2', pending: null }
+    }
+    throw new Error(`unexpected ${method}`)
+  })
+  store.setTransport(fake.transport)
+  await flush()
+  await store.selectBot('bot-1')
+  await store.loadOlderMessages('bot-1')
+  const expected = ['u-1', 'reply-u-1', 'u-2', 'reply-u-2', 'u-3', 'reply-u-3', report.message_id, 'u-4', 'reply-u-4']
+  const ids = () => store.getState().threads['bot-1']?.thread?.messages.map((m) => m.message_id)
+  assert.deepEqual(ids(), expected)
+  slid = true
+  await store.refreshThread('bot-1', { background: true })
+  assert.deepEqual(ids(), [...expected, 'u-5', 'reply-u-5'])
+  store.dispose()
+})
+
+test('dispatching to an unreachable node explains why', async () => {
+  const store = createBotsStore({ pollIntervalMs: 5000, subscribeDebounceMs: 10 })
+  const bot = makeBot('bot-1')
+  const draft = { title: '部署检查', prompt: 'check', cwd: '/work', target_node: 'node-2', agent: 'codex', model: null }
+  const unreachable = '无法连接目标节点，工单未创建。请确认该节点在线后重试。'
+  const fake = createFakeTransport('net-1', async (method) => {
+    if (method === 'nodes') return { nodes: [] }
+    if (method === 'bot_list') return { bots: [bot] }
+    if (method === 'bot_get') {
+      return {
+        bot,
+        messages: [
+          { message_id: 'u-1', role: 'user', content: 'q', created_at_ms: 1, proposals: [] },
+          { message_id: 'reply-u-1', role: 'assistant', content: 'a', created_at_ms: 2, proposals: [{ proposal_id: 'p-1', draft, state: 'pending' }] },
+        ],
+        next_before: null,
+        pending: null,
+      }
+    }
+    if (method === 'bot_decide') throw Object.assign(new Error(unreachable), { responded: true })
+    throw new Error(`unexpected ${method}`)
+  })
+  store.setTransport(fake.transport)
+  await flush()
+  await store.selectBot('bot-1')
+  await store.decideProposal('bot-1', 'p-1', 'dispatch', draft)
+  const [decision] = Object.values(store.getState().proposalDecisions)
+  assert.equal(decision?.error, unreachable)
+  assert.equal(decision?.uncertain, false)
+  store.dispose()
 })

@@ -2,7 +2,7 @@ import { DeviceMembers } from '@/features/devices/device-members'
 import { NetworkAccess } from '@/features/devices/network-access'
 import { Link, createFileRoute } from '@tanstack/react-router'
 import { useDevice } from '@vibeface/client/identity/context.tsx'
-import { listNodes, type NodeInfo } from '@vibeface/client/nodes.ts'
+import { listNodes, watchNodes, type NodeInfo } from '@vibeface/client/nodes.ts'
 import { Alert } from '@vibeface/uiarc/alert/alert.tsx'
 import { Badge } from '@vibeface/uiarc/badge/badge.tsx'
 import { Button } from '@vibeface/uiarc/button/button.tsx'
@@ -40,6 +40,8 @@ function DevicesPage() {
   useEffect(() => {
     void refresh()
   }, [refresh])
+
+  useEffect(() => (ready ? watchNodes(ready, setNodes) : undefined), [ready])
 
   return (
     <div className="flex flex-col gap-4">

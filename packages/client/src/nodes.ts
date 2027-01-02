@@ -1,4 +1,5 @@
 // Typed RPC helpers for member Nodes, remote node/provider settings, probes, and joins.
+import type { ChangedEvent } from './lib/progress.ts'
 import type { RpcCaller } from './tickets.ts'
 
 export interface NodeInfo {
@@ -25,6 +26,40 @@ export interface ProviderChangeInput {
 export async function listNodes(rpc: RpcCaller): Promise<NodeInfo[]> {
   const res = (await rpc('nodes', {})) as { nodes?: NodeInfo[] }
   return Array.isArray(res?.nodes) ? res.nodes : []
+}
+
+interface NodeFeed {
+  rpc: RpcCaller
+  isCurrent(): boolean
+  subscribe(listener: (event: ChangedEvent) => void): () => void
+}
+
+/** Rereads the nodes whenever the Node reports a change, such as a member going offline. Failed reads keep the last list. */
+export function watchNodes(feed: NodeFeed, apply: (nodes: NodeInfo[]) => void, delayMs = 250): () => void {
+  let timer: ReturnType<typeof setTimeout> | null = null
+  let stopped = false, reading = false, again = false
+  const read = async () => {
+    timer = null
+    reading = true
+    do {
+      again = false
+      try {
+        const nodes = await listNodes((method, params) => feed.rpc(method, params))
+        if (!stopped && feed.isCurrent()) apply(nodes)
+      } catch { /* The next change or a manual refresh reads again. */ }
+    } while (again && !stopped)
+    reading = false
+  }
+  const stop = feed.subscribe(event => {
+    if (event.type !== 'resync' && event.type !== 'invalidate') return
+    if (reading) again = true
+    else timer ??= setTimeout(() => void read(), delayMs)
+  })
+  return () => {
+    stopped = true
+    if (timer) clearTimeout(timer)
+    stop()
+  }
 }
 
 export async function getNodeSettings(rpc: RpcCaller, targetNode?: string): Promise<Record<string, unknown>> {

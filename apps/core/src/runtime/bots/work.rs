@@ -34,47 +34,6 @@ fn in_scope(bot: &BotProfile, draft: &TicketDraft) -> bool {
         && draft.model == bot.model
 }
 
-enum Next {
-    Dispatch(usize),
-    Wait,
-    Done,
-    Blocked,
-}
-
-fn next_step(cards: &[BotProposal]) -> Next {
-    let mut waiting = false;
-    for (i, card) in cards.iter().enumerate() {
-        if card.state != ProposalState::Pending {
-            continue;
-        }
-        let mut ready = true;
-        for &step in &card.draft.depends_on {
-            let Some(parent) = step
-                .checked_sub(1)
-                .and_then(|index| cards.get(..i)?.get(index))
-            else {
-                return Next::Blocked;
-            };
-            match (&parent.state, &parent.ticket) {
-                (ProposalState::Dismissed, _) => return Next::Blocked,
-                (_, Some(t)) if t.state.is_terminal() => {
-                    if t.state != TicketState::Finished
-                        || t.outcome != Some(TicketOutcome::Completed)
-                    {
-                        return Next::Blocked;
-                    }
-                }
-                _ => ready = false,
-            }
-        }
-        if ready {
-            return Next::Dispatch(i);
-        }
-        waiting = true;
-    }
-    if waiting { Next::Wait } else { Next::Done }
-}
-
 impl Runtime {
     pub(super) async fn process_turn(
         self: &Arc<Self>,
@@ -136,7 +95,22 @@ impl Runtime {
             failed,
             replaces,
         };
-        if self.finish_bot_turn(network, record).await.is_err() {
+        let mut recorded = Ok(());
+        if let Some(plan) = authorized.clone() {
+            let (net, id, key) = (network.to_owned(), bot.bot_id.clone(), turn.clone());
+            // Marked before the reply, so an accepted plan cannot be lost silently.
+            recorded = self
+                .store
+                .call("bot.mark_plan", move |s| {
+                    s.mark_active_plan(&net, &id, &key, &plan)
+                })
+                .await;
+        }
+        if recorded.is_ok() {
+            recorded = self.finish_bot_turn(network, record).await;
+        }
+        if recorded.is_err() {
+            self.clear_active_plan(network, &turn).await;
             // A concurrent decision may have superseded an edit while inference was running.
             let _ = self
                 .finish_bot_turn(
@@ -154,13 +128,17 @@ impl Runtime {
             return;
         }
         if let Some(plan) = authorized {
-            let reason = match tokio::time::timeout(
+            let outcome = tokio::time::timeout(
                 Duration::from_secs(3600),
                 self.advance_plan(network, bot, &plan),
             )
-            .await
-            {
-                Ok(Ok(None)) => return,
+            .await;
+            // Shutdown cancels local tickets. Leave the marker for the restart notice.
+            if self.ticket_drain.is_stopping() {
+                return;
+            }
+            let reason = match outcome {
+                Ok(Ok(None)) => return self.clear_active_plan(network, &turn).await,
                 Ok(Ok(Some(reason))) => reason,
                 Ok(Err(error))
                     if error
@@ -174,13 +152,23 @@ impl Runtime {
             };
             let notice = BotRecord::PlanPaused {
                 bot_id: bot.bot_id.clone(),
-                turn_id: turn,
+                turn_id: turn.clone(),
                 reason,
             };
             if self.finish_bot_turn(network, notice).await.is_err() {
                 tracing::warn!(event = "bot.plan_pause_not_recorded");
+            } else {
+                self.clear_active_plan(network, &turn).await;
             }
         }
+    }
+
+    async fn clear_active_plan(&self, network: &str, turn: &str) {
+        let (net, key) = (network.to_owned(), turn.to_owned());
+        let _ = self
+            .store
+            .call("bot.clear_plan", move |s| s.clear_active_plan(&net, &key))
+            .await;
     }
 
     async fn handle_work(

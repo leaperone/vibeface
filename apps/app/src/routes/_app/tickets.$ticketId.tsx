@@ -230,7 +230,7 @@ function TicketDetailPage() {
     setBusy(true)
     setError(null)
     try {
-      const updated = await cancelTicket(rpc, ticketId, 'cancelled from web')
+      const updated = await cancelTicket(rpc, ticketId)
       if (seq !== actionSeq.current || activeScopeRef.current !== startScope || !ready.isCurrent()) return
       setDetail(updated)
     } catch (err) {

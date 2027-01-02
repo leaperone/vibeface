@@ -5,7 +5,9 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
+import signal
 import stat
+import time
 
 from verification_harness import wait_for_deadline
 from verify_tickets import LinearNode, require
@@ -268,8 +270,47 @@ def run_bot_checks(owner: LinearNode, run_dir: Path, record_check):
         peer.verify_linear_log()
         record_check("approved-remote-ticket-restart-and-follow-up")
         run_bot_work_checks(owner, peer, run_dir, record_check)
+        run_killed_peer_check(owner, peer, run_dir, record_check)
     finally:
         peer.stop()
+
+
+def run_killed_peer_check(owner: LinearNode, peer: LinearNode, run_dir: Path, record_check):
+    """A killed Node that is shown online again accepts the very next dispatch."""
+    if os.name != "posix":
+        return
+    owner.configure_fake_codex(run_dir / "bot-fixture")
+    peer.configure_fake_codex(run_dir / "bot-fixture")
+    executions = run_dir / "executions"
+    before = len(executions.read_text().splitlines())
+
+    def online():
+        return any(n["device_id"] == peer.device_id and n["online"] for n in rpc(owner, "nodes")["nodes"])
+
+    def dispatch(ref):
+        return rpc(owner, "ticket_create", title="Restart check", prompt="compile the project",
+                   cwd=str(owner.workspace), target_node=peer.device_id, agent="codex", call_ref=ref)
+
+    def completed(ticket_id):
+        return rpc(peer, "ticket_get", ticket_id=ticket_id).get("outcome") == "completed"
+
+    wait_for_deadline("peer online before kill", online, timeout=50)
+    first = dispatch("before-kill")["ticket_id"]
+    wait_for_deadline("ticket before kill", lambda: completed(first), timeout=30)
+    os.killpg(peer.process.pid, signal.SIGKILL)
+    peer.process.wait(timeout=10)
+    peer.stop()
+    wait_for_deadline("killed peer shown offline", lambda: not online(), timeout=40)
+    peer.start()
+    wait_for_deadline("restarted peer shown online", online, timeout=40, interval=0.05)
+    started = time.monotonic()
+    second = dispatch("after-kill")["ticket_id"]
+    elapsed = time.monotonic() - started
+    require(elapsed < 8, f"dispatch after restart took {elapsed:.1f}s")
+    require(dispatch("after-kill")["ticket_id"] == second, "repeated dispatch created another ticket")
+    wait_for_deadline("ticket after restart", lambda: completed(second), timeout=30)
+    require(len(executions.read_text().splitlines()) == before + 2, "ticket ran more than once")
+    record_check("killed-peer-accepts-dispatch-once-online", seconds=round(elapsed, 2))
 
 
 def bot_work_fixture(run_dir: Path) -> Path:

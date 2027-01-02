@@ -6,7 +6,7 @@ import { DeviceMembers } from '@/features/devices/device-members'
 import { RecoveryBanner } from '@/features/recovery/recovery'
 import { botErrorMessage } from '@vibeface/client/bots.ts'
 import { useDevice } from '@vibeface/client/identity/context.tsx'
-import { listNodes, type NodeInfo } from '@vibeface/client/nodes.ts'
+import { listNodes, watchNodes, type NodeInfo } from '@vibeface/client/nodes.ts'
 import { router, useFocusEffect } from 'expo-router'
 import { JoinRequests } from '@/features/devices/join-requests'
 import { MonitorSmartphone } from 'lucide-react-native'
@@ -43,6 +43,8 @@ export default function DevicesScreen() {
     setNodes([])
     if (ready) void refresh()
   }, [ready, refresh])
+
+  useEffect(() => (ready ? watchNodes(ready, setNodes) : undefined), [ready])
 
   useFocusEffect(
     useCallback(() => {

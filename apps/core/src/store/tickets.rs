@@ -837,19 +837,24 @@ impl Store {
                     ticket_id: ticket_id.clone(),
                     outcome: TicketOutcome::Failed,
                     result_text: String::new(),
-                    failure_reason: Some("node restarted while ticket was running".into()),
+                    failure_reason: Some(RESTART_INTERRUPTED.into()),
                     failure_kind: Some(FailureKind::Restarted),
                     finished_at_ms: now,
                 },
             )?;
             self.connection.execute(
                 "UPDATE ticket_runs SET state='failed', finished_at_ms=?, updated_at_ms=?, error=? WHERE ticket_id=?",
-                params![now, now, "node restarted while ticket was running", ticket_id],
+                params![now, now, RESTART_INTERRUPTED, ticket_id],
             )?;
         }
         Ok(settled)
     }
 }
+
+pub(crate) const USER_CANCELLED: &str = "用户已取消工单。";
+pub(crate) const SHUTDOWN_CANCELLED: &str = "执行节点停止运行，工单已中断，不会自动重跑。";
+pub(crate) const RESTART_INTERRUPTED: &str =
+    "执行节点在工单运行期间意外中断，结果未确认，不会自动重跑。";
 
 fn ticket_get_in(
     connection: &Connection,
@@ -1063,6 +1068,7 @@ mod tests {
         let detail = store.ticket_get(&network_id, &tid)?.context("missing")?;
         assert_eq!(detail.state, TicketState::Finished);
         assert_eq!(detail.outcome, Some(TicketOutcome::Failed));
+        assert_eq!(detail.failure_reason.as_deref(), Some(RESTART_INTERRUPTED));
         Ok(())
     }
 
