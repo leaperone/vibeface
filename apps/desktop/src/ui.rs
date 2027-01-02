@@ -510,6 +510,7 @@ pub struct DesktopState {
     pub probe_results_json: BTreeMap<String, String>,
     pub last_invite_link: Option<String>,
     pub pending_joins: Vec<JoinReview>,
+    pub governance: Option<crate::views::governance::Governance>,
 }
 
 impl DesktopState {
@@ -585,6 +586,7 @@ impl DesktopState {
         self.probe_results_json.clear();
         self.last_invite_link = None;
         self.pending_joins.clear();
+        self.governance = None;
         self.last_error = None;
     }
 

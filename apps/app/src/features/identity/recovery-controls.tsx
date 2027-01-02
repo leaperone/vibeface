@@ -4,11 +4,11 @@ import { defaultBrowserName } from '@/lib/device-name'
 import { useClipboard } from '@/lib/use-clipboard'
 import { cn } from '@/lib/utils'
 import { encodeQrCode } from '@/lib/qr-code'
-import { Link,useNavigate } from '@tanstack/react-router'
+import { Link } from '@tanstack/react-router'
 import { useDevice,useRecoveryCode } from '@vibeface/client/identity/context.tsx'
 import { passwordCopy,recoveryChanges,recoveryCopy,securityCopy,whenText } from '@vibeface/client/identity/copy.ts'
 import { recoveryEntry,recoveryLink } from '@vibeface/client/identity/recovery-link.ts'
-import { entryAddress,messageOf,parseEntry } from '@vibeface/client/lib/node.ts'
+import { entryAddress,messageOf,parseEntry,type PendingRecovery } from '@vibeface/client/lib/node.ts'
 import { passphrase,passwordStrength,recoveryFileStem } from '@vibeface/client/lib/secure.ts'
 import { useGenerationAction } from '@vibeface/client/lib/use-generation-action.ts'
 import { Button } from '@vibeface/uiarc/button/button.tsx'
@@ -16,11 +16,10 @@ import { Checkbox } from "@vibeface/uiarc/checkbox/checkbox.tsx"
 import { Input } from '@vibeface/uiarc/input/input.tsx'
 import { Switch } from "@vibeface/uiarc/switch/switch.tsx"
 import { Textarea } from '@vibeface/uiarc/textarea/textarea.tsx'
-import { ArchiveRestore,BellRing,CalendarClock,ChevronRight,CircleCheck,CircleMinus,CirclePlus,Copy,Download,FileKey,FileWarning,Hand,Hourglass,KeyRound,Laptop,LifeBuoy,ScanLine,Shield,ShieldAlert,ShieldCheck,ShieldX,Smartphone,WifiOff,type LucideIcon } from 'lucide-react'
+import { ArchiveRestore,BellRing,CalendarClock,ChevronRight,CircleCheck,CircleMinus,CirclePlus,Copy,Download,FileKey,FileWarning,Hand,Hourglass,KeyRound,Laptop,LifeBuoy,ScanLine,Shield,ShieldAlert,ShieldCheck,ShieldX,Smartphone,type LucideIcon } from 'lucide-react'
 import { useEffect,useMemo,useRef,useState,type ReactNode } from 'react'
 
-/** Where the reminder to change the recovery password leads: settings with that form open. */
-const PASSWORD_HASH = 'recovery-password'
+const PASSWORD_FORM = 'recovery-password'
 
 function field(form: HTMLFormElement, name: string) { const element = form.elements.namedItem(name); return element instanceof HTMLInputElement || element instanceof HTMLTextAreaElement ? element.value : '' }
 /** A failed try keeps the chosen file and name; only typed passwords leave the page. */
@@ -55,10 +54,10 @@ export function PhoneRecovery() {
   const link = entry ? recoveryLink(entry) : null
   const qr = useMemo(() => encodeQrCode(link ?? ''), [link])
   const { copied, copy } = useClipboard(link)
+  if (!link) return null
   return <SettingsDisclosure icon={Smartphone} label={recoveryCopy.byPhone}>
-    {link ? <>
       {qr.kind === 'encoded' ? <>
-        <img src={qr.image} alt={recoveryCopy.qr} className="size-48 rounded-control bg-white p-2  " />
+        <img src={qr.image} alt={recoveryCopy.qr} className="size-48 rounded-control bg-white p-2" />
         <p className="flex items-center gap-2 text-sm text-secondary"><ScanLine aria-hidden="true" className="size-4 shrink-0" />{recoveryCopy.scanHint}</p>
       </> : <>
         <InlineError error="无法生成二维码，请复制链接。" />
@@ -67,18 +66,18 @@ export function PhoneRecovery() {
       <Button type="button" variant="secondary" size="sm" className="w-fit" onClick={() => { void copy(link) }}>
         {copied ? <CircleCheck aria-hidden="true" className="text-success" /> : <Copy aria-hidden="true" />}{copied ? '已复制' : '复制链接'}
       </Button>
-    </> : <p className="flex items-center gap-2 text-sm text-secondary"><WifiOff aria-hidden="true" className="size-4 shrink-0" />{recoveryCopy.unreachable}</p>}
   </SettingsDisclosure>
 }
 
 /** Someone is recovering the network with a recovery file; a manager here can stop it before it takes effect. */
-export function RecoveryPendingCard() {
+/** `reopened`: a recovery whose reminder was put away, opened again from settings. */
+export function RecoveryPendingCard({ reopened }: { reopened?: PendingRecovery }) {
   const device = useDevice()
   const { busy: action, error, run } = useGenerationAction(device.connectionGeneration)
   const busy = Boolean(action)
   // Either decision changes access, so both require confirmation, as on the phone.
   const [confirming, setConfirming] = useState<'confirm' | 'stop' | null>(null)
-  const pending = device.pendingRecovery
+  const pending = device.pendingRecovery ?? reopened
   if (!pending) return null
   const changes = recoveryChanges(pending, device.directory?.members ?? [])
   return <ActionCard icon={ShieldAlert} tone="danger" title={recoveryCopy.pending} meta={recoveryCopy.effectiveIn(pending.effective_at_ms - device.nodeClockOffset)} actions={confirming || busy ? <>
@@ -94,7 +93,7 @@ export function RecoveryPendingCard() {
     })}><BusyIcon busy={busy} icon={confirming === 'stop' ? Hand : ShieldCheck} />{confirming === 'stop' ? recoveryCopy.stop : recoveryCopy.confirm}</Button>
   </> : <>
     <Button type="button" onClick={() => setConfirming('confirm')}><ShieldCheck aria-hidden="true" />{recoveryCopy.confirm}</Button>
-    <Button type="button" variant="ghost" onClick={() => { device.dismissPendingRecovery(); toast(recoveryCopy.itsMeDone(pending.effective_at_ms - device.nodeClockOffset), { icon: Hourglass }) }}>{recoveryCopy.itsMe}</Button>
+    {device.pendingRecovery ? <Button type="button" variant="ghost" onClick={() => { device.dismissPendingRecovery(); toast(recoveryCopy.itsMeDone(pending.effective_at_ms - device.nodeClockOffset), { icon: Hourglass }) }}>{recoveryCopy.itsMe}</Button> : null}
     <Button type="button" variant="danger" onClick={() => setConfirming('stop')}><Hand aria-hidden="true" />{recoveryCopy.stop}</Button>
   </>}>
     {confirming || busy ? <div role="alert" className="grid gap-1 rounded-control bg-danger-subtle px-3 py-2">
@@ -116,13 +115,13 @@ export function RecoveryPendingCard() {
   </ActionCard>
 }
 
-/** Atop every page while a recovery waits: a manager sees it without going home, and one tap leads to 待处理 there. */
+/** Atop every page while a recovery waits: a manager sees it anywhere, and one tap leads to its card in settings. */
 export function RecoveryAlert() {
   const device = useDevice()
   const pending = device.pendingRecovery
   if (!pending) return null
   return <div className="mx-auto w-full max-w-(--page-width) shrink-0 px-4 pt-3 sm:px-6">
-    <Link to="/" className="flex min-h-11 min-w-0 items-center gap-2.5 rounded-panel border border-danger-border bg-surface py-1.5 ps-1.5 pe-3  transition-colors hover:bg-danger-subtle">
+    <Link to="/settings" className="flex min-h-11 min-w-0 items-center gap-2.5 rounded-panel border border-danger-border bg-surface py-1.5 ps-1.5 pe-3  transition-colors hover:bg-danger-subtle">
       <span className="grid size-8 shrink-0 place-items-center rounded-control bg-danger-subtle text-danger  ring-danger-border"><ShieldAlert aria-hidden="true" className="size-4" /></span>
       <span className="min-w-0 flex-1 truncate font-medium">{recoveryCopy.pending}</span>
       <span className="shrink-0 text-sm text-danger tabular-nums">{recoveryCopy.effectiveIn(pending.effective_at_ms - device.nodeClockOffset)}</span>
@@ -132,12 +131,12 @@ export function RecoveryAlert() {
 }
 
 /** Left after stopping a recovery: whoever started it holds the file, so a new password retires it. */
-export function RotateHintCard() {
+export function RotateHintCard({ onRotate }: { onRotate(): void }) {
   const device = useDevice()
-  const navigate = useNavigate()
+  if (!device.rotateHint) return null
   return <ActionCard icon={ShieldAlert} title={recoveryCopy.leaked} actions={<>
     <Button type="button" variant="ghost" onClick={device.dismissRotateHint}>{recoveryCopy.later}</Button>
-    <Button type="button" onClick={() => void navigate({ to: '/settings', hash: PASSWORD_HASH })}>{recoveryCopy.rotate}</Button>
+    <Button type="button" onClick={onRotate}>{recoveryCopy.rotate}</Button>
   </>}>
     <p className="flex items-center gap-2 text-sm text-secondary"><Hand aria-hidden="true" className="size-4 shrink-0" />{recoveryCopy.leakedNote}</p>
   </ActionCard>
@@ -155,7 +154,7 @@ export function SaveRecoveryFile({ code, saved, onSaved, download, busy = false 
   useEffect(() => { if (settled && !wasSettled.current) claimFocus(box.current); wasSettled.current = settled }, [settled])
   return <>
     <p className="flex items-center gap-2 text-secondary"><LifeBuoy aria-hidden="true" className="size-4 shrink-0" />{recoveryCopy.why}</p>
-    <p className="flex items-center gap-2 text-secondary"><FileWarning aria-hidden="true" className="size-4 shrink-0" />{recoveryCopy.onlyCopy}</p>
+    {download ? <p className="flex items-center gap-2 text-secondary"><FileWarning aria-hidden="true" className="size-4 shrink-0" />{recoveryCopy.onlyCopy}</p> : null}
     {downloaded ? <p className="flex min-h-11 min-w-0 items-center gap-2 rounded-control bg-surface-muted/60 ps-3 text-sm">
       <CircleCheck aria-hidden="true" className="size-4 shrink-0 text-success" /><span className="sr-only">已下载 </span>
       {/* The code is what tells files apart; on a narrow screen the shared prefix gives way first. */}
@@ -163,8 +162,8 @@ export function SaveRecoveryFile({ code, saved, onSaved, download, busy = false 
         <span className="truncate text-secondary">{recoveryFileStem('')}</span><span className="font-medium tracking-wide">{code}</span>
       </span>
       {download ? <Button type="button" variant="ghost" disabled={busy} onClick={download.run}>重新下载</Button> : null}
-    </p> : download ? <Button type="button" className="w-fit" disabled={busy} onClick={download.run}><Download aria-hidden="true" />下载恢复文件</Button> : <InlineError error="当前页面没有恢复副本。请用已另存的文件重新打开，或连接管理设备后更换恢复文件。" />}
-    <label className={cn('flex min-h-11 items-center gap-2', !downloaded && 'text-secondary')}><Checkbox aria-label={recoveryCopy.keptApart} ref={box} disabled={!downloaded || busy} checked={saved} onCheckedChange={next => { const checked = next === true;  onSaved(checked)  }} />{recoveryCopy.keptApart}</label>
+    </p> : download ? <Button type="button" className="w-fit" disabled={busy} onClick={download.run}><Download aria-hidden="true" />下载恢复文件</Button> : <p className="text-sm text-secondary">{recoveryCopy.noCopy}</p>}
+    <label className={cn('flex min-h-11 items-center gap-2', !downloaded && download && 'text-secondary')}><Checkbox aria-label={recoveryCopy.keptApart} ref={box} disabled={!downloaded && !!download || busy} checked={saved} onCheckedChange={next => { const checked = next === true;  onSaved(checked)  }} />{recoveryCopy.keptApart}</label>
   </>
 }
 
@@ -212,14 +211,16 @@ export function RecoveryWaiting() {
 
 /** After a recovery took effect, before anything else: its new file was downloaded unasked, so it gets confirmed here. */
 export function RecoveredStep() {
-  const { directory, finishRecovered, unsavedRecovery: file, downloadUnsavedRecovery, forgetUnsavedRecovery } = useDevice()
+  const { directory, finishRecovered, unsavedRecovery: file, savedRecovery, downloadUnsavedRecovery, forgetUnsavedRecovery } = useDevice()
   const code = useRecoveryCode(directory?.recovery_key)
-  const [saved, setSaved] = useState(false)
+  const [chosen, setSaved] = useState<boolean | null>(null)
+  // Confirmed while the recovery waited counts here too.
+  const saved = !file && (chosen ?? savedRecovery !== null)
   const [error, setError] = useState('')
   // Ticking 已分开保存 drops the copy this page held for another download.
   return <Panel icon={FileKey} title={recoveryCopy.saveNew}>
     <p className="flex items-center gap-2 text-success"><CircleCheck aria-hidden="true" className="size-4 shrink-0" />{recoveryCopy.recovered}</p>
-    <SaveRecoveryFile code={file?.code ?? code ?? ''} saved={saved} onSaved={(value) => { try { if (value) forgetUnsavedRecovery(); setSaved(value) } catch (cause) { setError(messageOf(cause)) } }}
+    <SaveRecoveryFile code={file?.code ?? savedRecovery ?? code ?? ''} saved={saved} onSaved={(value) => { try { if (value) forgetUnsavedRecovery(); setSaved(value) } catch (cause) { setError(messageOf(cause)) } }}
       download={file ? { done: file.attempted, run: () => { setError(''); downloadUnsavedRecovery().catch((cause) => setError(messageOf(cause))) } } : undefined} />
     {!file && !saved ? <RecoveryControls only="passphrase" /> : null}
     <InlineError error={error || null} />
@@ -264,18 +265,23 @@ export function RecoveryReview() {
 }
 
 /** Find devices again with the recovery file (connection page only), or re-seal that file with a new password. */
-export function RecoveryControls({ only }: { only?: 'restore' | 'passphrase' }) {
+/** `asked`: how often the reminder beside it asked for the password form; each ask opens it. */
+export function RecoveryControls({ only, asked = 0 }: { only?: 'restore' | 'passphrase'; asked?: number }) {
   const device = useDevice()
   const localEntry = device.localSetup?.entry
   const target = device.ready?.entry || device.entry || localEntry
-  const { busy: action, error, status, run, clear } = useGenerationAction(device.connectionGeneration)
-  const busy = Boolean(action)
+  const { busy: action, error, run, clear } = useGenerationAction(device.connectionGeneration)
+  // A password change and its success outlive a reconnect.
+  const [replacing, setReplacing] = useState(false)
+  const [replaced, setReplaced] = useState(false)
+  const busy = Boolean(action) || replacing
   const [password, setPassword] = useState('')
   const [tried, setTried] = useState(false)
   const [mismatch, setMismatch] = useState(false)
-  const [open, setOpen] = useState(only ?? (typeof location !== 'undefined' && location.hash === `#${PASSWORD_HASH}` ? 'passphrase' : undefined))
+  const [open, setOpen] = useState(only)
+  useEffect(() => { if (asked) setOpen('passphrase') }, [asked])
   // Opened from the reminder: the form may sit below the fold on a phone.
-  useEffect(() => { if (open === 'passphrase' && !only) document.getElementById(PASSWORD_HASH)?.scrollIntoView({ block: 'center' }) }, [])
+  useEffect(() => { if (asked && open === 'passphrase') document.getElementById(PASSWORD_FORM)?.scrollIntoView({ block: 'center' }) }, [asked, open])
   const row = useRef<HTMLButtonElement>(null)
   const fold = useRef<HTMLElement>(null)
   // Folding the form away takes the focused control with it; its row takes the focus back.
@@ -294,8 +300,10 @@ export function RecoveryControls({ only }: { only?: 'restore' | 'passphrase' }) 
         void run('restore', async ({ rebind }) => {
           let work: Promise<void>
           try {
-            if (!field(form, 'address').trim() || !field(form, 'device_id').trim()) throw new Error(`还没填要连的节点。在“${target ? recoveryCopy.connectTo : recoveryCopy.manual}”里填好。`)
-            work = device.beginRecovery({ file: fileOf(form), password: field(form, 'password'), name: field(form, 'name'), entry: parseEntry({ address: field(form, 'address'), device_id: field(form, 'device_id') }) }, rebind)
+            const address = field(form, 'address').trim(), device_id = field(form, 'device_id').trim()
+            const auto = !target && !address && !device_id
+            if (!auto && (!address || !device_id)) throw new Error(`还没填完要连的节点。在“${target ? recoveryCopy.connectTo : recoveryCopy.manual}”里填好。`)
+            work = device.beginRecovery({ file: fileOf(form), password: field(form, 'password'), name: field(form, 'name'), entry: auto ? null : parseEntry({ address, device_id }) }, rebind)
           }
           finally { clearPasswords(form) }
           await work
@@ -304,11 +312,11 @@ export function RecoveryControls({ only }: { only?: 'restore' | 'passphrase' }) 
         <div className="grid gap-1.5 text-sm font-medium">恢复文件<FilePicker name="bundle" accept="application/json,.json" required /></div>
         <div ><PasswordInput label="恢复密码" name="password" autoComplete="off" required /></div>
         <div ><Input label="这个浏览器叫什么？" name="name" required maxLength={128} defaultValue={defaultBrowserName()} /></div>
-        {/* With no address yet, opening this computer's own page fills it in; typing it is the fallback. */}
-        {target ? null : <p className="flex items-center gap-2 text-sm text-secondary"><Laptop aria-hidden="true" className="size-4 shrink-0" />打开要连的节点的本机页面再找回</p>}
+        {/* With no address yet, the Nodes the file lists are tried; typing one is the fallback. */}
+        {target ? null : <p className="text-sm text-secondary">{recoveryCopy.autoTargetHint}</p>}
         <Details label={target ? recoveryCopy.connectTo : recoveryCopy.manual}>
-          <div ><Input label="访问地址" type="url" name="address" required defaultValue={target ? entryAddress(target) : ''} /></div>
-          <div ><Input label="设备编号" className="font-mono" name="device_id" required pattern="[a-f0-9]{64}" defaultValue={target?.device_id || ''} autoComplete="off" spellCheck={false} /></div>
+          <div ><Input label="访问地址" type="url" name="address" required={!!target} defaultValue={target ? entryAddress(target) : ''} /></div>
+          <div ><Input label="设备编号" className="font-mono" name="device_id" required={!!target} pattern="[a-f0-9]{64}" defaultValue={target?.device_id || ''} autoComplete="off" spellCheck={false} /></div>
         </Details>
         <InlineError error={error || null} />
         <div className="flex flex-wrap justify-end gap-2"><Button type="submit" aria-busy={busy || undefined}><BusyIcon busy={busy} />下一步</Button></div>
@@ -322,15 +330,15 @@ export function RecoveryControls({ only }: { only?: 'restore' | 'passphrase' }) 
         // As when creating: a weak one gets its own reason first, so only a usable one is held against its retyping.
         const again = form.elements.namedItem('confirm_password') as HTMLInputElement
         if (passwordStrength(field(form, 'password')).level !== 'weak' && again.value !== field(form, 'password')) { setMismatch(true); again.focus(); return }
-        void run('replace', async ({ current }) => {
+        void run('replace', async () => {
           const file = fileOf(form)
           if (!field(form, 'old_password')) throw new Error('还没输入旧密码。')
-          setTried(true)
-          await device.replaceRecoveryFile({ file, oldPassword: field(form, 'old_password'), password: passphrase(field(form, 'password')) })
-          if (!current()) return
-          clearPasswords(form); setPassword(''); setTried(false)
+          setTried(true); setReplacing(true); setReplaced(false)
+          try { await device.replaceRecoveryFile({ file, oldPassword: field(form, 'old_password'), password: passphrase(field(form, 'password')) }) }
+          finally { setReplacing(false) }
+          clearPasswords(form); setPassword(''); setTried(false); setReplaced(true)
           if (!only) close()
-        }, recoveryCopy.replaced)
+        })
       }}><fieldset disabled={busy || !!device.review} className="grid gap-4">
         <div className="grid gap-1.5 text-sm font-medium">恢复文件<FilePicker name="bundle" accept="application/json,.json" required /></div>
         <div ><PasswordInput label={recoveryCopy.oldPassword} name="old_password" autoComplete="off" required /></div>
@@ -342,8 +350,8 @@ export function RecoveryControls({ only }: { only?: 'restore' | 'passphrase' }) 
         <InlineError error={error || null} />
         <div className="flex flex-wrap justify-end gap-2">{!only ? <Button type="button" variant="ghost" onClick={close}>取消</Button> : null}<Button type="submit" aria-busy={busy || undefined}><BusyIcon busy={busy} icon={Download} />换密码并下载新文件</Button></div>
       </fieldset></form>
-    </>, PASSWORD_HASH) : null
-  const done = status ? <p role="status" className={only ? 'text-sm text-success' : 'px-4 py-3 text-sm text-success'}>{status}</p> : null
+    </>, PASSWORD_FORM) : null
+  const done = replaced ? <p role="status" className={only ? 'text-sm text-success' : 'px-4 py-3 text-sm text-success'}>{recoveryCopy.replaced}</p> : null
   const unsaved = device.unsavedRecovery && !device.recovered ? <section className="grid gap-3 px-4 pt-1 pb-4 sm:ps-15"><UnsavedRecoveryFile landing={() => row.current} /></section> : null
   if (only) return <div className="grid gap-4">{restoreForm}{passphraseForm}{done}</div>
   // Finding devices again lives on the connection page: here it would start a real two-day recovery against this person's own devices.

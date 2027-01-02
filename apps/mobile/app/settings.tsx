@@ -3,6 +3,7 @@ import { AlertPanel, Card, SettingsSection } from '@/components/arc/surface'
 import { Icon } from '@/components/arc/icon'
 import { ChevronRight, ListChecks, KeyRound } from 'lucide-react-native'
 import { Text } from '@/components/arc/text'
+import { SecuritySettings } from '@/features/recovery/security-settings'
 import { useDevice } from '@vibeface/client/identity/context.tsx'
 import { router } from 'expo-router'
 import { Pressable, ScrollView, View } from 'react-native'
@@ -13,6 +14,8 @@ export default function SettingsScreen() {
   return (
     <SafeAreaView edges={['left', 'right']} style={{ flex: 1 }}>
       <ScrollView contentInsetAdjustmentBehavior="automatic" className="flex-1 px-4" contentContainerClassName="gap-4 pb-8 pt-3">
+        <SecuritySettings />
+
         <Pressable accessibilityRole="button" onPress={() => router.push('/tickets')}
           className="min-h-14 flex-row items-center gap-3 rounded-control border border-border bg-surface px-4 py-3 active:bg-surface-muted">
           <Icon as={ListChecks} className="size-5" />

@@ -51,13 +51,14 @@ export function secureKit(secure: SecureApi) {
     if (!member || revoked(own.deviceId) || member.kind !== 'client' || principal.can_manage !== member.manage) throw new Error('设备权限没通过校验。')
     return { auth, principal, view }
   }
-  /** Whether the device answered that it was removed, proven by the signed directory that removed it. */
-  function verifyRemoval(value: unknown, nodeId: string, networkId: string): boolean {
+  /** The signed directory that removed the device, when it answered that it was removed; null otherwise. */
+  function verifyRemoval(value: unknown, nodeId: string, networkId: string): MembershipView | null {
     const auth = record(value)
-    if (auth.node_revoked !== true) return false
+    if (auth.node_revoked !== true) return null
     if (networkId && auth.network_id !== networkId) throw new Error('这个节点属于另一组设备。确认连的是自己的设备。')
-    if (!verifiedView(auth.state, text(auth.network_id), nodeNow(auth)).revoked.some(item => item.device_id === nodeId)) throw new Error('设备说它已被移出，但记录没通过校验。')
-    return true
+    const view = verifiedView(auth.state, text(auth.network_id), nodeNow(auth))
+    if (!view.revoked.some(item => item.device_id === nodeId)) throw new Error('设备说它已被移出，但记录没通过校验。')
+    return view
   }
   /** Seals `root`, the current recovery key, with the material it belongs to. */
   function sealPackage(material: RecoveryMaterial, root: SecureIdentity, password: string): Uint8Array {
