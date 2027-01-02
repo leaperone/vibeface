@@ -16,7 +16,7 @@ function screen(file: string, device: Record<string, any>, pathname = '/', name?
     modules: {
       '@tanstack/react-router': { createFileRoute: () => (options: unknown) => options, useRouterState: () => pathname },
       '@vibeface/client/bots-context.tsx': { useBotsStore: () => ({}) },
-      '@/components/arc/product-kit': { useAction: () => ({ busy: null, error: null, run: (_: string, work: () => unknown) => work() }) },
+      '@/components/arc/product-kit': { claimFocus() {}, useAction: () => ({ busy: null, error: null, run: (_: string, work: () => unknown) => work() }) },
       '@/lib/device-name': { defaultBrowserName: () => 'browser' },
       '@/lib/utils': { cn: () => '' },
       '@/lib/qr-code': { encodeQrCode: (link: string) => ({ kind: 'encoded', image: link }) },
@@ -127,4 +127,51 @@ test('a browser that knows no Node starts recovery from the file alone', async (
   page.get('form').onSubmit({ preventDefault() {}, currentTarget: { elements: { namedItem: (name: string) => fields[name] }, querySelectorAll: () => [] } })
   await new Promise(setImmediate)
   assert.equal(JSON.stringify(calls), JSON.stringify([['begin', { file, password: 'test-passphrase', name: 'browser', entry: null }]]))
+})
+
+const recovery = 'features/identity/recovery-controls.tsx'
+
+test('a file confirmed while the recovery waits is still confirmed when it takes effect', async () => {
+  const { device } = governanceDevice()
+  device.recovery = { status: 'waiting', effectiveAt: Date.now() + 3_600_000 }
+  device.unsavedRecovery = { name: 'vibeface-recovery-ABCDEF12.json', code: 'ABCDEF12', attempted: true }
+  screen(recovery, device, '/', 'RecoveryWaiting').get('Checkbox', recoveryCopy.keptApart).onCheckedChange(true)
+  device.recovery = null; device.recovered = true
+  const done = screen(recovery, device, '/', 'RecoveredStep')
+  assert.equal(done.get('Checkbox', recoveryCopy.keptApart).checked, true)
+  assert.equal(done.find('form'), undefined)
+  await done.press('Button', '完成')
+  assert.equal(device.recovered, false)
+})
+
+test('the step after a recovery lets the person through without a copy', async () => {
+  const { device } = governanceDevice()
+  device.recovered = true
+  const page = screen(recovery, device, '/', 'RecoveredStep')
+  assert.ok(page.page().includes(recoveryCopy.noCopy))
+  assert.ok(page.find('form'))
+  assert.equal(page.get('Button', '完成').disabled, true)
+  assert.equal(page.get('Checkbox', recoveryCopy.keptApart).disabled, false)
+  page.get('Checkbox', recoveryCopy.keptApart).onCheckedChange(true)
+  page.render()
+  await page.press('Button', '完成')
+  assert.equal(device.recovered, false)
+})
+
+test('a finished password change clears its form even when the connection changed meanwhile', async () => {
+  const { device } = governanceDevice()
+  let generation = 1, finish = () => {}
+  device.connectionGeneration = () => generation
+  device.replaceRecoveryFile = () => new Promise<void>(resolve => { finish = resolve })
+  const page = screen(recovery, device, '/', 'RecoveryControls', { only: 'passphrase' })
+  const fields: Record<string, Field> = { bundle: new Field('', [new File(['fixture'], 'recovery.json')]), old_password: new Field('old-passphrase'), password: new Field('new-passphrase-42'), confirm_password: new Field('new-passphrase-42') }
+  page.get('form').onSubmit({ preventDefault() {}, currentTarget: { elements: { namedItem: (name: string) => fields[name] }, querySelectorAll: () => [fields.old_password, fields.password] } })
+  generation++
+  page.render()
+  assert.equal(page.get('fieldset').disabled, true)
+  finish()
+  await new Promise(setImmediate)
+  page.render()
+  assert.equal(fields.old_password.value + fields.password.value, '')
+  assert.ok(page.page().includes(recoveryCopy.replaced))
 })

@@ -193,3 +193,85 @@ test('a new phone starts recovery from the file alone, or through a Node it name
   await submit()
   assert.equal(JSON.stringify(calls.map(([, input]) => (input as { entry: unknown }).entry)), JSON.stringify([null, named, null]))
 })
+
+const recovery = 'src/features/recovery/recovery.tsx'
+const kept = { name: 'vibeface-recovery-ABCDEF12.json', code: 'ABCDEF12', attempted: true }
+
+test('a file confirmed while the recovery waits is still confirmed when it takes effect', async () => {
+  const { device } = governanceDevice()
+  device.recovery = { status: 'waiting', effectiveAt: Date.now() + 3_600_000 }
+  device.unsavedRecovery = kept
+  const waiting = screen(recovery, device, 'RecoveryWaiting')
+  assert.ok(waiting.page().includes(recoveryCopy.closeAppOk))
+  assert.ok(!waiting.page().includes('网址'))
+  waiting.get('Switch', recoveryCopy.keptApart).onValueChange(true)
+  device.recovery = null; device.recovered = true
+  const done = screen(recovery, device, 'RecoveredStep')
+  assert.equal(done.get('Switch', recoveryCopy.keptApart).value, true)
+  assert.equal(done.find('Button', '选择恢复文件'), undefined)
+  await done.press('Button', '完成')
+  assert.equal(device.recovered, false)
+})
+
+test('the step after a recovery lets the person through without a copy, and asks for one it holds', async () => {
+  const { device } = governanceDevice()
+  device.recovered = true
+  const stuck = screen(recovery, device, 'RecoveredStep')
+  assert.ok(stuck.page().includes(recoveryCopy.noCopy))
+  assert.ok(stuck.find('Button', '选择恢复文件'))
+  assert.equal(stuck.get('Button', '完成').disabled, true)
+  assert.equal(stuck.get('Switch', recoveryCopy.keptApart).disabled, false)
+  stuck.get('Switch', recoveryCopy.keptApart).onValueChange(true)
+  stuck.render()
+  await stuck.press('Button', '完成')
+  assert.equal(device.recovered, false)
+
+  device.recovered = true; device.unsavedRecovery = { ...kept, attempted: false }
+  const held = screen(recovery, device, 'RecoveredStep')
+  assert.equal(held.get('Switch', recoveryCopy.keptApart).disabled, true)
+  assert.equal(held.get('Button', '完成').disabled, true)
+})
+
+test('a finished password change clears its form even when the connection changed meanwhile', async () => {
+  const { device } = governanceDevice()
+  let generation = 1, finish = () => {}
+  device.connectionGeneration = () => generation
+  device.replaceRecoveryFile = () => new Promise<void>(resolve => { finish = resolve })
+  const form = screen('app/recovery.tsx', device)
+  await form.press('Button', '选择恢复文件')
+  form.get('Input', recoveryCopy.oldPassword).onChangeText('old-passphrase')
+  form.get('Input', recoveryCopy.newPassword).onChangeText('new-passphrase-42')
+  form.render()
+  await form.press('Button', '换密码并保存新文件')
+  generation++
+  form.render()
+  assert.equal(form.get('Button', '处理中').disabled, true)
+  finish()
+  await settle(); form.render()
+  assert.ok(form.find('Button', '选择恢复文件'))
+  assert.equal(form.get('Input', recoveryCopy.oldPassword).value, '')
+  assert.equal(form.get('Input', recoveryCopy.newPassword).value, '')
+  assert.ok(form.page().includes(recoveryCopy.replaced))
+})
+
+test('naming another Node takes away the error of the last try', async () => {
+  const { device } = governanceDevice()
+  device.ready = null
+  device.beginRecovery = async () => { throw new Error(recoveryCopy.noNode) }
+  const page = screen(recovery, device, 'RecoveryRestore')
+  const shown = () => page.get('ErrorText').error
+  const fail = async () => {
+    page.get('Input', '恢复密码').onChangeText('test-passphrase')
+    page.render()
+    await page.press('Button', '下一步')
+    assert.ok(shown().includes(recoveryCopy.noNode))
+  }
+  await page.press('Button', '选择恢复文件')
+  await fail()
+  await page.press('Button', recoveryCopy.pickTarget)
+  assert.equal(shown(), '')
+  await page.press('Button', '粘贴')
+  await fail()
+  await page.press('Button', recoveryCopy.useAutoTarget)
+  assert.equal(shown(), '')
+})

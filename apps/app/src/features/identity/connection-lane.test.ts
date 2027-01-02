@@ -2988,6 +2988,62 @@ test('web sealed recovery copies survive a tab reload and disappear with that ta
   } finally { app.close() }
 })
 
+test('a recovery file confirmed while waiting stays confirmed through completion and a restart', async () => {
+  const checkpoint = recoveryCheckpointFixture([genesis.first_node, genesis.first_client])
+  const wait = JSON.stringify({ entry: { address: entry.address, device_id: target }, networkId: network, rootKey: network, genesis, checkpoint })
+  const tabStorage = new Map([['vibeface.unsaved-recovery', JSON.stringify({ name: 'vibeface-recovery-ABCDEF12.json', code: 'ABCDEF12', attempted: true, data: 'AQID' })]])
+  const app = deviceHarness({ storage: new Map([['vibeface.recovery-wait', wait]]), tabStorage })
+  const guest = deferred(); guest.resolve({ ...notMember, recovery: { status: 'waiting', checkpoint_hash: checkpointHash(checkpoint), effective_at_ms: Date.now() + 3_600_000 } }); app.holds.set('authenticate', guest)
+  try {
+    app.render(); await until(() => app.render().recovery?.status === 'waiting')
+    assert.equal(app.render().savedRecovery, null)
+    app.render().forgetUnsavedRecovery()
+    assert.equal(app.render().savedRecovery, 'ABCDEF12')
+  } finally { app.close() }
+  const later = deviceHarness({ storage: app.stored })
+  const accepted = deferred(); accepted.resolve({ principal: { device_id: subject } }); later.holds.set('authenticate', accepted)
+  const verifyAuthentication = later.secure.verifyAuthentication
+  later.secure.verifyAuthentication = () => { const verified = verifyAuthentication(); return { ...verified, view: { ...verified.view, recovery_key: nextRecoveryKey } } }
+  try {
+    later.render(); await until(() => later.render().recovered)
+    assert.equal(later.render().unsavedRecovery, null)
+    assert.equal(later.render().savedRecovery, 'ABCDEF12')
+    later.render().finishRecovered()
+    assert.equal(later.render().savedRecovery, null)
+    assert.equal(app.stored.get('vibeface.recovery-saved'), 'null')
+  } finally { later.close() }
+})
+
+test('a new recovery file takes back the earlier confirmation, and a plain rotation leaves none', async () => {
+  const app = deviceHarness({ saved: true, storage: new Map([['vibeface.recovery-saved', '"ABCDEF12"']]) })
+  try {
+    app.render(); await settle()
+    await app.render().replaceRecoveryFile({ file: new File(['fixture'], 'recovery.json'), password: 'test-only-passphrase', oldPassword: 'test-only-passphrase' })
+    assert.equal(app.render().savedRecovery, null)
+    app.render().forgetUnsavedRecovery()
+    assert.equal(app.render().savedRecovery, null)
+  } finally { app.close() }
+})
+
+test('a rotation that went through succeeds when the connection drops before the directory is read again', async () => {
+  const app = deviceHarness({ saved: true }), submitted = deferred(), reread = deferred()
+  try {
+    app.render(); await settle()
+    app.holds.set('recover', submitted)
+    const done = app.render().replaceRecoveryFile({ file: new File(['fixture'], 'recovery.json'), password: 'test-only-passphrase', oldPassword: 'test-only-passphrase' })
+    await until(() => app.calls.includes('recover'))
+    app.holds.set('directory', reread)
+    const reads = app.calls.filter(call => call === 'directory').length
+    submitted.resolve({})
+    await until(() => app.calls.filter(call => call === 'directory').length > reads)
+    app.holds.delete('directory')
+    app.sockets.at(-1)?.drop()
+    reread.resolve({})
+    await done
+    assert.equal(app.calls.filter(call => call === 'recover').length, 1)
+  } finally { app.close() }
+})
+
 test('a failed remote leave still allows the authorized local erase', async () => {
   const app = deviceHarness({ saved: true }), refusal = deferred()
   let erased = false

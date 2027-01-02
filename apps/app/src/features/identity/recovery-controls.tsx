@@ -154,7 +154,7 @@ export function SaveRecoveryFile({ code, saved, onSaved, download, busy = false 
   useEffect(() => { if (settled && !wasSettled.current) claimFocus(box.current); wasSettled.current = settled }, [settled])
   return <>
     <p className="flex items-center gap-2 text-secondary"><LifeBuoy aria-hidden="true" className="size-4 shrink-0" />{recoveryCopy.why}</p>
-    <p className="flex items-center gap-2 text-secondary"><FileWarning aria-hidden="true" className="size-4 shrink-0" />{recoveryCopy.onlyCopy}</p>
+    {download ? <p className="flex items-center gap-2 text-secondary"><FileWarning aria-hidden="true" className="size-4 shrink-0" />{recoveryCopy.onlyCopy}</p> : null}
     {downloaded ? <p className="flex min-h-11 min-w-0 items-center gap-2 rounded-control bg-surface-muted/60 ps-3 text-sm">
       <CircleCheck aria-hidden="true" className="size-4 shrink-0 text-success" /><span className="sr-only">已下载 </span>
       {/* The code is what tells files apart; on a narrow screen the shared prefix gives way first. */}
@@ -162,8 +162,8 @@ export function SaveRecoveryFile({ code, saved, onSaved, download, busy = false 
         <span className="truncate text-secondary">{recoveryFileStem('')}</span><span className="font-medium tracking-wide">{code}</span>
       </span>
       {download ? <Button type="button" variant="ghost" disabled={busy} onClick={download.run}>重新下载</Button> : null}
-    </p> : download ? <Button type="button" className="w-fit" disabled={busy} onClick={download.run}><Download aria-hidden="true" />下载恢复文件</Button> : <InlineError error="当前页面没有恢复副本。请用已另存的文件重新打开，或连接管理设备后更换恢复文件。" />}
-    <label className={cn('flex min-h-11 items-center gap-2', !downloaded && 'text-secondary')}><Checkbox aria-label={recoveryCopy.keptApart} ref={box} disabled={!downloaded || busy} checked={saved} onCheckedChange={next => { const checked = next === true;  onSaved(checked)  }} />{recoveryCopy.keptApart}</label>
+    </p> : download ? <Button type="button" className="w-fit" disabled={busy} onClick={download.run}><Download aria-hidden="true" />下载恢复文件</Button> : <p className="text-sm text-secondary">{recoveryCopy.noCopy}</p>}
+    <label className={cn('flex min-h-11 items-center gap-2', !downloaded && download && 'text-secondary')}><Checkbox aria-label={recoveryCopy.keptApart} ref={box} disabled={!downloaded && !!download || busy} checked={saved} onCheckedChange={next => { const checked = next === true;  onSaved(checked)  }} />{recoveryCopy.keptApart}</label>
   </>
 }
 
@@ -211,14 +211,16 @@ export function RecoveryWaiting() {
 
 /** After a recovery took effect, before anything else: its new file was downloaded unasked, so it gets confirmed here. */
 export function RecoveredStep() {
-  const { directory, finishRecovered, unsavedRecovery: file, downloadUnsavedRecovery, forgetUnsavedRecovery } = useDevice()
+  const { directory, finishRecovered, unsavedRecovery: file, savedRecovery, downloadUnsavedRecovery, forgetUnsavedRecovery } = useDevice()
   const code = useRecoveryCode(directory?.recovery_key)
-  const [saved, setSaved] = useState(false)
+  const [chosen, setSaved] = useState<boolean | null>(null)
+  // Confirmed while the recovery waited counts here too.
+  const saved = !file && (chosen ?? savedRecovery !== null)
   const [error, setError] = useState('')
   // Ticking 已分开保存 drops the copy this page held for another download.
   return <Panel icon={FileKey} title={recoveryCopy.saveNew}>
     <p className="flex items-center gap-2 text-success"><CircleCheck aria-hidden="true" className="size-4 shrink-0" />{recoveryCopy.recovered}</p>
-    <SaveRecoveryFile code={file?.code ?? code ?? ''} saved={saved} onSaved={(value) => { try { if (value) forgetUnsavedRecovery(); setSaved(value) } catch (cause) { setError(messageOf(cause)) } }}
+    <SaveRecoveryFile code={file?.code ?? savedRecovery ?? code ?? ''} saved={saved} onSaved={(value) => { try { if (value) forgetUnsavedRecovery(); setSaved(value) } catch (cause) { setError(messageOf(cause)) } }}
       download={file ? { done: file.attempted, run: () => { setError(''); downloadUnsavedRecovery().catch((cause) => setError(messageOf(cause))) } } : undefined} />
     {!file && !saved ? <RecoveryControls only="passphrase" /> : null}
     <InlineError error={error || null} />
@@ -268,8 +270,11 @@ export function RecoveryControls({ only, asked = 0 }: { only?: 'restore' | 'pass
   const device = useDevice()
   const localEntry = device.localSetup?.entry
   const target = device.ready?.entry || device.entry || localEntry
-  const { busy: action, error, status, run, clear } = useGenerationAction(device.connectionGeneration)
-  const busy = Boolean(action)
+  const { busy: action, error, run, clear } = useGenerationAction(device.connectionGeneration)
+  // A password change and its success outlive a reconnect.
+  const [replacing, setReplacing] = useState(false)
+  const [replaced, setReplaced] = useState(false)
+  const busy = Boolean(action) || replacing
   const [password, setPassword] = useState('')
   const [tried, setTried] = useState(false)
   const [mismatch, setMismatch] = useState(false)
@@ -325,15 +330,15 @@ export function RecoveryControls({ only, asked = 0 }: { only?: 'restore' | 'pass
         // As when creating: a weak one gets its own reason first, so only a usable one is held against its retyping.
         const again = form.elements.namedItem('confirm_password') as HTMLInputElement
         if (passwordStrength(field(form, 'password')).level !== 'weak' && again.value !== field(form, 'password')) { setMismatch(true); again.focus(); return }
-        void run('replace', async ({ current }) => {
+        void run('replace', async () => {
           const file = fileOf(form)
           if (!field(form, 'old_password')) throw new Error('还没输入旧密码。')
-          setTried(true)
-          await device.replaceRecoveryFile({ file, oldPassword: field(form, 'old_password'), password: passphrase(field(form, 'password')) })
-          if (!current()) return
-          clearPasswords(form); setPassword(''); setTried(false)
+          setTried(true); setReplacing(true); setReplaced(false)
+          try { await device.replaceRecoveryFile({ file, oldPassword: field(form, 'old_password'), password: passphrase(field(form, 'password')) }) }
+          finally { setReplacing(false) }
+          clearPasswords(form); setPassword(''); setTried(false); setReplaced(true)
           if (!only) close()
-        }, recoveryCopy.replaced)
+        })
       }}><fieldset disabled={busy || !!device.review} className="grid gap-4">
         <div className="grid gap-1.5 text-sm font-medium">恢复文件<FilePicker name="bundle" accept="application/json,.json" required /></div>
         <div ><PasswordInput label={recoveryCopy.oldPassword} name="old_password" autoComplete="off" required /></div>
@@ -346,7 +351,7 @@ export function RecoveryControls({ only, asked = 0 }: { only?: 'restore' | 'pass
         <div className="flex flex-wrap justify-end gap-2">{!only ? <Button type="button" variant="ghost" onClick={close}>取消</Button> : null}<Button type="submit" aria-busy={busy || undefined}><BusyIcon busy={busy} icon={Download} />换密码并下载新文件</Button></div>
       </fieldset></form>
     </>, PASSWORD_FORM) : null
-  const done = status ? <p role="status" className={only ? 'text-sm text-success' : 'px-4 py-3 text-sm text-success'}>{status}</p> : null
+  const done = replaced ? <p role="status" className={only ? 'text-sm text-success' : 'px-4 py-3 text-sm text-success'}>{recoveryCopy.replaced}</p> : null
   const unsaved = device.unsavedRecovery && !device.recovered ? <section className="grid gap-3 px-4 pt-1 pb-4 sm:ps-15"><UnsavedRecoveryFile landing={() => row.current} /></section> : null
   if (only) return <div className="grid gap-4">{restoreForm}{passphraseForm}{done}</div>
   // Finding devices again lives on the connection page: here it would start a real two-day recovery against this person's own devices.

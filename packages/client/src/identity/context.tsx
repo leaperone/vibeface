@@ -93,6 +93,8 @@ type DeviceContextValue = {
   downloadUnsavedRecovery(): Promise<void>
   /** Drops the kept file once the person confirmed it is saved, or it no longer matters. */
   forgetUnsavedRecovery(): void
+  /** The code of this recovery's new file once confirmed as saved, kept until the recovery is finished. */
+  savedRecovery: string | null
   joins: JoinRequest[]; joining: Joining | null; review: Review | null; initialInvitation: string; localSetup: LocalSetup | null
   /** Set on the local page of a removed Node, which alone may start it over. */
   removedLocally: boolean; rejoined: boolean; nodeJoining: NodeJoining | null
@@ -249,6 +251,7 @@ export function DeviceProvider({ platform, children, restart }: { platform: Plat
     kept.current = loadKept(platform)
     return kept.current && { name: kept.current.name, code: kept.current.code, attempted: kept.current.attempted }
   })
+  const [savedRecovery, setSavedRecovery] = useState<string | null>(() => { const code = load('recovery-saved'); return typeof code === 'string' ? code : null })
   const [, setDismissals] = useState(0)
   const [queued, setQueued] = useState<number | null>(null)
   const [retryAt, setRetryAt] = useState<number | null>(null)
@@ -1471,6 +1474,11 @@ export function DeviceProvider({ platform, children, restart }: { platform: Plat
     kept.current = next
     setUnsavedRecovery(next && { name: next.name, code: next.code, attempted: next.attempted })
   }
+  /** Only a reminder for the step after a recovery; without it that step asks again. */
+  function noteSaved(code: string | null) {
+    try { if (code !== null || load('recovery-saved') !== null) store('recovery-saved', code) } catch {}
+    setSavedRecovery(code)
+  }
   /**
    * Keeps a new recovery file until the person confirms it is saved, then tries the download once. A browser may block
    * or drop a download that does not follow a tap, so the page offers it again from the kept copy.
@@ -1478,6 +1486,7 @@ export function DeviceProvider({ platform, children, restart }: { platform: Plat
   async function keepRecoveryFile(bytes: Uint8Array, code: string) {
     const file: KeptRecovery = { name: recoveryFileName(code), code, attempted: false, bytes: bytes.slice() }
     try { setKept(file) } catch (cause) { file.bytes.fill(0); throw cause }
+    noteSaved(null)
     try { await platform.saveRecovery(file.bytes, file.name); if (kept.current === file) setKept({ ...file, attempted: true }) } catch {}
     return file.bytes
   }
@@ -1838,6 +1847,7 @@ export function DeviceProvider({ platform, children, restart }: { platform: Plat
     const wait = loadWait()
     pauseRecovery(); recoveryCompletion.current = null
     try { store('recovery-wait', null) } catch {}
+    noteSaved(null)
     if (wait.kind === 'valid' && !session.current && !joiningRef.current) setEntry(wait.value.entry)
   }
   /** A new recovery file under a new password. Recovery moves to its key, so every older file stops working. */
@@ -1866,7 +1876,8 @@ export function DeviceProvider({ platform, children, restart }: { platform: Plat
       } finally { next.free(); password = '' }
       if (!connection.isCurrent()) throw changed()
       await connection.request('recover', { genesis: state.genesis, checkpoints, events: state.events })
-      await refreshDirectory()
+      // The change is made; a connection lost now reads the directory again when it is back.
+      try { await refreshDirectory() } catch (cause) { if (connection.isCurrent()) throw cause }
     } finally { opened.release(); verified?.free() }
   }
   async function replaceLostKey() { const me = publicIdentity(await initClient({ replaceLostKey: true })); identityRef.current = me; setIdentity(me); setPhase('disconnected'); setError('') }
@@ -2180,8 +2191,13 @@ export function DeviceProvider({ platform, children, restart }: { platform: Plat
     dismissRotateHint() { if (ready) setRotateHint(ready.principal.network_id, null) },
     dismissPendingRecovery() { if (!ready || !pendingRecovery) return; hideRecovery(ready.principal.network_id, pendingRecovery.checkpoint); setDismissals(count => count + 1) },
     recovery, pauseRecovery, dismissRecovery, recovered, unsavedRecovery, downloadUnsavedRecovery,
-    forgetUnsavedRecovery() { setKept(null) },
-    finishRecovered() { try { store('recovered', null) } catch {} setRecovered(false) },
+    savedRecovery,
+    forgetUnsavedRecovery() {
+      const code = kept.current?.code
+      setKept(null)
+      if (code && (recovered || loadWait().kind === 'valid')) noteSaved(code)
+    },
+    finishRecovered() { try { store('recovered', null) } catch {} noteSaved(null); setRecovered(false) },
   }
   return <DeviceContext.Provider value={value}>{children}</DeviceContext.Provider>
 }
