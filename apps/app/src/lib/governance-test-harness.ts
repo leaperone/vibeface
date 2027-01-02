@@ -31,11 +31,13 @@ export function governanceDevice(canManage = true, waiting = false) {
     pendingRecovery: canManage ? pending : null, rotateHint: false, nodeClockOffset: 0, recoverySince: null,
     recovered: false, unsavedRecovery: null, review: null, joins: [], entries: [], entrances: [],
     savedRecovery: null,
+    rotation: { busy: false, pending: false, done: false, error: '' },
+    resumeRotation: record('resume'), clearRotationError() { if (!device.rotation.pending) device.rotation = { ...device.rotation, error: '' } },
     forgetUnsavedRecovery() { if (device.unsavedRecovery) device.savedRecovery = device.unsavedRecovery.code; device.unsavedRecovery = null },
     finishRecovered() { device.recovered = false; device.savedRecovery = null },
     refreshDirectory: async () => {}, disconnect() {}, dismissRotateHint() {},
     dismissPendingRecovery() { device.pendingRecovery = null },
-    revoke: record('revoke'), vetoRecovery: record('veto'), approveRecovery: record('approve'), replaceRecoveryFile: record('replace'), beginRecovery: async (input: unknown) => { calls.push(['begin', input]) },
+    revoke: record('revoke'), vetoRecovery: record('veto'), approveRecovery: record('approve'), replaceRecoveryFile: async (input: unknown) => { calls.push(['replace', input]); device.rotation = { ...device.rotation, done: true } }, beginRecovery: async (input: unknown) => { calls.push(['begin', input]) },
   }
   return { device, calls }
 }

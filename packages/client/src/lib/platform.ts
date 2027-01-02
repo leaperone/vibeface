@@ -74,7 +74,7 @@ export type Platform = {
   native?: { endpointId(): Promise<string> }
   /** Opens a sealed file's download or share; completion does not confirm an external saved copy. */
   saveRecovery(bytes: Uint8Array, name: string): void | Promise<void>
-  /** A sealed pending file and its index, stored together before recovery is committed. Web uses tab storage. */
+  /** A sealed pending file and its index, stored together before recovery is committed. Web uses tab storage, and `storage` for a password change. */
   recoveryStorage?: { read(): string | null; write(value: string | null): void }
   files?: {
     pick(): Promise<TransferFile | null>

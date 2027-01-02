@@ -211,17 +211,18 @@ export function RecoveryWaiting() {
 
 /** After a recovery took effect, before anything else: its new file was downloaded unasked, so it gets confirmed here. */
 export function RecoveredStep() {
-  const { directory, finishRecovered, unsavedRecovery: file, savedRecovery, downloadUnsavedRecovery, forgetUnsavedRecovery } = useDevice()
+  const { directory, finishRecovered, unsavedRecovery: file, savedRecovery, rotation, downloadUnsavedRecovery, forgetUnsavedRecovery } = useDevice()
   const code = useRecoveryCode(directory?.recovery_key)
   const [chosen, setSaved] = useState<boolean | null>(null)
+  const unsettled = !file && rotation.pending
   // Confirmed while the recovery waited counts here too.
-  const saved = !file && (chosen ?? savedRecovery !== null)
+  const saved = !file && !unsettled && (chosen ?? savedRecovery !== null)
   const [error, setError] = useState('')
   // Ticking 已分开保存 drops the copy this page held for another download.
   return <Panel icon={FileKey} title={recoveryCopy.saveNew}>
     <p className="flex items-center gap-2 text-success"><CircleCheck aria-hidden="true" className="size-4 shrink-0" />{recoveryCopy.recovered}</p>
-    <SaveRecoveryFile code={file?.code ?? savedRecovery ?? code ?? ''} saved={saved} onSaved={(value) => { try { if (value) forgetUnsavedRecovery(); setSaved(value) } catch (cause) { setError(messageOf(cause)) } }}
-      download={file ? { done: file.attempted, run: () => { setError(''); downloadUnsavedRecovery().catch((cause) => setError(messageOf(cause))) } } : undefined} />
+    {unsettled ? null : <SaveRecoveryFile code={file?.code ?? savedRecovery ?? code ?? ''} saved={saved} onSaved={(value) => { try { if (value) forgetUnsavedRecovery(); setSaved(value) } catch (cause) { setError(messageOf(cause)) } }}
+      download={file ? { done: file.attempted, run: () => { setError(''); downloadUnsavedRecovery().catch((cause) => setError(messageOf(cause))) } } : undefined} />}
     {!file && !saved ? <RecoveryControls only="passphrase" /> : null}
     <InlineError error={error || null} />
     <Button type="button" className="w-fit justify-self-end" disabled={!saved} onClick={() => { forgetUnsavedRecovery(); finishRecovered() }}>完成</Button>
@@ -271,10 +272,17 @@ export function RecoveryControls({ only, asked = 0 }: { only?: 'restore' | 'pass
   const localEntry = device.localSetup?.entry
   const target = device.ready?.entry || device.entry || localEntry
   const { busy: action, error, run, clear } = useGenerationAction(device.connectionGeneration)
-  // A password change and its success outlive a reconnect.
+  // A password change and its outcome outlive a reconnect, which unmounts this form.
+  const { rotation } = device
   const [replacing, setReplacing] = useState(false)
-  const [replaced, setReplaced] = useState(false)
-  const busy = Boolean(action) || replacing
+  const [replaceError, setReplaceError] = useState('')
+  const busy = Boolean(action) || replacing || rotation.busy
+  const unsettled = rotation.pending && !busy
+  async function replace(work: () => Promise<void>) {
+    if (replacing) return
+    setReplacing(true); setReplaceError('')
+    try { await work() } catch (cause) { setReplaceError(messageOf(cause, '换密码')) } finally { setReplacing(false) }
+  }
   const [password, setPassword] = useState('')
   const [tried, setTried] = useState(false)
   const [mismatch, setMismatch] = useState(false)
@@ -322,21 +330,20 @@ export function RecoveryControls({ only, asked = 0 }: { only?: 'restore' | 'pass
         <div className="flex flex-wrap justify-end gap-2"><Button type="submit" aria-busy={busy || undefined}><BusyIcon busy={busy} />下一步</Button></div>
       </fieldset></form>
     </>) : null
-  const passphraseForm = open === 'passphrase' ? frame(KeyRound, recoveryCopy.rotate, <>
+  const passphraseForm = open === 'passphrase' && !unsettled ? frame(KeyRound, recoveryCopy.rotate, <>
       <p className="text-sm text-secondary">{recoveryCopy.replaceHint}</p>
       {/* A failed try keeps what was typed; a change to any field takes the old error away. */}
-      <form className="grid gap-4" noValidate onChange={() => { clear(); setMismatch(false) }} onSubmit={(event) => {
+      <form className="grid gap-4" noValidate onChange={() => { setReplaceError(''); device.clearRotationError(); setMismatch(false) }} onSubmit={(event) => {
         event.preventDefault(); const form = event.currentTarget
         // As when creating: a weak one gets its own reason first, so only a usable one is held against its retyping.
         const again = form.elements.namedItem('confirm_password') as HTMLInputElement
         if (passwordStrength(field(form, 'password')).level !== 'weak' && again.value !== field(form, 'password')) { setMismatch(true); again.focus(); return }
-        void run('replace', async () => {
+        void replace(async () => {
           const file = fileOf(form)
           if (!field(form, 'old_password')) throw new Error('还没输入旧密码。')
-          setTried(true); setReplacing(true); setReplaced(false)
-          try { await device.replaceRecoveryFile({ file, oldPassword: field(form, 'old_password'), password: passphrase(field(form, 'password')) }) }
-          finally { setReplacing(false) }
-          clearPasswords(form); setPassword(''); setTried(false); setReplaced(true)
+          setTried(true)
+          await device.replaceRecoveryFile({ file, oldPassword: field(form, 'old_password'), password: passphrase(field(form, 'password')) })
+          clearPasswords(form); setPassword(''); setTried(false)
           if (!only) close()
         })
       }}><fieldset disabled={busy || !!device.review} className="grid gap-4">
@@ -347,20 +354,24 @@ export function RecoveryControls({ only, asked = 0 }: { only?: 'restore' | 'pass
           <PasswordStrength id="new-password-strength" password={password} tried={tried} />
         </div>
         <PasswordInput label={passwordCopy.again} name="confirm_password" autoComplete="new-password" required error={mismatch ? passwordCopy.mismatch : undefined} />
-        <InlineError error={error || null} />
+        <InlineError error={replaceError || rotation.error || null} />
         <div className="flex flex-wrap justify-end gap-2">{!only ? <Button type="button" variant="ghost" onClick={close}>取消</Button> : null}<Button type="submit" aria-busy={busy || undefined}><BusyIcon busy={busy} icon={Download} />换密码并下载新文件</Button></div>
       </fieldset></form>
     </>, PASSWORD_FORM) : null
-  const done = replaced ? <p role="status" className={only ? 'text-sm text-success' : 'px-4 py-3 text-sm text-success'}>{recoveryCopy.replaced}</p> : null
+  const outcome = unsettled ? frame(KeyRound, recoveryCopy.rotatePending, <>
+      <InlineError error={rotation.error || replaceError || null} />
+      <Button type="button" className="w-fit justify-self-end" onClick={() => void replace(async () => { await device.resumeRotation(); setPassword(''); setTried(false); if (!only) close() })}>{recoveryCopy.rotateResume}</Button>
+    </>) : rotation.done ? <p role="status" className={only ? 'text-sm text-success' : 'px-4 py-3 text-sm text-success'}>{recoveryCopy.replaced}</p>
+    : !passphraseForm && rotation.error ? <InlineError className="px-4 py-3" error={rotation.error} /> : null
   const unsaved = device.unsavedRecovery && !device.recovered ? <section className="grid gap-3 px-4 pt-1 pb-4 sm:ps-15"><UnsavedRecoveryFile landing={() => row.current} /></section> : null
-  if (only) return <div className="grid gap-4">{restoreForm}{passphraseForm}{done}</div>
+  if (only) return <div className="grid gap-4">{restoreForm}{passphraseForm}{only === 'passphrase' ? outcome : null}</div>
   // Finding devices again lives on the connection page: here it would start a real two-day recovery against this person's own devices.
   return <>
     <SettingsRow ref={row} icon={KeyRound} label={securityCopy.password} expanded={open === 'passphrase'} className={open === 'passphrase' ? 'border-b-0' : undefined} onClick={() => setOpen(open === 'passphrase' ? undefined : 'passphrase')}>
       {device.recoverySince ? <time className="tabular-nums" dateTime={new Date(device.recoverySince).toISOString()}>{securityCopy.changedOn(device.recoverySince)}</time> : null}
     </SettingsRow>
     {passphraseForm}
-    {done}
+    {outcome}
     {unsaved}
   </>
 }

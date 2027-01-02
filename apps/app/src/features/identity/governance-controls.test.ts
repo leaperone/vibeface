@@ -174,7 +174,7 @@ test('a finished password change clears its form even when the connection change
   const { device } = governanceDevice()
   let generation = 1, finish = () => {}
   device.connectionGeneration = () => generation
-  device.replaceRecoveryFile = () => new Promise<void>(resolve => { finish = resolve })
+  device.replaceRecoveryFile = () => new Promise<void>(resolve => { finish = () => { device.rotation = { ...device.rotation, done: true }; resolve() } })
   const page = screen(recovery, device, '/', 'RecoveryControls', { only: 'passphrase' })
   const fields: Record<string, Field> = { bundle: new Field('', [new File(['fixture'], 'recovery.json')]), old_password: new Field('old-passphrase'), password: new Field('new-passphrase-42'), confirm_password: new Field('new-passphrase-42') }
   page.get('form').onSubmit({ preventDefault() {}, currentTarget: { elements: { namedItem: (name: string) => fields[name] }, querySelectorAll: () => [fields.old_password, fields.password] } })
@@ -186,4 +186,36 @@ test('a finished password change clears its form even when the connection change
   page.render()
   assert.equal(fields.old_password.value + fields.password.value, '')
   assert.ok(page.page().includes(recoveryCopy.replaced))
+})
+
+test('a failed password change still says why after the connection changed or the form remounted', async () => {
+  const { device } = governanceDevice()
+  let generation = 1
+  device.connectionGeneration = () => generation
+  device.replaceRecoveryFile = async () => { generation++; throw new Error(recoveryCopy.rotateNotSent) }
+  const page = screen(recovery, device, '/', 'RecoveryControls', { only: 'passphrase' })
+  const fields: Record<string, Field> = { bundle: new Field('', [new File(['fixture'], 'recovery.json')]), old_password: new Field('old-passphrase'), password: new Field('new-passphrase-42'), confirm_password: new Field('new-passphrase-42') }
+  page.get('form').onSubmit({ preventDefault() {}, currentTarget: { elements: { namedItem: (name: string) => fields[name] }, querySelectorAll: () => [] } })
+  await new Promise(setImmediate)
+  page.render()
+  assert.ok(page.get('InlineError').error.endsWith(recoveryCopy.rotateNotSent))
+  device.rotation = { ...device.rotation, error: recoveryCopy.rotateConflict }
+  assert.equal(screen(recovery, device, '/', 'RecoveryControls').get('InlineError').error, recoveryCopy.rotateConflict)
+})
+
+test('an unsettled password change offers only to go on with it', async () => {
+  const { device, calls } = governanceDevice()
+  device.rotation = { busy: false, pending: true, done: false, error: recoveryCopy.rotateUnknown }
+  const page = screen(recovery, device, '/', 'RecoveryControls')
+  assert.equal(page.get('InlineError').error, recoveryCopy.rotateUnknown)
+  await page.press('Button', recoveryCopy.rotateResume)
+  assert.deepEqual(calls, [['resume']])
+  device.recovered = true
+  const step = screen(recovery, device, '/', 'RecoveredStep')
+  assert.equal(step.find('Checkbox', recoveryCopy.keptApart), undefined)
+  assert.equal(step.find('form'), undefined)
+  assert.ok(step.find('Button', recoveryCopy.rotateResume))
+  device.recovered = false
+  device.rotation = { busy: false, pending: false, done: true, error: '' }
+  assert.ok(screen(recovery, device, '/', 'RecoveryControls').page().includes(recoveryCopy.replaced))
 })

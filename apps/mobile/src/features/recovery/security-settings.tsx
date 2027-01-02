@@ -8,7 +8,7 @@ import { RecoveryPendingCard, RotateHintCard } from '@/features/recovery/recover
 
 /** Settings → 安全 for a manager: the waiting recovery, the reminder after stopping one, and the recovery password. */
 export function SecuritySettings() {
-  const { ready, directory, pendingRecovery, nodeClockOffset, recoverySince, unsavedRecovery } = useDevice()
+  const { ready, directory, pendingRecovery, nodeClockOffset, recoverySince, unsavedRecovery, rotation } = useDevice()
   const code = useRecoveryCode(directory?.recovery_key)
   const [reopened, setReopened] = useState<string | null>(null)
   if (!ready?.principal.can_manage) return null
@@ -27,7 +27,7 @@ export function SecuritySettings() {
       </SettingsRow> : null}
       {code ? <SettingsRow icon={FileKey} label={recoveryCopy.file} description={`${recoveryCopy.codeLabel} ${code}`} /> : null}
       <SettingsRow icon={KeyRound} label={securityCopy.password} href="/recovery"
-        description={unsavedRecovery ? recoveryCopy.saveNew : recoverySince ? securityCopy.changedOn(recoverySince) : recoveryCopy.rotate} />
+        description={rotation.pending ? recoveryCopy.rotatePending : unsavedRecovery ? recoveryCopy.saveNew : recoverySince ? securityCopy.changedOn(recoverySince) : recoveryCopy.rotate} />
     </SettingsGroup>
   </>
 }
